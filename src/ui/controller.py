@@ -1,0 +1,344 @@
+"""Contrôleur applicatif : relie le document (cœur, sans Qt) aux vues PySide6 par signaux."""
+from __future__ import annotations
+
+import time
+import traceback
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QTimer, Signal
+
+from ..core import commands as C
+from ..core import geometry as geo
+from ..core import transform as tf
+from ..core.assembly import Group, Part
+from ..core.document import Document
+from ..core.library import Library
+from ..core.paths import get_app_root, get_cache_dir
+from ..core.project import SASM_EXT, SASMZ_EXT, load_sasm, open_sasmz, pack_and_go, save_sasm
+from ..core.settings import Settings, save_settings
+
+
+class Controller(QObject):
+    documentChanged = Signal(object)      # commande ou None
+    documentReset = Signal()
+    selectionChanged = Signal(list)
+    opSelected = Signal(str, str)         # part_id, op_id
+    libraryChanged = Signal(set)
+    settingsChanged = Signal()
+    statusMessage = Signal(str, int)
+    errorRaised = Signal(str, str)        # titre, message
+    titleChanged = Signal(str)
+    toolRequested = Signal(str)           # "select" | "mate" | "drill" | "measure"
+
+    def __init__(self, settings: Settings, library: Library):
+        super().__init__()
+        self.settings = settings
+        self.library = library
+        self.document = Document(library, settings)
+        self.document.listeners.append(self._on_document_event)
+        self.selection: list[str] = []
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.timeout.connect(self.autosave)
+        self.configure_autosave()
+        self.last_autosave = 0.0
+
+    # ---------------------------------------------------------------- notifications
+    def _on_document_event(self, event: str, payload) -> None:
+        if event == "reset":
+            self.selection = []
+            self.documentReset.emit()
+            self.selectionChanged.emit([])
+        else:
+            self.selection = [s for s in self.selection if s in self.document.assembly.nodes]
+            self.documentChanged.emit(payload)
+        self.titleChanged.emit(self.window_title())
+
+    def window_title(self) -> str:
+        name = self.document.path.name if self.document.path else self.document.assembly.name
+        star = " *" if self.document.modified else ""
+        return f"{name}{star} — SnapBox"
+
+    def status(self, text: str, ms: int = 4000) -> None:
+        self.statusMessage.emit(text, ms)
+
+    def error(self, title: str, message: str) -> None:
+        self.errorRaised.emit(title, message)
+
+    # ---------------------------------------------------------------- commandes
+    def run(self, command: C.Command, quiet: bool = False) -> bool:
+        try:
+            changed = self.document.execute(command)
+        except C.CommandError as exc:
+            self.error(getattr(command, "label", "Commande"), str(exc))
+            return False
+        except Exception as exc:  # erreurs géométriques imprévues : l'état est restauré par la pile
+            self.error(getattr(command, "label", "Commande"), f"{exc}\n\n{traceback.format_exc(limit=3)}")
+            return False
+        if changed and not quiet:
+            self.status(command.label)
+        return changed
+
+    def undo(self) -> None:
+        label = self.document.stack.undo_label
+        if self.document.undo():
+            self.status(f"Annulé : {label}")
+
+    def redo(self) -> None:
+        label = self.document.stack.redo_label
+        if self.document.redo():
+            self.status(f"Rétabli : {label}")
+
+    # ---------------------------------------------------------------- sélection
+    def select(self, ids: list[str], add: bool = False) -> None:
+        asm = self.document.assembly
+        ids = [i for i in ids if i in asm.nodes]
+        if add:
+            current = list(self.selection)
+            for i in ids:
+                if i in current:
+                    current.remove(i)
+                else:
+                    current.append(i)
+            ids = current
+        if ids == self.selection:
+            return
+        self.selection = ids
+        self.selectionChanged.emit(list(ids))
+
+    def selected_parts(self) -> list[Part]:
+        out: list[Part] = []
+        seen = set()
+        for nid in self.selection:
+            if nid not in self.document.assembly.nodes:
+                continue
+            for p in self.document.assembly.parts_under(nid):
+                if p.id not in seen:
+                    seen.add(p.id)
+                    out.append(p)
+        return out
+
+    def primary(self) -> str | None:
+        return self.selection[0] if self.selection else None
+
+    def pick_target(self, part_id: str) -> str:
+        """Clic dans la vue : sélectionne le groupe rigide racine (sauf si déjà dans le groupe)."""
+        asm = self.document.assembly
+        root = asm.rigid_root(part_id)
+        if root != part_id and (root in self.selection or part_id in self.selection):
+            # deuxième clic : descend dans le groupe
+            return part_id
+        return root
+
+    # ---------------------------------------------------------------- insertion
+    def drop_position(self) -> tf.Mat:
+        """Position d'insertion par défaut : à droite de la scène existante."""
+        b = self.document.scene_bounds()
+        if b is None:
+            return tf.identity()
+        return tf.translation(b[3] + 20.0, (b[1] + b[4]) / 2.0, b[2])
+
+    def insert_library(self, uid: str, world: tf.Mat | None = None) -> str | None:
+        cmd = C.InsertLibraryComponent(uid, world or self.drop_position())
+        if self.run(cmd):
+            self.select([cmd.created_id])
+            return cmd.created_id
+        return None
+
+    def insert_generated(self, generator: str, params: dict, world: tf.Mat | None = None, name: str | None = None) -> str | None:
+        cmd = C.InsertGenerated(generator, params, world or self.drop_position(), name=name)
+        if self.run(cmd):
+            self.select([cmd.created_id])
+            return cmd.created_id
+        return None
+
+    def import_cad_file(self, path: Path) -> str | None:
+        from ..core.step_io import import_cad
+
+        try:
+            res = import_cad(path)
+        except Exception as exc:
+            self.error("Import CAO", f"{path.name} : {exc}")
+            return None
+        data = geo.shape_to_bytes(res.shape)
+        import hashlib
+
+        key = "imp_" + hashlib.sha1(data).hexdigest()[:16]
+        cmd = C.InsertImported(key, data, res.name or path.stem, self.drop_position(), path.name, res.dominant_color)
+        if self.run(cmd):
+            self.select([cmd.created_id])
+            return cmd.created_id
+        return None
+
+    # ---------------------------------------------------------------- bibliothèque
+    def refresh_library(self) -> set[str]:
+        changed = self.library.refresh()
+        if changed:
+            self.document.provider.invalidate_components(changed)
+            self.document.solve()
+            self.document.notify("changed", None)
+        self.libraryChanged.emit(changed)
+        n = len(self.library)
+        self.status(f"Bibliothèque actualisée : {n} composant(s), {len(changed)} modifié(s)")
+        return changed
+
+    def set_library(self, library: Library) -> None:
+        self.library = library
+        self.document.library = library
+        self.document.provider.library = library
+        self.document.provider.invalidate()
+        self.document.solve()
+        self.document.notify("changed", None)
+        self.libraryChanged.emit(set())
+
+    # ---------------------------------------------------------------- fichiers
+    def new_project(self) -> None:
+        self.document.new()
+        self.status("Nouveau projet")
+
+    def open_project(self, path: Path) -> bool:
+        path = Path(path)
+        try:
+            if path.suffix.lower() == SASMZ_EXT:
+                asm, comp_dir = open_sasmz(path, get_cache_dir() / "packs")
+                self.library.add_extra_dir(comp_dir)
+                self.library.refresh()
+                self.document.set_assembly(asm, None)
+            else:
+                asm = load_sasm(path)
+                self.document.set_assembly(asm, path)
+        except Exception as exc:
+            self.error("Ouvrir un projet", f"{path.name} : {exc}")
+            return False
+        missing = [p.name for p in asm.parts() if p.source.kind == "library" and p.source.component_uuid not in self.library]
+        if missing:
+            self.error("Composants introuvables",
+                       "Ces instances référencent des composants absents de la bibliothèque active :\n- " + "\n- ".join(missing[:20]))
+        self.settings.add_recent(str(path))
+        self._save_settings()
+        self.status(f"Projet ouvert : {path.name}")
+        self.titleChanged.emit(self.window_title())
+        return True
+
+    def save_project(self, path: Path | None = None) -> bool:
+        path = Path(path) if path else self.document.path
+        if path is None:
+            return False
+        if path.suffix.lower() != SASM_EXT:
+            path = path.with_suffix(SASM_EXT)
+        try:
+            self.document.assembly.name = path.stem
+            save_sasm(self.document.assembly, path, str(self.library.directory))
+        except Exception as exc:
+            self.error("Enregistrer", str(exc))
+            return False
+        self.document.path = path
+        self.document.modified = False
+        self.settings.add_recent(str(path))
+        self._save_settings()
+        self.status(f"Projet enregistré : {path}")
+        self.titleChanged.emit(self.window_title())
+        return True
+
+    def pack_and_go(self, path: Path) -> bool:
+        try:
+            pack_and_go(self.document.assembly, self.library, Path(path))
+        except Exception as exc:
+            self.error("Pack & Go", str(exc))
+            return False
+        self.status(f"Archive autonome créée : {path}")
+        return True
+
+    def autosave_path(self) -> Path:
+        name = self.document.path.stem if self.document.path else "sans_titre"
+        return get_app_root() / "autosave" / f"{name}.autosave{SASM_EXT}"
+
+    def autosave(self) -> None:
+        if not self.document.modified or not self.document.assembly.nodes:
+            return
+        try:
+            p = self.autosave_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            save_sasm(self.document.assembly, p, str(self.library.directory))
+            self.last_autosave = time.time()
+            self.status(f"Sauvegarde automatique : {p.name}", 2500)
+        except Exception as exc:  # pragma: no cover - disque plein, droits…
+            self.status(f"Sauvegarde automatique impossible : {exc}", 6000)
+
+    def configure_autosave(self) -> None:
+        minutes = max(0, int(self.settings.fabrication.autosave_minutes))
+        self.autosave_timer.stop()
+        if minutes:
+            self.autosave_timer.start(minutes * 60 * 1000)
+
+    def _save_settings(self) -> None:
+        try:
+            save_settings(self.settings)
+        except OSError:
+            pass
+
+    def apply_settings(self, settings: Settings) -> None:
+        self.settings = settings
+        self.document.settings = settings
+        self.document.stack.limit = max(1, int(settings.fabrication.undo_limit))
+        self._save_settings()
+        self.configure_autosave()
+        self.settingsChanged.emit()
+
+    # ---------------------------------------------------------------- actions métier
+    def delete_selection(self) -> None:
+        if self.selection:
+            self.run(C.DeleteNodes(list(self.selection)))
+            self.select([])
+
+    def duplicate(self, offset=None) -> None:
+        if not self.selection:
+            return
+        if offset is None:
+            b = geo.bounds_union(filter(None, (self.document.provider.node_world_bounds(self.document.assembly, i) for i in self.selection)))
+            offset = ((b[3] - b[0]) + 10.0, 0.0, 0.0) if b else (10.0, 0.0, 0.0)
+        cmd = C.Duplicate(list(self.selection), tuple(offset))
+        if self.run(cmd):
+            self.select(cmd.created)
+
+    def group(self) -> None:
+        if not self.selection:
+            return
+        cmd = C.GroupNodes(list(self.selection))
+        if self.run(cmd):
+            self.select([cmd.group_id])
+
+    def ungroup(self) -> None:
+        asm = self.document.assembly
+        groups = [i for i in self.selection if isinstance(asm.nodes.get(i), Group)]
+        if not groups:
+            self.status("Sélectionnez un sous-assemblage à dissocier")
+            return
+        children = []
+        for g in groups:
+            children += list(asm.node(g).children)
+            self.run(C.Ungroup(g))
+        self.select(children)
+
+    def detach(self) -> None:
+        asm = self.document.assembly
+        ids = [i for i in self.selection if i in asm.nodes and asm.node(i).constraint is not None]
+        if not ids:
+            self.status("Aucune contrainte à libérer sur la sélection")
+            return
+        self.run(C.Detach(ids))
+
+    def drill_footprint(self) -> None:
+        parts = [p for p in self.selected_parts() if self.document.provider.info(p).cutout is not None]
+        if not parts:
+            self.error("Percer l'empreinte", "Sélectionnez un composant aimanté sur une paroi et possédant un contour d'empreinte.")
+            return
+        for p in parts:
+            self.run(C.DrillFootprint(p.id, clearance=self.settings.fabrication.cutout_clearance))
+
+    def drill_fastener(self, mode: str = "clearance", counterbore: bool = False) -> None:
+        parts = [p for p in self.selected_parts() if self.document.provider.info(p).is_fastener]
+        if not parts:
+            self.error("Perçage visserie", "Sélectionnez une vis aimantée sur la pièce à percer.")
+            return
+        for p in parts:
+            self.run(C.DrillFastenerHoles(p.id, mode, self.settings.fabrication.hole_fit, counterbore))

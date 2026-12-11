@@ -1,0 +1,199 @@
+"""Démarrage de l'application Qt (et auto-test ``--selftest`` utilisé après le build portable)."""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import time
+import traceback
+from pathlib import Path
+
+from ..core.paths import APP_NAME, APP_VERSION, get_app_root
+
+
+def _parse(argv: list[str]) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog=APP_NAME, add_help=True)
+    p.add_argument("project", nargs="?", help="Projet .sasm / .sasmz ou modèle STEP à ouvrir")
+    p.add_argument("--selftest", action="store_true", help="Construit l'interface, assemble une démo, exporte, puis quitte")
+    p.add_argument("--selftest-out", default="", help="Dossier de sortie de l'auto-test")
+    p.add_argument("--version", action="store_true")
+    return p.parse_args(argv)
+
+
+def run(argv: list[str] | None = None) -> int:
+    args = _parse(sys.argv[1:] if argv is None else argv)
+    if args.version:
+        print(f"{APP_NAME} {APP_VERSION}")
+        return 0
+    os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QGuiApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(APP_VERSION)
+    app.setOrganizationName(APP_NAME)
+
+    from ..core.library import Library
+    from ..core.samples import ensure_samples
+    from ..core.settings import load_settings
+    from .controller import Controller
+    from .icons import app_icon
+    from .main_window import MainWindow
+    from .style import apply_style
+
+    apply_style(app)
+    app.setWindowIcon(app_icon())
+    settings = load_settings()
+    library = Library.from_settings(settings)
+    if len(library) == 0 and not library.read_only:
+        try:
+            ensure_samples(library)
+            library.refresh()
+        except Exception:
+            traceback.print_exc()
+    controller = Controller(settings, library)
+    win = MainWindow(controller)
+    if args.selftest:
+        return _selftest(app, win, controller, Path(args.selftest_out) if args.selftest_out else get_app_root() / "selftest")
+    win.show()
+    if args.project:
+        path = Path(args.project)
+        if path.exists():
+            win._open_path(path)
+        else:
+            QMessageBox.warning(win, APP_NAME, f"Fichier introuvable : {path}")
+    return app.exec()
+
+
+def _selftest(app, win, ctl, out: Path) -> int:
+    """Scénario complet sans interaction : bibliothèque, visserie, aimants, usinage, exports, rendu."""
+    from ..core import commands as C
+    from ..core import transform as tf
+    from ..core.analysis import find_collisions
+    from ..core.exporters import (export_3mf, export_bom_csv, export_dxf, export_glb, export_step_assembly, export_stl,
+                                  export_svg, project_document)
+
+    import faulthandler
+
+    from PySide6.QtWidgets import QMessageBox
+
+    out.mkdir(parents=True, exist_ok=True)
+    log = out / "selftest.log"
+    lines: list[str] = [f"{APP_NAME} {APP_VERSION} — auto-test {time.strftime('%Y-%m-%d %H:%M:%S')}"]
+    warnings: list[str] = []
+    hang = open(out / "selftest_hang.txt", "w", encoding="utf-8")
+    faulthandler.dump_traceback_later(600, exit=True, file=hang)
+
+    # aucune boîte modale ne doit bloquer l'auto-test : on journalise et on répond par défaut
+    def _box(default):
+        def fn(_parent, title, text, *a, **k):
+            warnings.append(f"[{title}] {text}")
+            return default
+        return staticmethod(fn)
+
+    QMessageBox.warning = _box(QMessageBox.Ok)
+    QMessageBox.critical = _box(QMessageBox.Ok)
+    QMessageBox.information = _box(QMessageBox.Ok)
+    QMessageBox.question = _box(QMessageBox.No)
+
+    def step(name: str, fn):
+        t0 = time.perf_counter()
+        log.write_text("\n".join(lines + [f"... {name}"]) + "\n", encoding="utf-8")
+        res = fn()
+        lines.append(f"OK  {name} ({(time.perf_counter() - t0) * 1000:.0f} ms){'' if res is None else ' : ' + str(res)}")
+        app.processEvents()
+        return res
+
+    code = 0
+    try:
+        win.resize(1280, 800)
+        win.show()
+        step("fenêtre principale", lambda: app.processEvents())
+        lib = ctl.library
+        step("bibliothèque", lambda: f"{len(lib)} composant(s) dans {lib.directory}")
+        plate = step("platine", lambda: ctl.insert_generated("plate", {"width": 160, "height": 100, "thickness": 3,
+                                                                          "corner_radius": 4, "material": "Aluminium brut"}))
+        doc = ctl.document
+        rj = next((e.uuid for e in lib.search("RJ45")), None)
+        board = next((e.uuid for e in lib.search("contrôleur")), None)
+        if rj:
+            rid = step("insertion RJ45", lambda: ctl.insert_library(rj))
+            topo = doc.provider.topology(doc.assembly.part(plate))
+            top = max((f for f in topo.face_infos() if f.kind == "plane"), key=lambda f: (f.normal[2], f.area))
+            info = doc.provider.info(doc.assembly.part(rid))
+            a = next(a for a in info.anchors if a.kind == "mount")
+            x = top.xdir or tf.any_perpendicular(top.normal)
+            step("aimant RJ45 → platine", lambda: ctl.run(C.MateNodes(rid, (a.origin, a.normal, a.xdir), plate,
+                                                                      (top.center, top.normal, x),
+                                                                      support=(top.center, top.normal, x, top.uv_bounds))))
+            step("cote au bord", lambda: ctl.run(C.SetRelation(rid, {"du": 30.0, "dv": 25.0})))
+            ctl.select([rid])
+            step("perçage empreinte", lambda: ctl.drill_footprint())
+        if board:
+            step("insertion carte", lambda: ctl.insert_library(board))
+        fid = step("vis CHC M3x10", lambda: ctl.insert_generated("fastener", {"type": "iso4762", "size": "M3", "length": 10}))
+        step("déplacement", lambda: ctl.run(C.MoveBy([fid], tf.translation(60.0, 0.0, 20.0))))
+        step("annuler / rétablir", lambda: (ctl.undo(), ctl.redo()) and None)
+        step("collisions", lambda: f"{len(find_collisions(doc))} interférence(s)")
+        mass, _cog = doc.total_mass()
+        lines.append(f"    masse totale : {mass:.1f} g")
+        if rj:
+            ctl.select([rid])
+        win.viewport.refresh(fit=True)
+        app.processEvents()
+        step("capture viewport", lambda: win.viewport.grab_image(out / "viewport.png"))
+        step("capture fenêtre", lambda: win.grab().save(str(out / "window.png")))
+        step("export STEP AP214", lambda: export_step_assembly(doc, out / "selftest.step"))
+        step("export SVG", lambda: export_svg(project_document(doc, "front"), out / "selftest.svg"))
+        step("export DXF", lambda: export_dxf(project_document(doc, "top"), out / "selftest.dxf"))
+        step("export 3MF", lambda: export_3mf(doc, out / "selftest.3mf"))
+        step("export STL", lambda: export_stl(doc, out / "selftest.stl"))
+        step("export GLB", lambda: export_glb(doc, out / "selftest.glb"))
+        step("export BOM", lambda: export_bom_csv(doc, out / "selftest.csv"))
+        step("enregistrement .sasm", lambda: ctl.save_project(out / "selftest.sasm"))
+        step("Pack & Go .sasmz", lambda: ctl.pack_and_go(out / "selftest.sasmz"))
+        lib_win = step("fenêtre bibliothèque", lambda: win.show_library() and None)
+        if win.library_window is not None:
+            win.library_window.resize(1100, 700)
+            app.processEvents()
+            win.library_window.grab().save(str(out / "library.png"))
+            win.library_window.close()
+        if rj:
+            from .component_editor import ComponentEditor
+
+            def _editor():
+                ed = ComponentEditor(lib, lib.shape(rj), lib.definition(rj), False, ctl, win)
+                ed.show()
+                app.processEvents()
+                ed.grab().save(str(out / "editor.png"))
+                ed.reject()
+            step("éditeur de composant", _editor)
+        missing = [f.name for f in (out / n for n in ("selftest.step", "selftest.svg", "selftest.dxf", "selftest.3mf", "selftest.stl",
+                                                     "selftest.glb", "selftest.csv", "selftest.sasm", "selftest.sasmz"))
+                   if not f.exists() or f.stat().st_size == 0]
+        if missing:
+            raise RuntimeError(f"fichiers absents ou vides : {missing}")
+        if warnings:
+            raise RuntimeError("messages d'erreur affichés :\n" + "\n".join(warnings))
+        lines.append("RÉSULTAT : SUCCÈS")
+        del lib_win
+    except Exception:
+        lines.append("ÉCHEC :\n" + traceback.format_exc())
+        lines.append("RÉSULTAT : ÉCHEC")
+        code = 1
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        hang.close()
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        if sys.stdout is not None:
+            try:
+                print("\n".join(lines))
+            except Exception:
+                pass
+        ctl.document.modified = False
+        win.close()
+        app.processEvents()
+    return code

@@ -1,0 +1,268 @@
+"""Paramètres généraux (Ctrl+,) : bibliothèque & réseau, assemblage, navigation & affichage, fabrication."""
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core.materials import all_materials
+from ..core.paths import check_dir_access, get_app_root, get_default_library_dir, is_network_path, resolve_user_path
+from ..core.settings import Settings
+from .icons import icon
+
+
+def _dspin(value, lo, hi, dec=2, suffix="", step=1.0) -> QDoubleSpinBox:
+    s = QDoubleSpinBox()
+    s.setRange(lo, hi)
+    s.setDecimals(dec)
+    s.setSuffix(suffix)
+    s.setSingleStep(step)
+    s.setValue(value)
+    return s
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, settings: Settings, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Paramètres généraux")
+        self.setWindowIcon(icon("settings"))
+        self.setMinimumWidth(620)
+        self.settings = copy.deepcopy(settings)
+        lay = QVBoxLayout(self)
+        tabs = QTabWidget()
+        tabs.addTab(self._library_tab(), icon("library"), "Bibliothèque && réseau")
+        tabs.addTab(self._assembly_tab(), icon("magnet"), "Assemblage && aimantation")
+        tabs.addTab(self._display_tab(), icon("display"), "Navigation 3D && affichage")
+        tabs.addTab(self._fab_tab(), icon("drill"), "Fabrication && sauvegarde")
+        lay.addWidget(tabs)
+        lay.addWidget(QLabel(f"<span style='color:#64748b'>Fichier : {get_app_root() / 'settings.json'}</span>"))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Enregistrer")
+        bb.button(QDialogButtonBox.Ok).setObjectName("primary")
+        bb.accepted.connect(self._accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    # ---------------------------------------------------------------- onglets
+    def _library_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        g = QGroupBox("Répertoire de la bibliothèque de composants")
+        f = QVBoxLayout(g)
+        row = QHBoxLayout()
+        self.lib_path = QLineEdit(self.settings.library_path)
+        self.lib_path.setPlaceholderText(r"./lib  —  ou  \\serveur\CAO\SnapBox_Lib  —  ou  Z:\SnapBox_Lib")
+        row.addWidget(self.lib_path, 1)
+        browse = QPushButton("Parcourir…")
+        browse.clicked.connect(self._browse_lib)
+        row.addWidget(browse)
+        f.addLayout(row)
+        row = QHBoxLayout()
+        test = QPushButton("Tester l'accès / Synchroniser maintenant")
+        test.setIcon(icon("refresh"))
+        test.clicked.connect(self._test_access)
+        row.addWidget(test)
+        reset = QPushButton("Réinitialiser par défaut (./lib/)")
+        reset.clicked.connect(lambda: (self.lib_path.setText("./lib"), self._test_access()))
+        row.addWidget(reset)
+        row.addStretch(1)
+        f.addLayout(row)
+        self.access = QLabel()
+        self.access.setWordWrap(True)
+        f.addWidget(self.access)
+        self.read_only = QCheckBox("Ouvrir la bibliothèque réseau en lecture seule (protection des composants validés par l'équipe)")
+        self.read_only.setChecked(self.settings.library_read_only)
+        f.addWidget(self.read_only)
+        f.addWidget(QLabel("<span style='color:#64748b'>Les composants (.scmp) sont écrits de façon atomique (fichier .tmp puis "
+                           "remplacement) pour éviter toute corruption lors d'accès simultanés.</span>"))
+        v.addWidget(g)
+        g2 = QGroupBox("Dossiers par défaut")
+        f2 = QFormLayout(g2)
+        self.projects_dir = self._dir_row(self.settings.projects_dir)
+        self.exports_dir = self._dir_row(self.settings.exports_dir)
+        f2.addRow("Projets (.sasm)", self.projects_dir[0])
+        f2.addRow("Exports", self.exports_dir[0])
+        v.addWidget(g2)
+        v.addStretch(1)
+        self._test_access()
+        return w
+
+    def _dir_row(self, value: str):
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        le = QLineEdit(value)
+        h.addWidget(le, 1)
+        b = QPushButton("…")
+        b.setFixedWidth(30)
+        b.clicked.connect(lambda: (d := QFileDialog.getExistingDirectory(self, "Choisir un dossier", le.text())) and le.setText(d))
+        h.addWidget(b)
+        return row, le
+
+    def _browse_lib(self) -> None:
+        start = str(resolve_user_path(self.lib_path.text(), get_default_library_dir()))
+        d = QFileDialog.getExistingDirectory(self, "Répertoire de la bibliothèque", start)
+        if d:
+            self.lib_path.setText(d)
+            self._test_access()
+
+    def _test_access(self) -> None:
+        path = resolve_user_path(self.lib_path.text() or "./lib", get_default_library_dir())
+        is_default = path == get_default_library_dir()
+        rep = check_dir_access(path, create=is_default)
+        kind = "Partage réseau" if is_network_path(path) else "Dossier local"
+        if rep.ok:
+            n = len(list(path.glob("**/*.scmp")))
+            self.access.setText(f"<span style='color:#1b6b3a'>✔ {kind} — {rep.message} — {n} composant(s)</span><br>{path}")
+        else:
+            self.access.setText(f"<span style='color:#b42318'>✖ {kind} — {rep.message}</span><br>{path}<br>"
+                                "SnapBox se repliera sur ./lib si ce dossier reste inaccessible.")
+
+    def _assembly_tab(self) -> QWidget:
+        a = self.settings.assembly
+        w = QWidget()
+        f = QFormLayout(w)
+        self.t_steps = QLineEdit(", ".join(f"{s:g}" for s in a.translate_steps))
+        self.t_step = QComboBox()
+        for s in a.translate_steps:
+            self.t_step.addItem(f"{s:g} mm", s)
+        self.t_step.setCurrentIndex(max(0, self.t_step.findData(a.translate_step)))
+        self.r_step = QComboBox()
+        for s in a.rotate_steps:
+            self.r_step.addItem(f"{s:g}°", s)
+        self.r_step.setCurrentIndex(max(0, self.r_step.findData(a.rotate_step)))
+        self.dim_mode = QComboBox()
+        self.dim_mode.addItem("Centre du composant", "center")
+        self.dim_mode.addItem("Bord extérieur", "edge")
+        self.dim_mode.setCurrentIndex(0 if a.edge_dim_mode == "center" else 1)
+        self.magnet = QSpinBox()
+        self.magnet.setRange(4, 80)
+        self.magnet.setSuffix(" px")
+        self.magnet.setValue(a.magnet_radius_px)
+        f.addRow("Pas de translation du Gizmo", self.t_step)
+        f.addRow("Pas de rotation du Gizmo", self.r_step)
+        f.addRow("Cotation aux bords par défaut", self.dim_mode)
+        f.addRow("Rayon de détection magnétique", self.magnet)
+        f.addRow(QLabel("<span style='color:#64748b'>Pendant un glissement : Alt = déplacement libre, Maj = pas fin.</span>"))
+        return w
+
+    def _display_tab(self) -> QWidget:
+        d = self.settings.display
+        w = QWidget()
+        f = QFormLayout(w)
+        self.mouse = QComboBox()
+        self.mouse.addItem("Standard SnapBox (gauche : orbite, milieu/droit : panoramique)", "snapbox")
+        self.mouse.addItem("Style SolidWorks (milieu : orbite, Ctrl+milieu : panoramique)", "solidworks")
+        self.mouse.addItem("Style Fusion 360 (milieu : panoramique, Maj+milieu : orbite)", "fusion")
+        self.mouse.setCurrentIndex(max(0, self.mouse.findData(d.mouse_preset)))
+        self.invert = QCheckBox("Inverser le sens du zoom molette")
+        self.invert.setChecked(d.invert_zoom)
+        self.bg = QComboBox()
+        self.bg.addItem("Dégradé clair", "gradient_light")
+        self.bg.addItem("Sombre", "dark")
+        self.bg.addItem("Blanc studio", "studio_white")
+        self.bg.setCurrentIndex(max(0, self.bg.findData(d.background)))
+        self.lin = _dspin(d.linear_deflection, 0.005, 5.0, 3, " mm", 0.01)
+        self.ang = _dspin(d.angular_deflection, 0.05, 1.5, 2, " rad", 0.05)
+        self.keepout = QCheckBox("Afficher automatiquement les zones Keep-Out")
+        self.keepout.setChecked(d.show_keepout)
+        f.addRow("Boutons de la souris", self.mouse)
+        f.addRow("", self.invert)
+        f.addRow("Arrière-plan du viewport", self.bg)
+        f.addRow("Finesse de tessellation (flèche)", self.lin)
+        f.addRow("Déviation angulaire", self.ang)
+        f.addRow("", self.keepout)
+        return w
+
+    def _fab_tab(self) -> QWidget:
+        fab = self.settings.fabrication
+        w = QWidget()
+        f = QFormLayout(w)
+        self.clearance = _dspin(fab.cutout_clearance, 0.0, 5.0, 2, " mm", 0.05)
+        self.fmat = QComboBox()
+        self.pmat = QComboBox()
+        for m in all_materials():
+            self.fmat.addItem(m.name, m.name)
+            self.pmat.addItem(m.name, m.name)
+        self.fmat.setCurrentIndex(max(0, self.fmat.findData(fab.fastener_material)))
+        self.pmat.setCurrentIndex(max(0, self.pmat.findData(fab.plate_material)))
+        self.fit = QComboBox()
+        self.fit.addItem("Fin (H12)", "fine")
+        self.fit.addItem("Moyen (H13)", "medium")
+        self.fit.addItem("Large (H14)", "coarse")
+        self.fit.setCurrentIndex(max(0, self.fit.findData(fab.hole_fit)))
+        self.autosave = QSpinBox()
+        self.autosave.setRange(0, 120)
+        self.autosave.setSuffix(" min")
+        self.autosave.setSpecialValueText("désactivée")
+        self.autosave.setValue(fab.autosave_minutes)
+        self.undo = QSpinBox()
+        self.undo.setRange(10, 1000)
+        self.undo.setValue(fab.undo_limit)
+        self.stl = _dspin(fab.stl_deflection, 0.005, 2.0, 3, " mm", 0.01)
+        self.delim = QComboBox()
+        self.delim.addItem("Point-virgule ( ; ) — Excel FR", ";")
+        self.delim.addItem("Virgule ( , )", ",")
+        self.delim.addItem("Tabulation", "\t")
+        self.delim.setCurrentIndex(max(0, self.delim.findData(fab.bom_delimiter)))
+        f.addRow("Jeu radial des empreintes", self.clearance)
+        f.addRow("Matière par défaut de la visserie", self.fmat)
+        f.addRow("Matière par défaut des platines", self.pmat)
+        f.addRow("Ajustement des trous de passage", self.fit)
+        f.addRow("Flèche de maillage STL/3MF", self.stl)
+        f.addRow("Séparateur CSV (BOM)", self.delim)
+        f.addRow("Sauvegarde automatique", self.autosave)
+        f.addRow("Étapes d'annulation (Ctrl+Z)", self.undo)
+        return w
+
+    # ---------------------------------------------------------------- validation
+    def _accept(self) -> None:
+        s = self.settings
+        s.library_path = self.lib_path.text().strip() or "./lib"
+        s.library_read_only = self.read_only.isChecked()
+        s.projects_dir = self.projects_dir[1].text().strip()
+        s.exports_dir = self.exports_dir[1].text().strip()
+        a = s.assembly
+        a.translate_step = float(self.t_step.currentData())
+        a.rotate_step = float(self.r_step.currentData())
+        a.edge_dim_mode = self.dim_mode.currentData()
+        a.magnet_radius_px = int(self.magnet.value())
+        d = s.display
+        d.mouse_preset = self.mouse.currentData()
+        d.invert_zoom = self.invert.isChecked()
+        d.background = self.bg.currentData()
+        d.linear_deflection = self.lin.value()
+        d.angular_deflection = self.ang.value()
+        d.show_keepout = self.keepout.isChecked()
+        fab = s.fabrication
+        fab.cutout_clearance = self.clearance.value()
+        fab.fastener_material = self.fmat.currentData()
+        fab.plate_material = self.pmat.currentData()
+        fab.hole_fit = self.fit.currentData()
+        fab.autosave_minutes = int(self.autosave.value())
+        fab.undo_limit = int(self.undo.value())
+        fab.stl_deflection = self.stl.value()
+        fab.bom_delimiter = self.delim.currentData()
+        self.accept()
+
+    def result_settings(self) -> Settings:
+        return self.settings
