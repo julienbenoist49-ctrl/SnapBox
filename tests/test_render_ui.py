@@ -128,9 +128,13 @@ def _chunks(data: bytes, kind: bytes):
 
 
 @pytest.mark.skipif(os.environ.get("SNAPBOX_SKIP_GUI") == "1", reason="tests d'interface désactivés (SNAPBOX_SKIP_GUI=1)")
-def test_gui_selftest(tmp_path):
+@pytest.mark.parametrize("qpa", ["", "offscreen"], ids=["normal", "qpa-offscreen-herite"])
+def test_gui_selftest(tmp_path, qpa):
+    """Auto-test complet ; la variante « qpa-offscreen-herite » reproduit le plantage natif de VTK quand
+    QT_QPA_PLATFORM=offscreen est hérité d'un outil (corrigé : la variable est ignorée au démarrage)."""
     out = tmp_path / "selftest"
-    proc = _run(["-m", "src.main", "--selftest", "--selftest-out", str(out)], {"SNAPBOX_APP_ROOT": str(tmp_path)}, 600)
+    env = {"SNAPBOX_APP_ROOT": str(tmp_path), "QT_QPA_PLATFORM": qpa}
+    proc = _run(["-m", "src.main", "--selftest", "--selftest-out", str(out)], env, 600)
     log = (out / "selftest.log").read_text(encoding="utf-8") if (out / "selftest.log").exists() else ""
     if proc.returncode != 0 and not log and (_gl_unavailable(proc) or os.environ.get("SNAPBOX_NO_GL")):
         pytest.skip("interface graphique indisponible (OpenGL)")

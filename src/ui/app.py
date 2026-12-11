@@ -26,6 +26,12 @@ def run(argv: list[str] | None = None) -> int:
         print(f"{APP_NAME} {APP_VERSION}")
         return 0
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+    # le viewport VTK s'attache à une vraie fenêtre Windows : une plateforme Qt sans fenêtre native (héritée d'un
+    # outil de build ou de test) le ferait planter de façon native à l'initialisation
+    platform = os.environ.get("QT_QPA_PLATFORM", "").split(":")[0].strip().lower()
+    if platform in ("offscreen", "minimal"):
+        print(f"QT_QPA_PLATFORM={platform} ignoré : SnapBox a besoin d'une fenêtre native", file=sys.stderr)
+        os.environ.pop("QT_QPA_PLATFORM")
     # le mode de rendu doit être choisi AVANT tout import de VTK / Qt OpenGL : en mode logiciel, Mesa doit être le
     # premier « opengl32.dll » chargé dans le processus
     from ..core.settings import load_settings, save_settings
