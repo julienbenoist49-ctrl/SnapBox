@@ -1,0 +1,155 @@
+# SnapBox — Architecture & Spécifications
+
+Répondre en français. Shell : PowerShell sous Windows.
+
+## Environnement de développement
+
+- Python **3.11** isolé dans `.venv` (créé avec `uv venv .venv --python 3.11`) : le Python système (3.15) n'a pas de roues `cadquery-ocp`.
+- Installer les dépendances : `uv pip install --python .venv\Scripts\python.exe -r requirements.txt`.
+- Lancer l'application : `.venv\Scripts\python.exe -m src.main` (ou `run_snapbox.py`).
+- Tests : `.venv\Scripts\python.exe -m pytest -q`.
+- Build portable : `.venv\Scripts\python.exe build\build_portable.py` → `dist\SnapBox\SnapBox.exe` + `dist\SnapBox-win64-portable.zip`.
+- Skills du projet : `.claude/skills/opencascade-geometry`, `.claude/skills/pyinstaller-packaging`, `.claude/skills/cad-ui-ux`.
+
+## Rôle, Philosophie et Périmètre Strict de SnapBox
+Tu es un architecte logiciel senior spécialisé en CAO 3D, génie mécanique, Python et développement d'applications Windows autonomes.
+
+**Périmètre strict (Ce que SnapBox EST et ce qu'il N'EST PAS) :**
+- **SnapBox n'est PAS un modeleur 3D généraliste** comme FreeCAD, SolidWorks ou Fusion 360 : n'implémente pas d'éditeur d'esquisses 2D, d'extrusions libres, de balayages ou de solveur d'esquisses complexe.
+- **SnapBox est dédié exclusivement à trois piliers métiers** :
+  1. **La Bibliothèque de Composants Intelligents (`.scmp`) Partageable en Réseau** : import STEP normalisé en millimètres, recalage d'axes, couleurs MatLib, points d'aimantation, empreintes de découpe, zones d'encombrement, héritage dynamique vers les projets et stockage configurable sur un répertoire local ou un partage réseau commun entre collègues.
+  2. **L'Assemblage Ultra-Fluide, le Positionnement et le Démontage** : positionnement sans friction par connecteurs magnétiques en 2 clics, cotes aux bords persistantes et modifiables à tout moment, alignement sur une ligne, symétrie/miroir, Gizmo 3D planaire, démontage/libération de contraintes et vue éclatée.
+  3. **L'Usinage Ciblé (Perçages & Empreintes) et les Exports** : perçage rapide sur face plane, découpe automatique d'empreintes de composants, contrôle de collisions et exports complets (**STEP AP214** hiérarchisé pour réouverture dans d'autres logiciels CAO, **SVG** calibré en mm pour Microsoft Visio, **DXF**, **3MF/STL/GLB**, **PNG**, **BOM CSV** et **Pack & Go `.sasmz`**).
+
+## Stack Technique et Contraintes d'Architecture
+1. **Langage et Moteur CAO (Pile allégée)** :
+   - **Python 3.11+** couplé directement à **OpenCASCADE via `OCP` nu** et **VTK** (`vtk`) pour le rendu 3D. N'installe pas `cadquery` complet afin d'éviter d'embarquer des bibliothèques scientifiques lourdes et des conflits de DLL (Intel TBB / OpenMP) lors du packaging Windows.
+   - **Interface Graphique (GUI)** : `PySide6` intégrant un viewport `VTK` (`QVTKRenderWindowInteractor`) fluide (objectif 60 FPS sur des assemblages courants), permettant l'affichage des couleurs par face/solide, les modes *Ombré + Arêtes / Filaire / Rayons X*, la surbrillance au survol, le Gizmo 3D, les lignes de cotes interactives persistantes, le plan de coupe dynamique et l'export PNG avec canal alpha.
+2. **Exécutable Portable (`SnapBox.exe`, Sans Installation) & Configuration** :
+   - Le logiciel final doit être compilé via **PyInstaller** (mode `--onedir` propre générant `SnapBox.exe` avec toutes les DLL regroupées au pied de l'exécutable ou dans un sous-dossier interne dédié) pour fonctionner sur n'importe quel poste Windows 10/11 sans Python préinstallé ni droits administrateur.
+   - Chemins relatifs stricts : le fichier `settings.json` est stocké à la racine de l'application (`get_app_root() / "settings.json"`). Les ressources embarquées (`./assets/palettes/`, `./assets/standards/`) sont résolues par rapport à `get_app_root()`, tandis que le répertoire de la bibliothèque de composants (`get_library_dir()`) pointe par défaut vers `get_app_root() / "lib"` mais peut être redéfini vers n'importe quel dossier local ou partage réseau (`\\serveur\...`, `Z:\...`).
+3. **Architecture Modulaire & Performances** :
+   - Sépare strictement le **moteur géométrique (`src/core/`)** de l'**interface graphique (`src/ui/`)**.
+   - **Instanciation mémoire partagée** : Les instances non usinées d'un même composant partagent la même géométrie B-Rep de base (via `TopLoc_Location`) et le même `vtkPolyData` dans VTK (uniquement un `vtkActor` par instance), garantissant une faible empreinte RAM et une fluidité élevée. Une copie B-Rep dédiée n'est créée que lorsqu'une instance subit une opération d'usinage (perçage/découpe).
+   - Toutes les actions doivent passer par des commandes/fonctions Python claires et découplées de l'UI (pattern Command/Controller) pour assurer l'historique `Ctrl+Z` / `Ctrl+Y`.
+
+## Ergonomie et Organisation de l'IHM de SnapBox (4 Zones)
+1. **Barre d'outils supérieure (Ruban court orienté métier)** :
+   - Accès direct aux modes principaux : *Projet (Nouveau / Ouvrir / Sauvegarder / Pack & Go)*, *Ouvrir Bibliothèque*, *Visserie & Platines/Rails DIN*, *Aimant (2 clics)*, *Règle & Cotes aux bords*, *Aligner / Centrer / Miroir*, *Dupliquer / Réseau linéaire*, *Démontage / Vue éclatée*, *Perçage / Empreinte*, *Mesurer (Pied à coulisse)*, *Coupe dynamique & Modes d'affichage*, *Couleurs / MatLib*, *Vérifier Collisions*, *Exporter (STEP / SVG / DXF / 3MF-STL / PNG / BOM)*, *Annuler / Rétablir*, et *Paramètres Généraux (`Ctrl+,`)*.
+2. **Panneau Gauche : Arborescence d'Assemblage (Scene Tree)** :
+   - Liste hiérarchique de toutes les pièces présentes dans la scène, avec support des **Sous-assemblages / Groupes rigides** (ex. regrouper une carte PCB + ses entretoises + ses vis pour les déplacer, dupliquer ou masquer d'un bloc) et regroupement optionnel de la visserie.
+   - Cases à cocher / icône œil pour masquer/afficher rapidement un composant ou un sous-assemblage.
+   - Sous-éléments dépliables sous chaque pièce usinée affichant l'historique non destructif de ses opérations (perçages, découpes d'empreintes) afin de pouvoir les éditer ou les supprimer.
+   - Menu contextuel (clic droit) incluant *"Grouper en sous-assemblage (`Ctrl+G`)"*, *"Dissocier (`Ctrl+Shift+G`)"*, *"Libérer / Détacher les contraintes (Démontage)"*, *"Dupliquer (`Ctrl+D`)"*, *"Symétrie / Miroir..."*, *"Répétition linéaire..."* et *"Exporter cette pièce usinée (STEP / IGES / BREP / 3MF / STL)..."*.
+   - Indicateur visuel distinguant les pièces importées localement, les instances héritées de la bibliothèque, les pièces générées et la visserie paramétrique.
+3. **Zone Centrale : Viewport 3D Interactif** :
+   - Navigation fluide à la souris (orbite, pan, zoom centré sur le curseur) + **ViewCube** interactif dans le coin supérieur droit et raccourcis clavier standards (`1` Face, `2` Arrière, `3` Gauche, `4` Droite, `5` Dessus, `6` Dessous, `0` Isométrique, `F` Centrer).
+   - **Gizmo 3D interactif** sur la sélection (3 flèches d'axes, 3 poignées carrées de glissement planaire sur une paroi et 3 arcs de rotation avec saisie clavier directe à la volée).
+   - **Règles & Cotes aux bords persistantes en surimpression** : Dès qu'on sélectionne ou déplace un composant posé sur une paroi, réaffichage automatique de ses distances en mm par rapport aux bords de référence, modifiables à tout moment d'un simple clic sur la valeur.
+   - **Plan de coupe dynamique (Section View)** et **Curseur de Vue Éclatée (Exploded View)** : Panneau flottant discret permettant d'activer/déplacer un plan de coupe (X, Y ou Z) ou d'écarter temporairement les pièces assemblées pour inspecter ou sélectionner un composant interne.
+4. **Panneau Droit : Inspecteur de Propriétés Contextuel** :
+   - Se met à jour dynamiquement selon l'objet sélectionné dans la vue 3D ou dans l'arborescence :
+     - **Informations & Métadonnées** : Nom, Référence, Fabricant, Fournisseur, bouton cliquable pour ouvrir l'URL produit dans le navigateur, dimensions (Bounding Box), masse calculée (selon densité MatLib). Si c'est un élément de visserie ou une pièce paramétrique : sélecteurs rapides pour changer le diamètre (`M2` à `M10`), la longueur ou les dimensions à la volée.
+     - **Positionnement, Cotes aux Bords & Démontage** : Coordonnées X/Y/Z, rotations, **champs éditables en permanence des cotes aux bords de la paroi support** (avec sélecteur *Centre* / *Bord extérieur* et inversion du bord de référence Gauche/Droite ou Haut/Bas), liste des contraintes actives avec bouton **Détacher / Libérer** sur chacune pour démonter ou repositionner librement la pièce.
+     - **Actions rapides contextuelles** : Bouton *"Percer l'empreinte sur la paroi support"*, *"Percer le trou de passage / taraudage"* (pour une vis), *"Éditer le modèle maître dans la bibliothèque"*, *"Personnaliser les couleurs"*, ou *"Exporter la pièce modifiée (STEP)"*.
+
+## Fonctionnalités Clés à Implémenter
+
+### 1. Menu Paramètres Généraux (`Ctrl+,`) & Bibliothèque Partagée sur Réseau (`settings.json`)
+- Fenêtre de configuration organisée en onglets clairs et sauvegardée dans `settings.json` (versionné avec `"schema_version": 1`) :
+  1. **Onglet Bibliothèque & Chemins Réseau** :
+     - **Répertoire de la bibliothèque de composants** : Affiche le chemin actif (par défaut `./lib/`), modifiable via un sélecteur de dossier ou saisie directe d'un chemin réseau UNC (`\\serveur\CAO\SnapBox_Lib\`) ou lecteur mappé (`Z:\...`) pour partager une bibliothèque commune entre plusieurs collègues.
+     - Boutons rapides : *Parcourir...*, *Tester l'accès / Synchroniser maintenant*, *Réinitialiser par défaut (`./lib/`)*.
+     - **Protection collaborative** : Case à cocher *"Ouvrir la bibliothèque réseau en lecture seule"* (évite la modification accidentelle des composants validés par l'équipe), écriture atomique des `.scmp` (écriture d'un fichier `.tmp` puis remplacement atomique `os.replace` pour éviter toute corruption lors d'accès simultanés sur le réseau) et repli gracieux avec notification si le partage réseau est temporairement indisponible.
+     - **Dossiers par défaut** : Répertoire par défaut des projets (`.sasm`) et répertoire par défaut des exports.
+  2. **Onglet Assemblage, Grille & Aimantation** :
+     - Pas magnétiques par défaut du Gizmo (translation `0,5 mm` / `1 mm` / `5 mm`, rotation `15°` / `45°` / `90°`).
+     - Mode de cotation aux bords par défaut lors de la pose d'un composant (*Centre du composant* ou *Bord extérieur*).
+     - Rayon de détection magnétique des Mate Connectors (en pixels).
+  3. **Onglet Navigation 3D & Affichage** :
+     - Préréglage des boutons souris (Standard SnapBox / style SolidWorks / style Fusion 360), inversion du sens du zoom molette, thème d'arrière-plan du viewport (Dégradé clair / Sombre / Blanc studio), finesse de tessellation viewport (`linear_deflection`), affichage automatique des zones *Keep-Out*.
+  4. **Onglet Fabrication, Métiers & Sauvegarde** :
+     - Jeu radial par défaut lors de la découpe d'empreinte d'un composant (`0,2 mm` par défaut), matière/couleur par défaut de la visserie (ex. Inox A2) et des platines (ex. Aluminium brut), intervalle de sauvegarde automatique des projets (`auto-save` en minutes) et nombre maximal d'étapes `Ctrl+Z`.
+
+### 2. Formats Versionnés : Composant Compilé (`*.scmp`) et Projet (`*.sasm` / `*.sasmz`)
+Chaque fichier JSON embarqué doit inclure un champ `"schema_version": 1` et une couche de migration ascendante pour préserver la rétrocompatibilité lors des futures évolutions de SnapBox.
+- **Composant de Bibliothèque (`.scmp`)** : Archive ZIP structurée contenant la géométrie B-Rep OpenCASCADE immuable (`.brep`), `manifest.json` (`"schema_version": 1`) et une miniature PNG, stockée dans le répertoire de bibliothèque configuré (`get_library_dir()`), encapsulant :
+  - **Géométrie exacte B-Rep** : Avec identifiant unique `component_uuid` et repère local recalé.
+  - **Métadonnées métier** : Nom, Référence interne, Catégorie, Fabricant / Vendeur, Fournisseur, URL directe, Dimensions d'encombrement en mm, Matériau / Densité (`g/cm³`).
+  - **Couleurs et Matériaux par face / corps** : Carte des couleurs appliquées sur les faces/solides du composant (indexation déterministe sur le `.brep` immuable).
+  - **Points d'aimantation (Snap Anchors) et Axes prédéfinis** : Repères locaux (origine, normale de plaquage, axe de vissage/insertion) enregistrés directement dans le composant.
+  - **Contour d'empreinte (Cutout Profile)** : Profil 2D optionnel associé au composant pour percer automatiquement la paroi support lors de l'assemblage.
+  - **Volume d'encombrement / dégagement (Keep-Out Zone)** : Volume optionnel définissant l'espace de réserve nécessaire autour/derrière le composant (ex. rayon de courbure des câbles, débattement mécanique), affichable en filaire translucide et pris en compte lors du contrôle de collisions.
+- **Fichier Projet d'Assemblage (`.sasm`) et Archive Autonome (`.sasmz`)** :
+  - `.sasm` : Fichier JSON léger (`"schema_version": 1`) référençant les `component_uuid` de la bibliothèque active, la hiérarchie des sous-assemblages, les paramètres des éléments générés, leurs matrices de transformation 3D, **leurs relations de positionnement et cotes aux bords persistantes** (pour permettre leur ré-édition à tout moment à la réouverture du projet), leurs éventuelles surcharges locales de couleur et l'historique géométrique des opérations d'usinage.
+  - `.sasmz` (*Pack & Go*) : Archive ZIP autonome embarquant le `.sasm` et une copie des `.scmp` référencés pour partager un projet SnapBox complet d'un poste à l'autre.
+
+### 3. Gestionnaire et Éditeur de Bibliothèque Dédié (Workflow inspiré de Proteus ISIS)
+- **Fenêtre / Vue dédiée "Bibliothèque de Composants"** (séparée de l'assemblage principal) :
+  - **Indicateur de source & Actualisation réseau** : Affiche le chemin de la bibliothèque active (local ou réseau) avec un bouton **Actualiser (`F5`)** pour recharger instantanément les composants créés ou modifiés par d'autres collègues.
+  - **Import STEP avec normalisation forcée en millimètres** : À chaque import d'un `.step` / `.stp`, forcer l'unité cible OpenCASCADE en millimètres (`MM`) afin de convertir automatiquement les fichiers fournisseurs encodés en mètres ou en pouces.
+  - **Recalage d'origine et d'axes** : Outil visuel dans l'éditeur isolé permettant de redéfinir le repère local `(0, 0, 0)` et l'orientation des axes (ex. *"Aligner l'axe Z sur la normale de cette face et centrer l'origine sur la base"*) avant de compiler le composant.
+  - **Édition complète et compilation** : Renseignement des métadonnées, recoloration des faces/pièces (outil style FreeCAD / MatLib avec palette rapide Aluminium, Inox, Laiton, Plastique noir mat, PCB vert, LED, etc. + sélecteur RVB/opacité/densité), placement visuel des points d'aimantation, définition de l'empreinte de découpe et de la zone Keep-Out optionnelle, puis compilation atomique en `.scmp` dans le répertoire de bibliothèque actif.
+  - **Recherche et Insertion** : Filtrage instantané par nom, catégorie, vendeur ou fournisseur, aperçu 3D et miniature. Un **double-clic** ou un glisser-déposer insère immédiatement le composant dans la scène 3D et l'arborescence d'assemblage.
+  - **Composants d'exemple pré-compilés** : Génère automatiquement au premier lancement (si `./lib/` est vide) 2 ou 3 composants `.scmp` de démonstration prêts à l'emploi (ex. *Connecteur RJ45 panneau*, *Entretoise M3x10*, *Carte contrôleur 60x40 mm*) afin que l'utilisateur puisse tester l'assemblage immédiatement.
+
+### 4. Module Visserie & Pièces Simples Paramétriques (Fasteners, Platines, Rails DIN)
+- **Générateur B-Rep à la volée** piloté par des tables de normes JSON embarquées (`assets/standards/fasteners_iso.json`) :
+  - **Visserie métrique (`M2`, `M2.5`, `M3`, `M4`, `M5`, `M6`, `M8`, `M10`)** : Vis CHC (ISO 4762), FHC (ISO 10642), tête bombée (ISO 7380), tête hexagonale (ISO 4017), écrous hexagonaux (ISO 4032), écrous freins Nylstop (ISO 7040), rondelles plates (ISO 7089), rondelles grower, et entretoises hexagonales/cylindriques (mâle-femelle ou femelle-femelle).
+  - **Pièces mécaniques rapides** : Générateur instantané de **platines / façades rectangulaires** (largeur, hauteur, épaisseur, congés aux coins, matériau) et de **rails DIN symétriques 35 mm (EN 60715)** coupés à la longueur paramétrée, directement utilisables comme supports d'assemblage et d'usinage.
+- **Intégration intelligente** :
+  - Chaque élément généré possède automatiquement ses points d'aimantation (axe central, plan d'appui).
+  - Option de **perçage automatique associé** pour la visserie : trou de passage (jeu standard ISO 273) ou pré-trou de taraudage dans les pièces traversées, avec lamage/fraisage optionnel.
+  - Remontée automatique dans la nomenclature (BOM) avec désignation normalisée.
+
+### 5. Système d'Héritage et Liaison Dynamique (Bibliothèque -> Assemblages)
+- Lorsqu'un composant de la bibliothèque est inséré dans un assemblage, il conserve un **lien d'héritage** (`library_component_id`) vers sa définition maître dans la bibliothèque active (`get_library_dir()`).
+- Éditer le composant maître dans la bibliothèque (modification des couleurs/matériaux, métadonnées, zone Keep-Out ou points d'aimantation) met automatiquement à jour toutes les instances liées dans les assemblages ouverts ou à la réouverture d'un projet `.sasm` (avec possibilité de surcharge locale ou de réinitialisation).
+
+### 6. Assemblage Ultra-Fluide : Aimants, Règles aux Bords Modifiables à Tout Moment, Démontage et Manipulation
+- **1. Système « Mate Connector » en 2 clics (façon Onshape)** :
+  - Au survol de n'importe quelle géométrie B-Rep, détecte et affiche dynamiquement un repère magnétique sous le curseur (origine + normale + axe directeur) sur les centres de trous, centres de faces planes, milieux d'arêtes, sommets et `Snap Anchors` des `.scmp`.
+  - Clic 1 sur un connecteur de la pièce mobile -> Clic 2 sur un connecteur de la pièce cible -> plaquage et alignement instantanés avec mini-barre flottante (HUD) proposant : **Inverser la normale (Flip)**, **Pivoter 90° (`R`)** et **Décalage (`mm`)**.
+- **2. Règle & Cotes aux Bords Persistantes et Modifiables à Tout Moment** :
+  - Dès qu'un composant est posé sur une face plane support, SnapBox enregistre sa relation avec le plan support et ses deux arêtes de référence perpendiculaires.
+  - **À tout moment** (immédiatement lors de la pose ou plus tard en re-sélectionnant la pièce, même après réouverture du projet `.sasm`), les lignes de cote en mm entre la pièce et les bords de la paroi s'affichent dans le viewport et dans l'inspecteur droit.
+  - Il suffit de cliquer sur la cote affichée à l'écran (ou dans l'inspecteur) pour saisir une nouvelle valeur (ex. `15.5` + `Entrée`), inverser le bord de référence (Gauche/Droite, Haut/Bas) ou basculer la mesure entre le **centre** et le **bord extérieur** du composant.
+- **3. Boîte à Outils Complète de Positionnement et Manipulation** :
+  - **Gizmo 3D Planaire & Saisie Clavier Directe** : 3 flèches d'axes (`X`, `Y`, `Z`), 3 poignées carrées de glissement planaire (`XY`, `XZ`, `YZ` pour glisser sur une façade sans la décoller) et 3 arcs de rotation avec pas magnétique réglable et saisie numérique directe au clavier pendant le glissement.
+  - **Aligner sur une ligne & Répartir** : Sur une multi-sélection (`Shift+Clic`), aligner en 1 clic les centres ou les bords (gauche/droite/haut/bas) sur une même ligne directrice, centrer sur une paroi ou répartir à intervalles égaux entre les deux extrémités.
+  - **Symétrie / Miroir (Mirror)** : Dupliquer ou déplacer en miroir un composant ou un sous-assemblage par rapport au plan médian d'une paroi ou un axe de référence.
+  - **Duplication rapide (`Ctrl+D`) et Réseau linéaire** : Duplication instantanée d'une pièce ou d'un sous-assemblage et répétition linéaire (nombre d'occurrences + pas en mm le long d'un axe ou d'une arête).
+  - **Menu Flottant sous le Curseur (`S` ou `Espace`)** : Mini-palette contextuelle sous la souris regroupant les actions immédiates (*Aimant*, *Recoter aux bords*, *Aligner*, *Dupliquer*, *Libérer/Démonter*, *Percer l'empreinte*).
+- **4. Démontage, Libération de Contraintes et Vue Éclatée** :
+  - **Détacher / Libérer (`Démonter`)** : En 1 clic dans le menu contextuel ou l'inspecteur, supprime les contraintes d'aimantation ou de plaquage liées à une pièce pour la rendre à nouveau libre et la repositionner ailleurs sans avoir à la supprimer ni la réimporter.
+  - **Dissociation de sous-assemblages (`Ctrl+Shift+G`)** : Éclate un groupe rigide en composants individuels modifiables séparément.
+  - **Vue Éclatée Temporaire (Exploded View)** : Curseur dans la barre d'outils permettant d'écarter visuellement les pièces assemblées selon leurs normales de montage pour accéder facilement aux vis, entretoises ou composants internes, puis de revenir instantanément en position assemblée.
+- **5. Mesure Rapide, Masse & Contrôle d'Interférences** :
+  - **Pied à coulisse virtuel** : Sélection de deux entités affichant distance minimale, entraxe, diamètre de trou et deltas `ΔX, ΔY, ΔZ` en mm.
+  - **Calcul Masse / Centre de Gravité & Collisions** : Masse totale (`g` / `kg`) et détection en deux passes (Bounding Box puis booléen exact `BRepAlgoAPI_Common`) surlignant en rouge les collisions solides et en orange les intrusions dans les zones Keep-Out.
+
+### 7. Usinage Rapide Non Destructif : Perçages et Découpes Booléennes
+- **Résilience Topologique (Anti-TNP)** : Chaque opération d'usinage (perçage cylindrique, trou normalisé M2..M10 avec lamage/fraisage, ou découpe d'empreinte) est enregistrée dans l'historique de la pièce par sa **définition géométrique intrinsèque** (repère plan local + origine 2D + profil/diamètre + profondeur), pas par un index de face volatil. Modifier ou supprimer une opération recalcule proprement le solide depuis la géométrie de base.
+- **Perçage manuel guidé** : Double-clic sur une face plane (alignement automatique de la caméra perpendiculairement à la paroi) -> placement de trous avec saisie directe des cotes X/Y par rapport aux bords de la pièce.
+- **Découpe d'empreinte par composant** : Sélection d'un composant aimanté sur une paroi -> clic sur *"Percer l'empreinte"* -> soustraction booléenne automatique du profil de découpe du composant (avec jeu/tolérance paramétrable en mm) dans la paroi support.
+
+### 8. Exports Complets du Projet et de Fabrication
+Menu et Fenêtre d'Export unifiée permettant de récupérer l'intégralité du projet terminé ou une pièce spécifique dans tous les formats métiers :
+1. **Export CAO 3D Standards : Tout le Projet ou Pièces Sélectionnées (`.step` AP214/AP203, `.iges`, `.brep`)** :
+   - **Export complet de l'assemblage fini** : Construction d'une arborescence d'assemblage XCAF (`XCAFDoc_ShapeTool`) avec `STEPCAFControl_Writer` (protocole STEP AP214) afin que tout logiciel CAO externe (FreeCAD, SolidWorks, Fusion 360, Inventor, Creo) rouvre le projet SnapBox avec **chaque pièce et sous-assemblage distinct dans son arborescence**, ses coordonnées exactes, ses noms de composants, ses opérations d'usinage appliquées et ses couleurs par face/solide.
+   - **Export de pièce isolée usinée** : Exportation d'une ou plusieurs pièces sélectionnées (ex. boîtier ou façade après perçages/empreintes) ou enregistrement direct dans la bibliothèque active.
+2. **Export Vectoriel 2D SVG (Échelle 1:1 pour Microsoft Visio)** :
+   - Sélection de la vue : Vues orthographiques standards (*Face Avant*, *Face Arrière*, *Dessus*, *Dessous*, *Gauche*, *Droite*), *Vue Isométrique*, *Vue Caméra actuelle*, ou *Face sélectionnée* (pour le plan d'usinage d'une paroi).
+   - Projection orthogonale propre via OpenCASCADE (`HLRBRep_Algo`).
+   - Dimensions physiques exactes en millimètres (`width="...mm" height="...mm"` et `viewBox` en mm) pour une insertion à l'échelle 1:1 sans déformation dans Visio.
+   - Structuration en groupes SVG (`<g id="contours">`, `<g id="percages">`, `<g id="axes">`, `<g id="aretes_cachees">`) pour une conversion propre en formes Visio.
+   - Options activables : affichage des arêtes cachées en pointillés, croix d'axes sur les perçages, cotations automatiques.
+3. **Export 2D Fabrication CNC / Découpe Laser (`.dxf`)** :
+   - Export des projections orthogonales ou d'une face usinée au format **DXF R2000** à l'échelle 1:1 en mm, avec calques séparés (`CONTOURS`, `PERCAGES`, `AXES`) et primitives propres (`LINE`, `CIRCLE`, `ARC`).
+4. **Exports Maillage 3D : Impression 3D & Visualisation (`.3mf`, `.stl`, `.glb`)** :
+   - **3MF (`.3mf`)** : Export multi-corps conservant les unités en mm et les couleurs appliquées pour les slicers d'impression 3D modernes.
+   - **STL binaire (`.stl`)** : Export global de l'assemblage ou **export par lot (un fichier `.stl` par pièce)** avec flèche de maillage (`linear_deflection`) paramétrable.
+   - **glTF / GLB (`.glb`)** : Export 3D léger avec couleurs/matériaux pour visualiser instantanément l'assemblage fini dans la Visionneuse 3D de Windows.
+5. **Format Image PNG Haute Résolution & Nomenclature BOM (`.csv`)** :
+   - **PNG** : Capture nette de la vue 3D (isométrique ou caméra courante) en Full HD / 4K avec option **fond transparent (alpha)** ou fond blanc uni.
+   - **BOM (`.csv`)** : Liste agrégée des composants, pièces générées et éléments de visserie utilisés (Quantité, Nom/Désignation normalisée, Référence, Fabricant, Fournisseur, URL, Masse unitaire/totale).

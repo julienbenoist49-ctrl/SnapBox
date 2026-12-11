@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+
+# Build / distribution
+dist/
+build/*.dir
+build/work/
+*.spec.bak
+publish/
+
+# Runtime
+*.tmp
+crash.log
+settings.json
+autosave/
+
+# Outils
+.vs/
+.vscode/
+.idea/
+*.user
+node_modules/
+bin/
+obj/
+*.exe
+*.dll
+*.pdb
