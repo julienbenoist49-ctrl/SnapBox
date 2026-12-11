@@ -26,6 +26,20 @@ def run(argv: list[str] | None = None) -> int:
         print(f"{APP_NAME} {APP_VERSION}")
         return 0
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+    # le mode de rendu doit être choisi AVANT tout import de VTK / Qt OpenGL : en mode logiciel, Mesa doit être le
+    # premier « opengl32.dll » chargé dans le processus
+    from ..core.settings import load_settings, save_settings
+    from ..render import gl_support
+
+    settings = load_settings()
+    previous_fallback = settings.display.gl_fallback
+    gl_support.choose_mode(settings)
+    if settings.display.gl_fallback != previous_fallback:
+        try:
+            save_settings(settings)
+        except OSError:
+            pass
+
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QGuiApplication
     from PySide6.QtWidgets import QApplication, QMessageBox
@@ -38,7 +52,6 @@ def run(argv: list[str] | None = None) -> int:
 
     from ..core.library import Library
     from ..core.samples import ensure_samples
-    from ..core.settings import load_settings
     from .controller import Controller
     from .icons import app_icon
     from .main_window import MainWindow
@@ -46,7 +59,6 @@ def run(argv: list[str] | None = None) -> int:
 
     apply_style(app)
     app.setWindowIcon(app_icon())
-    settings = load_settings()
     library = Library.from_settings(settings)
     if len(library) == 0 and not library.read_only:
         try:
@@ -66,6 +78,19 @@ def run(argv: list[str] | None = None) -> int:
         else:
             QMessageBox.warning(win, APP_NAME, f"Fichier introuvable : {path}")
     return app.exec()
+
+
+def _gl_summary(win) -> str:
+    from ..render import gl_support
+
+    caps = win.viewport.renwin.ReportCapabilities() or ""
+    info = {}
+    for line in caps.splitlines():
+        key, _, value = line.partition(":")
+        if key.strip() in ("OpenGL vendor string", "OpenGL renderer string", "OpenGL version string"):
+            info[key.strip().split()[1]] = value.strip()
+    return (f"mode {gl_support.current_mode()} — {info.get('renderer', '?')} ({info.get('vendor', '?')}), "
+            f"OpenGL {info.get('version', '?')}")
 
 
 def _selftest(app, win, ctl, out: Path) -> int:
@@ -112,6 +137,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
         win.resize(1280, 800)
         win.show()
         step("fenêtre principale", lambda: app.processEvents())
+        step("rendu OpenGL", lambda: _gl_summary(win))
         lib = ctl.library
         step("bibliothèque", lambda: f"{len(lib)} composant(s) dans {lib.directory}")
         plate = step("platine", lambda: ctl.insert_generated("plate", {"width": 160, "height": 100, "thickness": 3,

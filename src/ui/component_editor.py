@@ -49,6 +49,7 @@ from ..core.connectors import face_connectors, nearest  # noqa: E402
 from ..core.library import ReadOnlyLibraryError  # noqa: E402
 from ..core.materials import all_materials, material_or_default, rgba_to_hex  # noqa: E402
 from ..render.camera import STANDARD_VIEWS, set_view  # noqa: E402
+from ..render import gl_support  # noqa: E402
 from ..render.scene import apply_background  # noqa: E402
 from ..render.vtk_utils import edges_polydata, face_color_array, lines_polydata, mesh_polydata  # noqa: E402
 from .icons import icon  # noqa: E402
@@ -116,7 +117,7 @@ class ComponentEditor(QDialog):
         kit.AddLightsToRenderer(self.renderer)
         rw = self.vtk.GetRenderWindow()
         rw.AddRenderer(self.renderer)
-        rw.SetMultiSamples(4)
+        rw.SetMultiSamples(gl_support.multisamples(4))
         self.iren = rw.GetInteractor()
         self.iren.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
         self.renderer.GetActiveCamera().SetParallelProjection(True)

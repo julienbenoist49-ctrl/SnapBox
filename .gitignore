@@ -32,3 +32,6 @@ obj/
 crash_native.log
 selftest/
 /lib/
+build/snapbox.ico
+build/version_info.txt
+gl_init.pending

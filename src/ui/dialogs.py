@@ -66,6 +66,10 @@ class PartsDialog(QDialog):
         self.setWindowIcon(icon("fastener"))
         self.settings = settings
         self.result_value: tuple[str, dict] | None = None
+        self._timer = QTimer(self)  # aperçu différé : créé avant les onglets (leurs signaux le déclenchent)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(120)
+        self._timer.timeout.connect(self._update_preview)
         lay = QHBoxLayout(self)
         left = QVBoxLayout()
         self.tabs = QTabWidget()
@@ -101,10 +105,6 @@ class PartsDialog(QDialog):
         right.addWidget(self.desc)
         right.addStretch(1)
         lay.addLayout(right)
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.setInterval(120)
-        self._timer.timeout.connect(self._update_preview)
         self._schedule()
 
     def _fastener_tab(self) -> QWidget:

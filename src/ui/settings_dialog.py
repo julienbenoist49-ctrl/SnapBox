@@ -191,6 +191,20 @@ class SettingsDialog(QDialog):
         f.addRow("Finesse de tessellation (flèche)", self.lin)
         f.addRow("Déviation angulaire", self.ang)
         f.addRow("", self.keepout)
+        from ..render import gl_support
+
+        self.backend = QComboBox()
+        self.backend.addItem("Automatique (repli si le pilote plante)", "auto")
+        self.backend.addItem("Carte graphique, anticrénelage MSAA", "gpu")
+        self.backend.addItem("Carte graphique sans MSAA", "gpu_nomsaa")
+        self.backend.addItem("Logiciel (compatibilité, plus lent)", "software")
+        self.backend.setCurrentIndex(max(0, self.backend.findData(d.render_backend)))
+        self.backend.setToolTip("Pris en compte au prochain démarrage. « Automatique » efface le repli mémorisé.")
+        f.addRow("Moteur de rendu", self.backend)
+        active = gl_support.MODE_LABELS.get(gl_support.current_mode(), gl_support.current_mode())
+        note = QLabel(f"Moteur actif : {active} — changement appliqué au redémarrage.")
+        note.setObjectName("hint")
+        f.addRow("", note)
         return w
 
     def _fab_tab(self) -> QWidget:
@@ -253,6 +267,10 @@ class SettingsDialog(QDialog):
         d.linear_deflection = self.lin.value()
         d.angular_deflection = self.ang.value()
         d.show_keepout = self.keepout.isChecked()
+        backend = self.backend.currentData()
+        if backend == "auto":
+            d.gl_fallback = ""  # réessayer la carte graphique au prochain démarrage
+        d.render_backend = backend
         fab = s.fabrication
         fab.cutout_clearance = self.clearance.value()
         fab.fastener_material = self.fmat.currentData()

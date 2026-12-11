@@ -44,10 +44,16 @@ def test_png_encoder_roundtrip():
     assert (w, h, ct) == (4, 3, 6)
 
 
-def test_offscreen_png_fullhd_and_alpha(tmp_path):
+@pytest.mark.parametrize("backend", ["natif", "mesa"])
+def test_offscreen_png_fullhd_and_alpha(tmp_path, backend):
+    """Rendu hors écran Full HD et RGBA ; la variante « mesa » charge le rendu logiciel (chemin de la CI et du repli)."""
     code = textwrap.dedent(f"""
         import sys
         sys.path.insert(0, {str(ROOT)!r})
+        if {backend == "mesa"!r}:
+            from src.render import gl_support
+            gl_support.apply_mode("software")
+            assert gl_support.current_mode() == "software", "Mesa (opengl32sw.dll) introuvable"
         from src.core.document import Document
         from src.core.settings import Settings
         from src.core import commands as C
@@ -57,6 +63,9 @@ def test_offscreen_png_fullhd_and_alpha(tmp_path):
         doc.execute(C.InsertGenerated("fastener", {{"type": "iso4762", "size": "M5", "length": 20}}))
         render_png(doc, {str(tmp_path / 'hd.png')!r}, 1920, 1080, transparent=False, background="studio_white")
         render_png(doc, {str(tmp_path / 'alpha.png')!r}, 800, 600, transparent=True, view="front")
+        from vtkmodules.vtkRenderingOpenGL2 import vtkWin32OpenGLRenderWindow
+        probe = vtkWin32OpenGLRenderWindow(); probe.SetOffScreenRendering(1); probe.SetSize(8, 8); probe.Render()
+        print("RENDERER", [l for l in probe.ReportCapabilities().splitlines() if "renderer string" in l])
         print("RENDER_OK")
     """)
     proc = _run(code, {"SNAPBOX_APP_ROOT": str(tmp_path)}, 300)
@@ -64,6 +73,8 @@ def test_offscreen_png_fullhd_and_alpha(tmp_path):
         if _gl_unavailable(proc) or os.environ.get("SNAPBOX_NO_GL"):
             pytest.skip("contexte OpenGL indisponible sur cette machine")
         pytest.fail(f"rendu hors écran en échec :\n{proc.stdout}\n{proc.stderr}")
+    if backend == "mesa":
+        assert "llvmpipe" in proc.stdout, proc.stdout
     hd = (tmp_path / "hd.png").read_bytes()
     assert _png_info(hd)[:2] == (1920, 1080)
     alpha = (tmp_path / "alpha.png").read_bytes()
@@ -131,3 +142,72 @@ def test_gui_selftest(tmp_path):
     # premier lancement : composants d'exemple générés dans ./lib
     assert len(list((tmp_path / "lib").glob("*.scmp"))) >= 3
     assert (tmp_path / "settings.json").is_file()
+
+DIALOGS_SCRIPT = r"""
+import sys, traceback
+sys.path.insert(0, ROOT)
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
+app = QApplication([])
+errors = []
+def box(*a, **k):
+    errors.append(("boîte", a[1:3])); return QMessageBox.Ok
+QMessageBox.warning = QMessageBox.critical = QMessageBox.information = staticmethod(box)
+from src.core.library import Library
+from src.core.samples import ensure_samples
+from src.core.settings import Settings
+from src.ui.controller import Controller
+from src.ui.main_window import MainWindow
+from src.ui import dialogs as D
+from src.ui.export_dialog import ExportDialog, FORMATS
+from src.ui.settings_dialog import SettingsDialog
+lib = Library.from_settings(Settings()); ensure_samples(lib); lib.refresh()
+ctl = Controller(Settings(), lib)
+ctl.errorRaised.connect(lambda t, m: errors.append((t, m)))
+win = MainWindow(ctl); win.show(); app.processEvents()
+plate = ctl.insert_generated("plate", {"width": 100, "height": 60, "thickness": 3})
+rj = ctl.insert_library(next(e.uuid for e in lib.search("RJ45")))
+screw = ctl.insert_generated("fastener", {"type": "iso4762", "size": "M3", "length": 10})
+ctl.select([rj]); app.processEvents()
+def attempt(name, fn):
+    try:
+        fn(); app.processEvents()
+    except Exception:
+        errors.append((name, traceback.format_exc()))
+topo = ctl.document.provider.topology(ctl.document.assembly.part(plate))
+top = max((f for f in topo.face_infos() if f.kind == "plane"), key=lambda f: f.normal[2])
+def drill():
+    d = D.DrillDialog(ctl, plate, top.index, top.center, parent=win); d.show(); app.processEvents(); d.accept()
+def export_all():
+    for code, *_ in FORMATS:
+        d = ExportDialog(ctl, win.viewport, win, code, None); d.show(); app.processEvents()
+        d.update_preview(); app.processEvents(); d.close()
+attempt("visserie/platines/rails", lambda: [D.PartsDialog(ctl.settings, win, t).close() for t in range(3)])
+attempt("perçage", drill)
+attempt("miroir", lambda: D.MirrorDialog(ctl, win).close())
+attempt("réseau linéaire", lambda: D.PatternDialog(ctl, win).close())
+attempt("duplication", lambda: D.DuplicateDialog(win).offset())
+attempt("mesure", lambda: D.MeasureDialog(win).show_lines(["a", "b"]))
+attempt("collisions", win.check_collisions)
+attempt("paramètres", lambda: SettingsDialog(ctl.settings, win).result_settings())
+attempt("exports", export_all)
+attempt("masse", win.show_mass)
+attempt("menu contextuel", lambda: win.build_context_menu(QMenu()))
+for sel in ([plate], [rj], [screw], [plate, rj], []):
+    attempt(f"inspecteur {len(sel)}", lambda s=sel: (ctl.select(s), win.inspector.refresh()))
+attempt("bibliothèque", lambda: win.show_library().close())
+ctl.document.modified = False
+win.close()
+for name, detail in errors:
+    print("ERREUR", name, detail)
+print("DIALOGS_OK" if not errors else "DIALOGS_FAIL")
+"""
+
+
+@pytest.mark.skipif(os.environ.get("SNAPBOX_SKIP_GUI") == "1", reason="tests d'interface désactivés (SNAPBOX_SKIP_GUI=1)")
+def test_every_dialog_opens(tmp_path):
+    """Ouvre chaque boîte de dialogue, chaque format d'export (avec aperçu) et chaque page de l'inspecteur."""
+    proc = _run(DIALOGS_SCRIPT.replace("sys.path.insert(0, ROOT)", f"sys.path.insert(0, {str(ROOT)!r})"),
+                {"SNAPBOX_APP_ROOT": str(tmp_path)}, 600)
+    if "DIALOGS_" not in proc.stdout and (_gl_unavailable(proc) or os.environ.get("SNAPBOX_NO_GL")):
+        pytest.skip("interface graphique indisponible (OpenGL)")
+    assert "DIALOGS_OK" in proc.stdout, f"{proc.stdout[-4000:]}\n{proc.stderr[-3000:]}"

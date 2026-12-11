@@ -32,6 +32,8 @@ class DisplaySettings:
     angular_deflection: float = 0.5
     show_keepout: bool = True
     display_mode: str = "shaded_edges"  # "shaded_edges" | "shaded" | "wireframe" | "xray"
+    render_backend: str = "auto"  # "auto" | "gpu" | "gpu_nomsaa" | "software"
+    gl_fallback: str = ""  # repli décidé après un plantage du pilote OpenGL ("" = aucun)
 
 
 @dataclass

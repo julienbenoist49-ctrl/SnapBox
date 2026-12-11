@@ -53,6 +53,7 @@ from ..render.camera import (  # noqa: E402
     world_per_pixel,
     world_to_display,
 )
+from ..render import gl_support  # noqa: E402
 from ..render.scene import COLLISION_COLOR, DISPLAY_MODES, KEEPOUT_COLOR, SceneView, apply_background  # noqa: E402
 from ..render.vtk_utils import from_vtk_matrix, lines_polydata  # noqa: E402
 from .gizmo import AXES, Gizmo  # noqa: E402
@@ -139,7 +140,7 @@ class Viewport(QWidget):
 
         self.renwin = self.vtk.GetRenderWindow()
         self.renwin.SetNumberOfLayers(2)
-        self.renwin.SetMultiSamples(4)
+        self.renwin.SetMultiSamples(gl_support.multisamples(4))
         self.renderer = vtkRenderer()
         self.renderer.SetLayer(0)
         self.renderer.SetUseFXAA(True)
@@ -388,9 +389,12 @@ class Viewport(QWidget):
     # ================================================================ rafraîchissement
     def ensure_initialized(self) -> None:
         if not self._initialized:
+            gl_support.begin_gl_init()  # témoin : un plantage natif du pilote déclenchera un repli au prochain lancement
             self.vtk.Initialize()
             self.vtk.Start()
             self._initialized = True
+            self.renwin.Render()
+            gl_support.end_gl_init()
 
     def render(self) -> None:
         self.gizmo.update_scale(self.renderer)

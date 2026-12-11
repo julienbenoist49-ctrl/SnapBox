@@ -7,6 +7,7 @@ from vtkmodules.vtkIOImage import vtkPNGWriter
 from vtkmodules.vtkRenderingCore import vtkRenderer, vtkRenderWindow, vtkWindowToImageFilter
 from vtkmodules.vtkRenderingOpenGL2 import vtkOpenGLRenderer  # noqa: F401
 
+from . import gl_support
 from .camera import STANDARD_VIEWS, set_view
 from .scene import SceneView, apply_background
 
@@ -30,7 +31,7 @@ def render_png(document, path: Path | str, width: int = 1920, height: int = 1080
     win = vtkRenderWindow()
     win.SetOffScreenRendering(1)
     win.SetAlphaBitPlanes(1)
-    win.SetMultiSamples(0 if transparent else 8)
+    win.SetMultiSamples(0 if transparent else gl_support.multisamples(8))
     win.AddRenderer(ren)
     win.SetSize(int(width), int(height))
     if transparent:

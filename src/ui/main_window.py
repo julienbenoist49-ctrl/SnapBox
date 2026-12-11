@@ -331,6 +331,10 @@ class MainWindow(QMainWindow):
         lib = self.ctl.library
         if lib.fallback_message:
             self.statusBar().showMessage(f"Bibliothèque : {lib.fallback_message}", 15000)
+        from ..render import gl_support
+
+        if gl_support.status_message():
+            QMessageBox.information(self, "Affichage 3D", gl_support.status_message())
 
     # ================================================================ état
     def _update_status(self) -> None:
