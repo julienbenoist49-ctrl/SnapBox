@@ -1,0 +1,213 @@
+"""Build portable Windows : ``dist/SnapBox/SnapBox.exe`` + ``dist/SnapBox-win64-portable.zip``.
+
+Étapes : icône et fiche de version -> PyInstaller (--onedir, spec) -> copie de assets/ et lib/ (composants d'exemple
+pré-compilés) à côté de l'exe -> auto-test ``SnapBox.exe --selftest`` -> archive ZIP.
+
+Options :
+  --skip-selftest   ne pas lancer l'auto-test de l'exécutable
+  --software-gl     auto-test avec le rendu OpenGL logiciel (Mesa de PySide6), pour les machines sans GPU (CI)
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / "build"
+DIST = ROOT / "dist"
+APP_DIR = DIST / "SnapBox"
+ZIP_PATH = DIST / "SnapBox-win64-portable.zip"
+sys.path.insert(0, str(ROOT))
+
+
+def log(msg: str) -> None:
+    print(f"[build] {msg}", flush=True)
+
+
+# ---------------------------------------------------------------------------------------------- ressources
+def make_icon(path: Path) -> None:
+    """Icône .ico multi-tailles générée à partir du logo SVG de l'application (Qt hors écran)."""
+    # plateforme hors écran pour ce seul QGuiApplication : la variable est retirée aussitôt, sinon elle serait héritée
+    # par SnapBox.exe lors de l'auto-test (plateforme Qt sans fenêtre native => plantage de VTK à l'initialisation)
+    previous = os.environ.get("QT_QPA_PLATFORM")
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, Qt
+    from PySide6.QtGui import QGuiApplication, QImage, QPainter
+    from PySide6.QtSvg import QSvgRenderer
+
+    from src.ui.icons import app_icon_svg
+
+    app = QGuiApplication.instance() or QGuiApplication([])
+    if previous is None:
+        os.environ.pop("QT_QPA_PLATFORM", None)
+    else:
+        os.environ["QT_QPA_PLATFORM"] = previous
+    renderer = QSvgRenderer(QByteArray(app_icon_svg().encode("utf-8")))
+    images = []
+    for size in (16, 24, 32, 48, 64, 128, 256):
+        img = QImage(size, size, QImage.Format_ARGB32)
+        img.fill(Qt.transparent)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.Antialiasing)
+        renderer.render(p, QRectF(0, 0, size, size))
+        p.end()
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        img.save(buf, "PNG")
+        images.append((size, bytes(buf.data())))
+    header = struct.pack("<HHH", 0, 1, len(images))
+    offset = 6 + 16 * len(images)
+    entries, blobs = b"", b""
+    for size, png in images:
+        entries += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(png), offset + len(blobs))
+        blobs += png
+    path.write_bytes(header + entries + blobs)
+    del app
+
+
+def make_version_info(path: Path) -> None:
+    from src.core.paths import APP_VERSION
+
+    parts = [int(x) for x in APP_VERSION.split(".")] + [0] * 4
+    v = tuple(parts[:4])
+    path.write_text(f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={v}, prodvers={v}, mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+  kids=[
+    StringFileInfo([StringTable('040C04B0', [
+      StringStruct('CompanyName', 'SnapBox'),
+      StringStruct('FileDescription', 'SnapBox - assemblage 3D de boîtiers et façades'),
+      StringStruct('FileVersion', '{APP_VERSION}'),
+      StringStruct('InternalName', 'SnapBox'),
+      StringStruct('OriginalFilename', 'SnapBox.exe'),
+      StringStruct('ProductName', 'SnapBox'),
+      StringStruct('ProductVersion', '{APP_VERSION}')])]),
+    VarFileInfo([VarStruct('Translation', [1036, 1200])])
+  ]
+)
+""", encoding="utf-8")
+
+
+def build_sample_library(target: Path) -> int:
+    """Composants d'exemple pré-compilés (.scmp) livrés dans ./lib à côté de l'exe."""
+    from src.core.library import Library
+    from src.core.samples import ensure_samples
+
+    target.mkdir(parents=True, exist_ok=True)
+    lib = Library(target)
+    lib.refresh()
+    ensure_samples(lib)
+    lib.refresh()
+    return len(lib)
+
+
+# ---------------------------------------------------------------------------------------------- étapes
+def run_pyinstaller() -> None:
+    for d in (APP_DIR, BUILD / "work"):
+        if d.exists():
+            shutil.rmtree(d)
+    cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN",
+           "--distpath", str(DIST), "--workpath", str(BUILD / "work"), str(BUILD / "snapbox.spec")]
+    log(" ".join(cmd))
+    subprocess.run(cmd, cwd=ROOT, check=True)
+    if not (APP_DIR / "SnapBox.exe").is_file():
+        raise SystemExit("SnapBox.exe absent après PyInstaller")
+
+
+def copy_resources() -> None:
+    shutil.copytree(ROOT / "assets", APP_DIR / "assets", dirs_exist_ok=True)
+    n = build_sample_library(APP_DIR / "lib")
+    log(f"bibliothèque d'exemple : {n} composant(s) dans {APP_DIR / 'lib'}")
+    readme = ROOT / "README.md"
+    if readme.exists():
+        shutil.copy2(readme, APP_DIR / "LISEZMOI.md")
+
+
+def _clean_runtime_files() -> None:
+    """Retire ce que l'auto-test a écrit dans le dossier portable (le zip doit rester vierge)."""
+    for leftover in ("settings.json", "crash.log", "crash_native.log", "gl_init.pending"):
+        p = APP_DIR / leftover
+        if p.exists():
+            if leftover.startswith("crash") and p.stat().st_size:
+                log(f"{leftover} :\n{p.read_text(encoding='utf-8', errors='replace')[-4000:]}")
+            p.unlink()
+    shutil.rmtree(APP_DIR / "autosave", ignore_errors=True)
+    shutil.rmtree(APP_DIR / "cache", ignore_errors=True)
+
+
+def selftest(software_gl: bool) -> None:
+    """Lance ``SnapBox.exe --selftest`` dans le vrai dossier portable et vérifie le journal produit."""
+    code, text = _selftest_once(software_gl)
+    if code != 0 or "RÉSULTAT : SUCCÈS" not in text:
+        raise SystemExit(f"auto-test de SnapBox.exe en échec (code {code:#x})")
+
+
+def _selftest_once(software_gl: bool) -> tuple[int, str]:
+    out = BUILD / "work" / "selftest"
+    if out.exists():
+        shutil.rmtree(out)
+    mesa = None
+    if software_gl:
+        import PySide6
+
+        src = Path(PySide6.__file__).parent / "opengl32sw.dll"
+        mesa = APP_DIR / "opengl32.dll"
+        shutil.copy2(src, mesa)
+        log("auto-test avec OpenGL logiciel (Mesa llvmpipe)")
+    # l'exe gelé doit résoudre settings.json, assets/ et lib/ à côté de lui-même : on teste le vrai chemin portable
+    # ni racine forcée, ni plateforme Qt héritée : l'exe doit tourner comme lancé depuis l'Explorateur
+    env = {k: v for k, v in os.environ.items() if k not in ("SNAPBOX_APP_ROOT", "QT_QPA_PLATFORM", "SNAPBOX_GL")}
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run([str(APP_DIR / "SnapBox.exe"), "--selftest", "--selftest-out", str(out)], cwd=DIST,
+                              env=env, timeout=900)
+        code = proc.returncode & 0xFFFFFFFF
+    finally:
+        if mesa is not None and mesa.exists():
+            mesa.unlink()
+        _clean_runtime_files()
+    report = out / "selftest.log"
+    text = report.read_text(encoding="utf-8") if report.exists() else "(pas de journal)"
+    print(text)
+    if code == 0 and "RÉSULTAT : SUCCÈS" in text:
+        log(f"auto-test OK en {time.perf_counter() - t0:.1f} s")
+    return code, text
+
+
+def make_zip() -> None:
+    if ZIP_PATH.exists():
+        ZIP_PATH.unlink()
+    with zipfile.ZipFile(ZIP_PATH, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for f in sorted(APP_DIR.rglob("*")):
+            if f.is_file():
+                z.write(f, Path("SnapBox") / f.relative_to(APP_DIR))
+    log(f"archive : {ZIP_PATH} ({ZIP_PATH.stat().st_size / 1e6:.1f} Mo)")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--skip-selftest", action="store_true")
+    ap.add_argument("--software-gl", action="store_true")
+    args = ap.parse_args()
+    t0 = time.perf_counter()
+    BUILD.mkdir(exist_ok=True)
+    make_icon(BUILD / "snapbox.ico")
+    make_version_info(BUILD / "version_info.txt")
+    run_pyinstaller()
+    copy_resources()
+    if not args.skip_selftest:
+        selftest(args.software_gl)
+    make_zip()
+    size = sum(f.stat().st_size for f in APP_DIR.rglob("*") if f.is_file())
+    log(f"dist/SnapBox : {size / 1e6:.0f} Mo — terminé en {time.perf_counter() - t0:.0f} s")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,4 @@
+# Tests (non embarqués dans SnapBox.exe)
+-r requirements.txt
+pytest==9.2.0
+ezdxf==1.4.5  # validation indépendante des exports DXF R2000

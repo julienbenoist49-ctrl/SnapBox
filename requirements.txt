@@ -1,0 +1,7 @@
+# SnapBox — dépendances d'exécution et de packaging (Python 3.11, Windows x64)
+# Pile allégée : OCP nu (sans cadquery), VTK, PySide6 Essentials.
+cadquery-ocp==8.0.1.1.0
+vtk==9.6.2
+PySide6-Essentials==6.12.1
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
