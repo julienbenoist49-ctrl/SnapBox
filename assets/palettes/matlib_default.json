@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "name": "MatLib SnapBox par défaut",
+  "materials": [
+    {"name": "Aluminium brut", "category": "Métal", "color": [0.78, 0.80, 0.82], "opacity": 1.0, "density": 2.70, "metallic": 0.85, "roughness": 0.45},
+    {"name": "Aluminium anodisé noir", "category": "Métal", "color": [0.12, 0.12, 0.13], "opacity": 1.0, "density": 2.70, "metallic": 0.7, "roughness": 0.5},
+    {"name": "Aluminium anodisé bleu", "category": "Métal", "color": [0.16, 0.33, 0.62], "opacity": 1.0, "density": 2.70, "metallic": 0.7, "roughness": 0.45},
+    {"name": "Inox A2", "category": "Métal", "color": [0.70, 0.71, 0.73], "opacity": 1.0, "density": 7.93, "metallic": 0.9, "roughness": 0.35},
+    {"name": "Inox A4", "category": "Métal", "color": [0.68, 0.70, 0.72], "opacity": 1.0, "density": 7.98, "metallic": 0.9, "roughness": 0.35},
+    {"name": "Acier zingué", "category": "Métal", "color": [0.66, 0.68, 0.72], "opacity": 1.0, "density": 7.85, "metallic": 0.8, "roughness": 0.5},
+    {"name": "Acier noir 12.9", "category": "Métal", "color": [0.16, 0.16, 0.17], "opacity": 1.0, "density": 7.85, "metallic": 0.7, "roughness": 0.55},
+    {"name": "Laiton", "category": "Métal", "color": [0.80, 0.66, 0.30], "opacity": 1.0, "density": 8.50, "metallic": 0.9, "roughness": 0.35},
+    {"name": "Cuivre", "category": "Métal", "color": [0.80, 0.47, 0.30], "opacity": 1.0, "density": 8.96, "metallic": 0.9, "roughness": 0.35},
+    {"name": "Or (contacts)", "category": "Métal", "color": [0.92, 0.76, 0.30], "opacity": 1.0, "density": 19.3, "metallic": 1.0, "roughness": 0.25},
+    {"name": "Plastique noir mat", "category": "Plastique", "color": [0.10, 0.10, 0.11], "opacity": 1.0, "density": 1.05, "metallic": 0.0, "roughness": 0.85},
+    {"name": "Plastique gris", "category": "Plastique", "color": [0.55, 0.56, 0.58], "opacity": 1.0, "density": 1.05, "metallic": 0.0, "roughness": 0.7},
+    {"name": "Plastique blanc", "category": "Plastique", "color": [0.93, 0.93, 0.91], "opacity": 1.0, "density": 1.05, "metallic": 0.0, "roughness": 0.6},
+    {"name": "Nylon PA6 blanc", "category": "Plastique", "color": [0.95, 0.94, 0.88], "opacity": 1.0, "density": 1.14, "metallic": 0.0, "roughness": 0.6},
+    {"name": "Polycarbonate transparent", "category": "Plastique", "color": [0.80, 0.88, 0.95], "opacity": 0.35, "density": 1.20, "metallic": 0.0, "roughness": 0.1},
+    {"name": "PMMA fumé", "category": "Plastique", "color": [0.25, 0.25, 0.28], "opacity": 0.55, "density": 1.18, "metallic": 0.0, "roughness": 0.1},
+    {"name": "Caoutchouc noir", "category": "Élastomère", "color": [0.07, 0.07, 0.07], "opacity": 1.0, "density": 1.20, "metallic": 0.0, "roughness": 0.95},
+    {"name": "PCB vert FR4", "category": "Électronique", "color": [0.05, 0.42, 0.18], "opacity": 1.0, "density": 1.85, "metallic": 0.0, "roughness": 0.45},
+    {"name": "PCB noir", "category": "Électronique", "color": [0.06, 0.07, 0.07], "opacity": 1.0, "density": 1.85, "metallic": 0.0, "roughness": 0.45},
+    {"name": "PCB bleu", "category": "Électronique", "color": [0.07, 0.20, 0.55], "opacity": 1.0, "density": 1.85, "metallic": 0.0, "roughness": 0.45},
+    {"name": "Composant CMS noir", "category": "Électronique", "color": [0.13, 0.13, 0.14], "opacity": 1.0, "density": 1.90, "metallic": 0.0, "roughness": 0.6},
+    {"name": "LED rouge", "category": "Électronique", "color": [0.95, 0.10, 0.08], "opacity": 0.85, "density": 1.20, "metallic": 0.0, "roughness": 0.2},
+    {"name": "LED verte", "category": "Électronique", "color": [0.10, 0.90, 0.25], "opacity": 0.85, "density": 1.20, "metallic": 0.0, "roughness": 0.2},
+    {"name": "LED bleue", "category": "Électronique", "color": [0.15, 0.35, 0.98], "opacity": 0.85, "density": 1.20, "metallic": 0.0, "roughness": 0.2},
+    {"name": "LED jaune", "category": "Électronique", "color": [0.98, 0.85, 0.10], "opacity": 0.85, "density": 1.20, "metallic": 0.0, "roughness": 0.2},
+    {"name": "Bois (MDF)", "category": "Divers", "color": [0.72, 0.58, 0.40], "opacity": 1.0, "density": 0.75, "metallic": 0.0, "roughness": 0.8}
+  ]
+}

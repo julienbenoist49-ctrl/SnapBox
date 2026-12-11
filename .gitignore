@@ -29,3 +29,6 @@ obj/
 *.exe
 *.dll
 *.pdb
+crash_native.log
+selftest/
+/lib/

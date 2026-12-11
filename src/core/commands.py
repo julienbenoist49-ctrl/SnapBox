@@ -1,0 +1,858 @@
+"""Commandes du modèle (pattern Command) et historique Annuler/Rétablir (``CommandStack``).
+
+Chaque commande modifie l'assemblage via ``apply(doc)`` ; la pile capture l'état avant/après
+(instantané JSON léger, sans géométrie) ce qui rend chaque action réversible de façon fiable.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Sequence
+
+from . import geometry as geo
+from . import transform as tf
+from .assembly import Group, Node, Part, PartSource, new_id
+from .constraints import MateRelation, SupportRelation
+from .fasteners import generate
+from .machining import MachiningOp, cutout_op, hole_op
+
+
+class CommandError(RuntimeError):
+    pass
+
+
+class Command:
+    label = "Modification"
+
+    def apply(self, doc) -> None:  # pragma: no cover - interface
+        raise NotImplementedError
+
+
+class CommandStack:
+    def __init__(self, doc, limit: int = 100):
+        self.doc = doc
+        self.limit = max(1, int(limit))
+        self._undo: list[tuple[str, str, str]] = []
+        self._redo: list[tuple[str, str, str]] = []
+
+    def clear(self) -> None:
+        self._undo.clear()
+        self._redo.clear()
+
+    def execute(self, command: Command) -> bool:
+        asm = self.doc.assembly
+        before = asm.snapshot()
+        try:
+            command.apply(self.doc)
+            self.doc.solve()
+        except Exception:
+            asm.restore(before)
+            raise
+        after = asm.snapshot()
+        if after == before:
+            return False
+        self._undo.append((command.label, before, after))
+        del self._undo[:-self.limit]
+        self._redo.clear()
+        self.doc.modified = True
+        self.doc.notify("changed", command)
+        return True
+
+    def undo(self) -> bool:
+        if not self._undo:
+            return False
+        label, before, after = self._undo.pop()
+        self.doc.assembly.restore(before)
+        self._redo.append((label, before, after))
+        self.doc.modified = True
+        self.doc.notify("changed", None)
+        return True
+
+    def redo(self) -> bool:
+        if not self._redo:
+            return False
+        label, before, after = self._redo.pop()
+        self.doc.assembly.restore(after)
+        self._undo.append((label, before, after))
+        self.doc.modified = True
+        self.doc.notify("changed", None)
+        return True
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo)
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._redo)
+
+    @property
+    def undo_label(self) -> str:
+        return self._undo[-1][0] if self._undo else ""
+
+    @property
+    def redo_label(self) -> str:
+        return self._redo[-1][0] if self._redo else ""
+
+
+# ====================================================================== utilitaires
+def move_node_world(doc, node_id: str, new_world: tf.Mat) -> None:
+    """Déplace un nœud ; une relation compatible est mise à jour, sinon la pièce est libérée."""
+    asm = doc.assembly
+    node = asm.node(node_id)
+    rel = node.constraint
+    if rel is not None:
+        if rel.target in asm.nodes:
+            ok = rel.update_from_world(new_world, asm.world(rel.target), lambda r: doc.node_extents(node, r))
+            if not ok:
+                node.constraint = None
+        else:
+            node.constraint = None
+    asm.set_world(node_id, tf.orthonormalize(new_world))
+
+
+def make_library_part(doc, uid: str, world: tf.Mat | None = None, name: str | None = None) -> Part:
+    d = doc.library.definition(uid) if doc.library is not None else None
+    if d is None:
+        raise CommandError("Composant introuvable dans la bibliothèque active.")
+    part = Part(new_id("p"), doc.assembly.unique_name(name or d.name), source=PartSource("library", component_uuid=uid))
+    part.local = world or tf.identity()
+    return part
+
+
+def make_generated_part(doc, generator: str, params: dict[str, Any], world: tf.Mat | None = None, name: str | None = None) -> Part:
+    g = generate(generator, params)
+    short = name or g.name.split(" – ")[0]
+    part = Part(new_id("p"), doc.assembly.unique_name(short), source=PartSource("generated", generator=generator, params=dict(params)))
+    part.local = world or tf.identity()
+    return part
+
+
+# ====================================================================== insertion / suppression
+@dataclass
+class AddNode(Command):
+    node: Node
+    parent: str | None = None
+    label: str = "Ajouter"
+
+    def apply(self, doc) -> None:
+        doc.assembly.add(self.node, self.parent)
+
+
+@dataclass
+class InsertLibraryComponent(Command):
+    uid: str
+    world: tf.Mat = field(default_factory=tf.identity)
+    parent: str | None = None
+    created_id: str = ""
+    label: str = "Insérer un composant"
+
+    def apply(self, doc) -> None:
+        part = make_library_part(doc, self.uid, None)
+        doc.assembly.add(part, self.parent)
+        doc.assembly.set_world(part.id, self.world)
+        self.created_id = part.id
+
+
+@dataclass
+class InsertGenerated(Command):
+    generator: str
+    params: dict[str, Any]
+    world: tf.Mat = field(default_factory=tf.identity)
+    parent: str | None = None
+    name: str | None = None
+    created_id: str = ""
+    label: str = "Insérer une pièce générée"
+
+    def apply(self, doc) -> None:
+        part = make_generated_part(doc, self.generator, self.params, None, self.name)
+        doc.assembly.add(part, self.parent)
+        doc.assembly.set_world(part.id, self.world)
+        self.created_id = part.id
+
+
+@dataclass
+class InsertImported(Command):
+    key: str
+    data: bytes
+    name: str
+    world: tf.Mat = field(default_factory=tf.identity)
+    file_name: str = ""
+    color: tuple | None = None
+    created_id: str = ""
+    label: str = "Importer une pièce"
+
+    def apply(self, doc) -> None:
+        doc.assembly.embedded[self.key] = self.data
+        part = Part(new_id("p"), doc.assembly.unique_name(self.name),
+                    source=PartSource("imported", shape_key=self.key, file_name=self.file_name))
+        part.color_override = self.color
+        doc.assembly.add(part, None)
+        doc.assembly.set_world(part.id, self.world)
+        self.created_id = part.id
+
+
+@dataclass
+class DeleteNodes(Command):
+    ids: list[str]
+    label: str = "Supprimer"
+
+    def apply(self, doc) -> None:
+        for nid in doc.assembly.top_level(self.ids):
+            if nid in doc.assembly.nodes:
+                doc.assembly.remove(nid)
+
+
+# ====================================================================== propriétés
+@dataclass
+class Rename(Command):
+    node_id: str
+    name: str
+    label: str = "Renommer"
+
+    def apply(self, doc) -> None:
+        if not self.name.strip():
+            raise CommandError("Nom vide")
+        doc.assembly.node(self.node_id).name = self.name.strip()
+
+
+@dataclass
+class SetVisible(Command):
+    ids: list[str]
+    visible: bool
+    label: str = "Afficher/Masquer"
+
+    def apply(self, doc) -> None:
+        for nid in self.ids:
+            doc.assembly.node(nid).visible = self.visible
+
+
+@dataclass
+class SetColor(Command):
+    ids: list[str]
+    rgba: tuple | None
+    label: str = "Couleur"
+
+    def apply(self, doc) -> None:
+        for p in _parts_of(doc, self.ids):
+            p.color_override = tuple(self.rgba) if self.rgba is not None else None
+
+
+@dataclass
+class SetMaterial(Command):
+    ids: list[str]
+    material: str
+    label: str = "Matériau"
+
+    def apply(self, doc) -> None:
+        for p in _parts_of(doc, self.ids):
+            p.material_override = self.material
+            p.color_override = None
+
+
+@dataclass
+class SetMeta(Command):
+    node_id: str
+    key: str
+    value: str
+    label: str = "Métadonnée"
+
+    def apply(self, doc) -> None:
+        p = doc.assembly.part(self.node_id)
+        if self.value == "" and self.key in p.meta_overrides:
+            del p.meta_overrides[self.key]
+        else:
+            p.meta_overrides[self.key] = self.value
+
+
+@dataclass
+class ResetOverrides(Command):
+    ids: list[str]
+    label: str = "Réinitialiser les surcharges"
+
+    def apply(self, doc) -> None:
+        for p in _parts_of(doc, self.ids):
+            p.color_override = None
+            p.material_override = ""
+            p.meta_overrides = {}
+
+
+@dataclass
+class ChangeParams(Command):
+    part_id: str
+    params: dict[str, Any]
+    label: str = "Paramètres"
+
+    def apply(self, doc) -> None:
+        p = doc.assembly.part(self.part_id)
+        if p.source.kind != "generated":
+            raise CommandError("Pièce non paramétrique")
+        old_name = generate(p.source.generator, p.source.params).name.split(" – ")[0]
+        p.source.params = {**p.source.params, **self.params}
+        new_name = generate(p.source.generator, p.source.params).name.split(" – ")[0]
+        if p.name.startswith(old_name):
+            p.name = doc.assembly.unique_name(new_name)
+        refresh_supports(doc, p.id)
+
+
+def refresh_supports(doc, target_id: str) -> None:
+    """Après une modification paramétrique d'une pièce support (épaisseur, dimensions d'une platine), recale le
+    plan d'appui et les bords de référence des pièces posées dessus : les cotes aux bords restent valables."""
+    asm = doc.assembly
+    planes = [f for f in doc.provider.topology(asm.part(target_id)).face_infos() if f.kind == "plane"]
+    for node in asm.nodes.values():
+        rel = node.constraint
+        if not isinstance(rel, SupportRelation) or rel.target != target_id:
+            continue
+        same = [f for f in planes if tf.dot(f.normal, rel.plane_normal) > 1.0 - 1e-6]
+        if not same:
+            continue
+
+        def offset(f, rel=rel):
+            return abs(tf.dot(tf.sub(f.center, rel.plane_origin), rel.plane_normal))
+
+        best = min(same, key=lambda f: (round(offset(f), 6), -f.area))
+        rel.plane_origin = tuple(best.center)
+        if best.xdir and best.uv_bounds:
+            u0, u1, v0, v1 = best.uv_bounds
+            d = tf.dot(tf.normalize(best.xdir), rel.plane_u)
+            if d > 0.999:
+                rel.bounds = (u0, u1, v0, v1)
+            elif d < -0.999:
+                rel.bounds = (-u1, -u0, -v1, -v0)
+
+
+def _parts_of(doc, ids) -> list[Part]:
+    out: list[Part] = []
+    for nid in ids:
+        if nid in doc.assembly.nodes:
+            out.extend(doc.assembly.parts_under(nid))
+    return out
+
+
+# ====================================================================== placement
+@dataclass
+class SetWorld(Command):
+    matrices: dict[str, tf.Mat]
+    label: str = "Déplacer"
+
+    def apply(self, doc) -> None:
+        for nid, m in self.matrices.items():
+            move_node_world(doc, nid, m)
+
+
+@dataclass
+class MoveBy(Command):
+    ids: list[str]
+    delta: tf.Mat
+    label: str = "Déplacer"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        for nid in asm.top_level(self.ids):
+            move_node_world(doc, nid, tf.mul(self.delta, asm.world(nid)))
+
+
+@dataclass
+class SetPlacement(Command):
+    node_id: str
+    position: tf.Vec
+    rotation: tf.Vec  # degrés (rx, ry, rz)
+    label: str = "Placement"
+
+    def apply(self, doc) -> None:
+        move_node_world(doc, self.node_id, tf.from_euler_xyz(*self.rotation, self.position))
+
+
+# ====================================================================== sous-assemblages
+@dataclass
+class GroupNodes(Command):
+    ids: list[str]
+    name: str = "Sous-assemblage"
+    group_id: str = ""
+    label: str = "Grouper"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        ids = asm.top_level(self.ids)
+        if not ids:
+            raise CommandError("Sélection vide")
+        parent = asm.node(ids[0]).parent
+        siblings = asm.children_of(parent)
+        index = min((siblings.index(i) for i in ids if i in siblings), default=None)
+        b = geo.bounds_union(filter(None, (doc.provider.node_world_bounds(asm, i) for i in ids)))
+        center = geo.bounds_center(b) if b else (0.0, 0.0, 0.0)
+        g = Group(self.group_id or new_id("g"), asm.unique_name(self.name))
+        asm.add(g, parent, index)
+        asm.set_world(g.id, tf.translation(center[0], center[1], b[2] if b else 0.0))
+        for nid in ids:
+            asm.reparent(nid, g.id, keep_world=True)
+        self.group_id = g.id
+
+
+@dataclass
+class Ungroup(Command):
+    group_id: str
+    label: str = "Dissocier"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        g = asm.node(self.group_id)
+        if not isinstance(g, Group):
+            raise CommandError("Ce n'est pas un sous-assemblage")
+        parent = g.parent
+        index = asm.children_of(parent).index(g.id)
+        for k, child in enumerate(list(g.children)):
+            asm.reparent(child, parent, index + k, keep_world=True)
+        # une relation portée par le groupe est perdue (démontage)
+        asm.remove(g.id)
+
+
+@dataclass
+class Reparent(Command):
+    """Glisser-déposer dans l'arborescence : déplace des nœuds dans un sous-assemblage (position conservée)."""
+
+    ids: list[str]
+    parent: str | None
+    label: str = "Réorganiser"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        if self.parent is not None and not isinstance(asm.node(self.parent), Group):
+            raise CommandError("La destination n'est pas un sous-assemblage")
+        for nid in asm.top_level(self.ids):
+            if nid == self.parent or (self.parent is not None and nid in asm.ancestors(self.parent)):
+                raise CommandError("Impossible de placer un sous-assemblage dans lui-même")
+            asm.reparent(nid, self.parent, keep_world=True)
+
+
+# ====================================================================== relations
+@dataclass
+class Detach(Command):
+    ids: list[str]
+    label: str = "Libérer / Démonter"
+
+    def apply(self, doc) -> None:
+        for nid in self.ids:
+            doc.assembly.node(nid).constraint = None
+
+
+def _best_reference(rel: SupportRelation, ext) -> None:
+    """Choisit pour chaque axe le bord de référence le plus proche."""
+    for axis in ("u", "v"):
+        candidates = []
+        for ref in ("min", "max"):
+            probe = SupportRelation.from_dict(rel.to_dict())
+            probe.set_reference(axis, ref=ref, ext=ext)
+            candidates.append((round(abs(probe.du if axis == "u" else probe.dv), 6), 0 if ref == "min" else 1, ref))
+        rel.set_reference(axis, ref=min(candidates)[2], ext=ext)
+
+
+@dataclass
+class MateNodes(Command):
+    """Aimantation en 2 clics : repère mobile -> repère cible (plaquage), avec pose sur face plane."""
+
+    moving_id: str
+    moving_frame: tuple  # (origine, normale, x) dans le repère du nœud mobile
+    target_id: str
+    target_frame: tuple  # (origine, normale, x) dans le repère de la pièce cible
+    flip: bool = False
+    angle: float = 0.0
+    offset: float = 0.0
+    support: tuple | None = None  # (origine, normale, u, bornes) de la face plane cible
+    dim_mode: str = "center"
+    label: str = "Aimanter"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        if self.moving_id == self.target_id:
+            raise CommandError("Impossible d'aimanter une pièce sur elle-même")
+        if doc.would_cycle(self.moving_id, self.target_id):
+            raise CommandError("Relation circulaire : la cible dépend déjà de la pièce mobile")
+        moving = asm.node(self.moving_id)
+        mo, mn, mx = (tf.vec(v) for v in self.moving_frame)
+        to, tn, tx = (tf.vec(v) for v in self.target_frame)
+        mate = MateRelation(self.target_id, to, tf.normalize(tn), tf.normalize(tx), mo, tf.normalize(mn), tf.normalize(mx),
+                            self.flip, self.angle, self.offset)
+        target_world = asm.world(self.target_id)
+        world = mate.world(target_world)
+        relation = mate
+        if self.support is not None:
+            po, pn, pu, bounds = self.support
+            rel = SupportRelation(self.target_id, tf.vec(po), tf.normalize(pn), tf.normalize(pu), tuple(bounds), mo,
+                                  tf.normalize(mn), tf.normalize(mx), mode_u=self.dim_mode, mode_v=self.dim_mode, flip=self.flip)
+            if rel.update_from_world(world, target_world, lambda r: doc.node_extents(moving, r)):
+                _best_reference(rel, doc.node_extents(moving, rel))
+                relation = rel
+        moving.constraint = relation
+        asm.set_world(self.moving_id, world)
+
+
+@dataclass
+class SetRelation(Command):
+    node_id: str
+    changes: dict[str, Any]
+    label: str = "Modifier la relation"
+
+    def apply(self, doc) -> None:
+        node = doc.assembly.node(self.node_id)
+        rel = node.constraint
+        if rel is None:
+            raise CommandError("Aucune relation sur cette pièce")
+        for key, value in self.changes.items():
+            if not hasattr(rel, key):
+                raise CommandError(f"paramètre inconnu : {key}")
+            setattr(rel, key, value)
+
+
+@dataclass
+class SetEdgeReference(Command):
+    node_id: str
+    axis: str  # "u" | "v"
+    ref: str | None = None
+    mode: str | None = None
+    label: str = "Référence de cote"
+
+    def apply(self, doc) -> None:
+        node = doc.assembly.node(self.node_id)
+        rel = node.constraint
+        if not isinstance(rel, SupportRelation):
+            raise CommandError("La pièce n'est pas posée sur une face")
+        rel.set_reference(self.axis, self.ref, self.mode, doc.node_extents(node, rel))
+
+
+@dataclass
+class CenterOnSupport(Command):
+    node_id: str
+    axes: str = "uv"
+    label: str = "Centrer sur la paroi"
+
+    def apply(self, doc) -> None:
+        node = doc.assembly.node(self.node_id)
+        rel = node.constraint
+        if not isinstance(rel, SupportRelation):
+            raise CommandError("La pièce n'est pas posée sur une face")
+        umin, umax, vmin, vmax = rel.bounds
+        if "u" in self.axes:
+            rel.ref_u, rel.mode_u, rel.du = "min", "center", (umax - umin) / 2.0
+        if "v" in self.axes:
+            rel.ref_v, rel.mode_v, rel.dv = "min", "center", (vmax - vmin) / 2.0
+
+
+# ====================================================================== usinage
+@dataclass
+class AddOp(Command):
+    part_id: str
+    op: MachiningOp
+    label: str = "Perçage"
+
+    def apply(self, doc) -> None:
+        doc.assembly.part(self.part_id).ops.append(self.op.copy())
+
+
+@dataclass
+class RemoveOp(Command):
+    part_id: str
+    op_id: str
+    label: str = "Supprimer l'usinage"
+
+    def apply(self, doc) -> None:
+        p = doc.assembly.part(self.part_id)
+        p.ops = [op for op in p.ops if op.id != self.op_id]
+
+
+@dataclass
+class UpdateOp(Command):
+    part_id: str
+    op_id: str
+    changes: dict[str, Any]
+    label: str = "Modifier l'usinage"
+
+    def apply(self, doc) -> None:
+        p = doc.assembly.part(self.part_id)
+        for i, op in enumerate(p.ops):
+            if op.id == self.op_id:
+                d = op.to_dict()
+                d.update(self.changes)
+                p.ops[i] = MachiningOp.from_dict(d)
+                return
+        raise CommandError("Opération introuvable")
+
+
+def support_of(doc, node_id: str) -> str | None:
+    node = doc.assembly.node(node_id)
+    rel = node.constraint
+    if rel is not None and isinstance(doc.assembly.nodes.get(rel.target), Part):
+        return rel.target
+    return None
+
+
+@dataclass
+class DrillFootprint(Command):
+    """Découpe d'empreinte associative du composant dans sa paroi support."""
+
+    component_id: str
+    support_id: str | None = None
+    clearance: float = 0.2
+    label: str = "Percer l'empreinte"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        comp = asm.part(self.component_id)
+        info = doc.provider.info(comp)
+        if info.cutout is None or not info.cutout.features:
+            raise CommandError(f"« {info.name} » ne définit pas de contour d'empreinte.")
+        support_id = self.support_id or support_of(doc, comp.id)
+        if not support_id:
+            raise CommandError("Aucune paroi support : aimantez d'abord le composant sur une face.")
+        support = asm.part(support_id)
+        frame = tf.chain(tf.inverse(asm.world(support.id)), asm.world(comp.id), info.cutout.frame())
+        op = cutout_op(tf.get_translation(frame), tf.axis_z(frame), tf.axis_x(frame), info.cutout.features,
+                       self.clearance, linked_instance=comp.id, label=f"Empreinte {comp.name}")
+        support.ops = [o for o in support.ops if o.linked_instance != comp.id]
+        support.ops.append(op)
+
+
+@dataclass
+class DrillFastenerHoles(Command):
+    """Perçage automatique associé à une vis : passage (ISO 273) et/ou taraudage dans les pièces traversées."""
+
+    fastener_id: str
+    mode: str = "clearance"  # "clearance" | "tap"
+    fit: str = "medium"
+    counterbore: bool = False
+    label: str = "Percer pour la vis"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        f = asm.part(self.fastener_id)
+        info = doc.provider.info(f)
+        hole = info.hole
+        if hole is None:
+            raise CommandError("Cette pièce n'est pas un élément de visserie.")
+        length = hole.length if hole.length > 0 else 0.0
+        if length <= 0:
+            raise CommandError("Cet élément ne traverse pas de pièce (pas de tige).")
+        W = asm.world(f.id)
+        origin = tf.apply_point(W, hole.origin)
+        direction = tf.normalize(tf.apply_vector(W, hole.direction))
+        seg_b = geo.bounds_union([
+            (*[min(a, b) for a, b in zip(origin, tf.add(origin, tf.scale(direction, length)))],
+             *[max(a, b) for a, b in zip(origin, tf.add(origin, tf.scale(direction, length)))])
+        ])
+        hits = []
+        for p in asm.parts():
+            if p.id == f.id or not asm.is_visible(p.id):
+                continue
+            pinfo = doc.provider.info(p)
+            if pinfo.is_fastener:
+                continue
+            if not geo.bounds_overlap(doc.provider.world_bounds(asm, p), seg_b, hole.nominal):
+                continue
+            ts = [t for t in geo.line_intersections(doc.provider.world_shape(asm, p), origin, direction) if -0.05 <= t <= length + 0.05]
+            if ts:
+                hits.append((min(ts), p))
+        if not hits:
+            raise CommandError("Aucune pièce traversée par la tige de la vis.")
+        hits.sort(key=lambda h: h[0])
+        for i, (t, p) in enumerate(hits):
+            inv = tf.inverse(asm.world(p.id))
+            entry = tf.add(origin, tf.scale(direction, t))
+            o_l = tf.apply_point(inv, entry)
+            d_l = tf.normalize(tf.apply_vector(inv, direction))
+            tapped = self.mode == "tap" and i == len(hits) - 1
+            kwargs: dict[str, Any] = {}
+            if tapped:
+                diameter = hole.tap_drill
+                kwargs["thread"] = hole.size
+            else:
+                diameter = hole.clearance.get(self.fit, hole.clearance.get("medium", hole.nominal * 1.1))
+                if i == 0 and hole.countersink_diameter:
+                    kwargs["countersink_diameter"] = hole.countersink_diameter
+                if i == 0 and self.counterbore and hole.counterbore_diameter:
+                    kwargs["counterbore_diameter"] = hole.counterbore_diameter
+                    kwargs["counterbore_depth"] = hole.counterbore_depth
+            label = f"{'Taraudage' if tapped else 'Passage'} {hole.size} ({f.name})"
+            op = hole_op(o_l, d_l, tf.any_perpendicular(d_l), diameter=diameter, label=label, **kwargs)
+            # évite les doublons coaxiaux
+            p.ops = [o for o in p.ops if not (o.kind == "hole" and _coaxial(o, op))]
+            p.ops.append(op)
+
+
+def _coaxial(a: MachiningOp, b: MachiningOp, tol: float = 1e-3) -> bool:
+    if abs(abs(tf.dot(a.direction, b.direction)) - 1.0) > 1e-6:
+        return False
+    d = tf.sub(a.origin, b.origin)
+    perp = tf.sub(d, tf.scale(a.direction, tf.dot(d, a.direction)))
+    return tf.norm(perp) < tol
+
+
+# ====================================================================== duplication / réseaux / miroir
+def _place_copy(doc, new_root: str, id_map: dict[str, str], world: tf.Mat) -> None:
+    asm = doc.assembly
+    node = asm.node(new_root)
+    if node.constraint is not None and node.constraint.target not in id_map.values():
+        if isinstance(node.constraint, SupportRelation):
+            ok = node.constraint.update_from_world(world, asm.world(node.constraint.target), lambda r: doc.node_extents(node, r))
+            if not ok:
+                node.constraint = None
+        else:
+            node.constraint = None
+    asm.set_world(new_root, world)
+
+
+@dataclass
+class Duplicate(Command):
+    ids: list[str]
+    offset: tf.Vec = (10.0, 10.0, 0.0)
+    created: list[str] = field(default_factory=list)
+    label: str = "Dupliquer"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        self.created = []
+        for nid in asm.top_level(self.ids):
+            world = asm.world(nid)
+            root, id_map = asm.clone_subtree(nid)
+            asm.node(root).name = asm.unique_name(asm.node(nid).name)
+            _place_copy(doc, root, id_map, tf.mul(tf.translation(*self.offset), world))
+            self.created.append(root)
+
+
+@dataclass
+class LinearPattern(Command):
+    ids: list[str]
+    count: int = 3
+    step: tf.Vec = (20.0, 0.0, 0.0)
+    created: list[str] = field(default_factory=list)
+    label: str = "Répétition linéaire"
+
+    def apply(self, doc) -> None:
+        if self.count < 2:
+            raise CommandError("Le nombre d'occurrences doit être ≥ 2")
+        asm = doc.assembly
+        self.created = []
+        for nid in asm.top_level(self.ids):
+            world = asm.world(nid)
+            for i in range(1, self.count):
+                root, id_map = asm.clone_subtree(nid)
+                asm.node(root).name = asm.unique_name(asm.node(nid).name)
+                _place_copy(doc, root, id_map, tf.mul(tf.translation(*tf.scale(self.step, i)), world))
+                self.created.append(root)
+
+
+@dataclass
+class Mirror(Command):
+    ids: list[str]
+    point: tf.Vec
+    normal: tf.Vec
+    copy: bool = True
+    created: list[str] = field(default_factory=list)
+    label: str = "Symétrie / Miroir"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        self.created = []
+        for nid in asm.top_level(self.ids):
+            mirrored = tf.mirror_placement(asm.world(nid), self.point, self.normal)
+            if self.copy:
+                root, id_map = asm.clone_subtree(nid)
+                asm.node(root).name = asm.unique_name(asm.node(nid).name + " (miroir)")
+                _place_copy(doc, root, id_map, mirrored)
+                self.created.append(root)
+            else:
+                move_node_world(doc, nid, mirrored)
+
+
+# ====================================================================== alignement
+AXES = {"x": 0, "y": 1, "z": 2}
+
+
+@dataclass
+class Align(Command):
+    """Aligne les bords (min/max) ou les centres sur ceux du premier élément sélectionné."""
+
+    ids: list[str]
+    axis: str = "x"
+    mode: str = "center"  # "min" | "center" | "max"
+    label: str = "Aligner"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        ids = asm.top_level(self.ids)
+        if len(ids) < 2:
+            raise CommandError("Sélectionnez au moins deux éléments (Maj+clic)")
+        k = AXES[self.axis]
+        bounds = {i: doc.provider.node_world_bounds(asm, i) for i in ids}
+
+        def value(b):
+            if self.mode == "min":
+                return b[k]
+            if self.mode == "max":
+                return b[k + 3]
+            return (b[k] + b[k + 3]) / 2.0
+
+        ref = value(bounds[ids[0]])
+        for nid in ids[1:]:
+            delta = ref - value(bounds[nid])
+            if abs(delta) < 1e-9:
+                continue
+            t = [0.0, 0.0, 0.0]
+            t[k] = delta
+            move_node_world(doc, nid, tf.mul(tf.translation(*t), asm.world(nid)))
+
+
+@dataclass
+class Distribute(Command):
+    ids: list[str]
+    axis: str = "x"
+    label: str = "Répartir"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        ids = asm.top_level(self.ids)
+        if len(ids) < 3:
+            raise CommandError("Sélectionnez au moins trois éléments")
+        k = AXES[self.axis]
+        centers = []
+        for nid in ids:
+            b = doc.provider.node_world_bounds(asm, nid)
+            centers.append(((b[k] + b[k + 3]) / 2.0, nid))
+        centers.sort()
+        first, last = centers[0][0], centers[-1][0]
+        step = (last - first) / (len(centers) - 1)
+        for i, (c, nid) in enumerate(centers[1:-1], start=1):
+            delta = first + i * step - c
+            t = [0.0, 0.0, 0.0]
+            t[k] = delta
+            move_node_world(doc, nid, tf.mul(tf.translation(*t), asm.world(nid)))
+
+
+@dataclass
+class RotateAround(Command):
+    ids: list[str]
+    axis: tf.Vec
+    angle: float
+    center: tf.Vec | None = None
+    label: str = "Pivoter"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        for nid in asm.top_level(self.ids):
+            c = self.center
+            if c is None:
+                b = doc.provider.node_world_bounds(asm, nid)
+                c = geo.bounds_center(b) if b else tf.get_translation(asm.world(nid))
+            move_node_world(doc, nid, tf.mul(tf.rotation(self.axis, self.angle, c), asm.world(nid)))
+
+
+def angle_snap(value: float, step: float) -> float:
+    if step <= 0:
+        return value
+    return round(value / step) * step
+
+
+def distance_snap(value: float, step: float) -> float:
+    if step <= 0:
+        return value
+    return round(value / step) * step

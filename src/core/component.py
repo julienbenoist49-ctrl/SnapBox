@@ -1,0 +1,285 @@
+"""Définition d'un composant de bibliothèque (``manifest.json`` du ``.scmp``, ``schema_version`` = 1)."""
+from __future__ import annotations
+
+import datetime as _dt
+import uuid as _uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import transform as tf
+from .materials import DEFAULT_COLOR, RGBA, normalize_rgba
+
+SCHEMA_VERSION = 1
+
+
+def now_iso() -> str:
+    return _dt.datetime.now().replace(microsecond=0).isoformat()
+
+
+def new_uuid() -> str:
+    return str(_uuid.uuid4())
+
+
+def _v(value, default=(0.0, 0.0, 0.0)) -> tf.Vec:
+    if value is None:
+        return tuple(default)
+    return tf.vec(value)
+
+
+# ---------------------------------------------------------------------- ancres
+@dataclass
+class Anchor:
+    """Point d'aimantation : origine, normale extérieure de la surface d'appui, axe x."""
+
+    name: str = "Appui"
+    origin: tf.Vec = (0.0, 0.0, 0.0)
+    normal: tf.Vec = (0.0, 0.0, -1.0)
+    xdir: tf.Vec = (1.0, 0.0, 0.0)
+    kind: str = "mount"  # "mount" (plaquage) | "axis" (vissage/insertion) | "custom"
+
+    def frame(self) -> tf.Mat:
+        return tf.from_frame(self.origin, self.xdir, self.normal)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "origin": list(self.origin),
+            "normal": list(self.normal),
+            "xdir": list(self.xdir),
+            "kind": self.kind,
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "Anchor":
+        return cls(
+            name=d.get("name", "Appui"),
+            origin=_v(d.get("origin")),
+            normal=tf.normalize(_v(d.get("normal"), (0, 0, -1))),
+            xdir=tf.normalize(_v(d.get("xdir"), (1, 0, 0))),
+            kind=d.get("kind", "mount"),
+        )
+
+
+# ---------------------------------------------------------------------- empreinte
+@dataclass
+class CutoutFeature:
+    """Élément 2D d'une empreinte dans le plan de découpe (coordonnées x, y en mm)."""
+
+    shape: str = "rect"  # "rect" | "circle" | "obround" | "polygon"
+    x: float = 0.0
+    y: float = 0.0
+    width: float = 10.0
+    height: float = 10.0
+    diameter: float = 10.0
+    corner_radius: float = 0.0
+    points: list[tuple[float, float]] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"shape": self.shape, "x": self.x, "y": self.y}
+        if self.shape in ("rect", "obround"):
+            d.update(width=self.width, height=self.height, corner_radius=self.corner_radius)
+        elif self.shape == "circle":
+            d.update(diameter=self.diameter)
+        elif self.shape == "polygon":
+            d.update(points=[list(p) for p in self.points])
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "CutoutFeature":
+        return cls(
+            shape=d.get("shape", "rect"),
+            x=float(d.get("x", 0.0)),
+            y=float(d.get("y", 0.0)),
+            width=float(d.get("width", 10.0)),
+            height=float(d.get("height", 10.0)),
+            diameter=float(d.get("diameter", 10.0)),
+            corner_radius=float(d.get("corner_radius", 0.0)),
+            points=[tuple(float(c) for c in p) for p in d.get("points", [])],
+        )
+
+    def describe(self) -> str:
+        if self.shape == "circle":
+            return f"Ø{self.diameter:g}"
+        if self.shape in ("rect", "obround"):
+            return f"{self.width:g}×{self.height:g}"
+        return f"polygone {len(self.points)} pts"
+
+
+@dataclass
+class CutoutProfile:
+    """Contour d'empreinte : plan de découpe (repère local du composant) + éléments 2D."""
+
+    origin: tf.Vec = (0.0, 0.0, 0.0)
+    normal: tf.Vec = (0.0, 0.0, -1.0)  # sens de pénétration dans la paroi support
+    xdir: tf.Vec = (1.0, 0.0, 0.0)
+    features: list[CutoutFeature] = field(default_factory=list)
+
+    def frame(self) -> tf.Mat:
+        return tf.from_frame(self.origin, self.xdir, self.normal)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "origin": list(self.origin),
+            "normal": list(self.normal),
+            "xdir": list(self.xdir),
+            "features": [f.to_dict() for f in self.features],
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any] | None) -> "CutoutProfile | None":
+        if not d:
+            return None
+        return cls(
+            origin=_v(d.get("origin")),
+            normal=tf.normalize(_v(d.get("normal"), (0, 0, -1))),
+            xdir=tf.normalize(_v(d.get("xdir"), (1, 0, 0))),
+            features=[CutoutFeature.from_dict(f) for f in d.get("features", [])],
+        )
+
+
+# ---------------------------------------------------------------------- dégagement
+@dataclass
+class KeepOutZone:
+    """Volume de réserve (boîte dans le repère local du composant)."""
+
+    min: tf.Vec = (-10.0, -10.0, -30.0)
+    max: tf.Vec = (10.0, 10.0, 0.0)
+    label: str = "Dégagement"
+
+    def bounds(self) -> tuple[float, ...]:
+        return (*self.min, *self.max)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"min": list(self.min), "max": list(self.max), "label": self.label}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any] | None) -> "KeepOutZone | None":
+        if not d:
+            return None
+        lo, hi = _v(d.get("min")), _v(d.get("max"))
+        lo2 = tuple(min(a, b) for a, b in zip(lo, hi))
+        hi2 = tuple(max(a, b) for a, b in zip(lo, hi))
+        return cls(lo2, hi2, d.get("label", "Dégagement"))
+
+
+# ---------------------------------------------------------------------- définition
+@dataclass
+class ComponentDefinition:
+    uuid: str = field(default_factory=new_uuid)
+    name: str = "Composant"
+    reference: str = ""
+    category: str = "Divers"
+    manufacturer: str = ""
+    supplier: str = ""
+    url: str = ""
+    description: str = ""
+    material: str = ""
+    density: float = 1.0
+    body_color: RGBA = DEFAULT_COLOR
+    face_colors: dict[int, RGBA] = field(default_factory=dict)
+    anchors: list[Anchor] = field(default_factory=list)
+    cutout: CutoutProfile | None = None
+    keepout: KeepOutZone | None = None
+    bbox: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    revision: int = 1
+    created: str = field(default_factory=now_iso)
+    modified: str = field(default_factory=now_iso)
+    source_file: str = ""
+    tags: list[str] = field(default_factory=list)
+
+    @property
+    def dimensions(self) -> tf.Vec:
+        b = self.bbox
+        return (b[3] - b[0], b[4] - b[1], b[5] - b[2])
+
+    def face_color(self, index: int) -> RGBA:
+        return self.face_colors.get(index, self.body_color)
+
+    def to_manifest(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "format": "snapbox.component",
+            "component_uuid": self.uuid,
+            "name": self.name,
+            "reference": self.reference,
+            "category": self.category,
+            "manufacturer": self.manufacturer,
+            "supplier": self.supplier,
+            "url": self.url,
+            "description": self.description,
+            "material": self.material,
+            "density_g_cm3": self.density,
+            "colors": {
+                "body": list(self.body_color),
+                "faces": {str(k): list(v) for k, v in sorted(self.face_colors.items())},
+            },
+            "anchors": [a.to_dict() for a in self.anchors],
+            "cutout": self.cutout.to_dict() if self.cutout else None,
+            "keepout": self.keepout.to_dict() if self.keepout else None,
+            "bbox_mm": list(self.bbox),
+            "dimensions_mm": list(self.dimensions),
+            "revision": self.revision,
+            "created": self.created,
+            "modified": self.modified,
+            "source_file": self.source_file,
+            "tags": list(self.tags),
+            "files": {"geometry": "geometry.brep", "thumbnail": "thumbnail.png"},
+        }
+
+    @classmethod
+    def from_manifest(cls, data: dict[str, Any]) -> "ComponentDefinition":
+        data = migrate_manifest(dict(data))
+        colors = data.get("colors", {}) or {}
+        faces = {int(k): normalize_rgba(v) for k, v in (colors.get("faces") or {}).items()}
+        return cls(
+            uuid=data.get("component_uuid") or new_uuid(),
+            name=data.get("name", "Composant"),
+            reference=data.get("reference", ""),
+            category=data.get("category", "Divers"),
+            manufacturer=data.get("manufacturer", ""),
+            supplier=data.get("supplier", ""),
+            url=data.get("url", ""),
+            description=data.get("description", ""),
+            material=data.get("material", ""),
+            density=float(data.get("density_g_cm3", 1.0)),
+            body_color=normalize_rgba(colors.get("body", DEFAULT_COLOR)),
+            face_colors=faces,
+            anchors=[Anchor.from_dict(a) for a in data.get("anchors", [])],
+            cutout=CutoutProfile.from_dict(data.get("cutout")),
+            keepout=KeepOutZone.from_dict(data.get("keepout")),
+            bbox=tuple(float(v) for v in data.get("bbox_mm", (0, 0, 0, 0, 0, 0))),
+            revision=int(data.get("revision", 1)),
+            created=data.get("created", now_iso()),
+            modified=data.get("modified", now_iso()),
+            source_file=data.get("source_file", ""),
+            tags=list(data.get("tags", [])),
+        )
+
+    def copy(self) -> "ComponentDefinition":
+        return ComponentDefinition.from_manifest(self.to_manifest())
+
+
+# ---------------------------------------------------------------------- migrations
+def _migrate_0_to_1(d: dict[str, Any]) -> dict[str, Any]:
+    """Version 0 (prototype) : ``uuid``/``color``/``density`` à plat."""
+    d["schema_version"] = 1
+    if "component_uuid" not in d and "uuid" in d:
+        d["component_uuid"] = d.pop("uuid")
+    if "colors" not in d:
+        d["colors"] = {"body": d.pop("color", list(DEFAULT_COLOR)), "faces": d.pop("face_colors", {})}
+    if "density" in d and "density_g_cm3" not in d:
+        d["density_g_cm3"] = d.pop("density")
+    if "bbox" in d and "bbox_mm" not in d:
+        d["bbox_mm"] = d.pop("bbox")
+    return d
+
+
+MIGRATIONS = {0: _migrate_0_to_1}
+
+
+def migrate_manifest(d: dict[str, Any]) -> dict[str, Any]:
+    version = int(d.get("schema_version", 0))
+    while version < SCHEMA_VERSION:
+        d = MIGRATIONS[version](d)
+        version = int(d.get("schema_version", version + 1))
+    return d
