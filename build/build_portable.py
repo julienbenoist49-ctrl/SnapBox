@@ -191,6 +191,10 @@ def make_zip() -> None:
 
 
 def main() -> int:
+    # console de la CI en cp1252 : le journal d'auto-test (accents, flèches) ne doit pas faire échouer le build
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--skip-selftest", action="store_true")
     ap.add_argument("--software-gl", action="store_true")

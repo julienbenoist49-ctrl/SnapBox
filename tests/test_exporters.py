@@ -218,3 +218,78 @@ def test_bom_aggregates_and_csv(finished, tmp_path):
     assert len(reader) == len(rows) + 1
     mass_col = header.index("Masse totale (g)")
     assert "," in reader[1][mass_col]
+
+
+# ---------------------------------------------------------------------------------------------- fenêtre Export 2D
+def test_project_parts_takes_exactly_the_checked_parts(finished):
+    from src.core import commands as C
+    from src.core.exporters.projection import project_parts
+
+    doc, plate = finished["doc"], finished["plate"]
+    doc.execute(C.SetVisible([plate], False))
+    d, x, _label = VIEWS["top"]
+    b = project_parts(doc, [plate], d, x, hidden=False).bounds()
+    assert (b[2] - b[0], b[3] - b[1]) == pytest.approx((160.0, 100.0), abs=0.05), "une pièce cochée est tracée même masquée en 3D"
+
+
+def test_hidden_edges_under_visible_ones_are_not_drawn_twice(document):
+    """Vue de dessus d'une platine : le contour du dessous est exactement sous celui du dessus."""
+    from src.core import commands as C
+    from src.core.machining import hole_op
+
+    cmd = C.InsertGenerated("plate", {"width": 60, "height": 40, "thickness": 5})
+    document.execute(cmd)
+    document.execute(C.AddOp(cmd.created_id, hole_op((10.0, 5.0, 5.0), (0, 0, -1), (1, 0, 0), diameter=8.0)))
+    dr = project_document(document, "top", hidden=True, axes=False)
+    assert len(dr.layer("contours")) == 4 and len(dr.layer("percages")) == 1
+    assert dr.layer("aretes_cachees") == []
+    side = project_document(document, "front", hidden=True, axes=False)
+    assert side.layer("aretes_cachees"), "les génératrices du trou restent visibles en pointillés de profil"
+
+
+def test_dimension_texts_fit_on_the_sheet_and_layers_can_be_flat(finished, tmp_path):
+    dr = project_document(finished["doc"], "top", hidden=False, dimensions=True)
+    x0, y0, x1, y1 = dr.bounds()
+    for text in (e for e in dr.entities if type(e).__name__ == "Text2D"):
+        width = 0.6 * text.height * len(text.text)
+        left = text.x - {"start": 0.0, "middle": 0.5, "end": 1.0}[text.anchor] * width
+        assert x0 - 1e-9 <= left and left + width <= x1 + 1e-9 and y0 - 1e-9 <= text.y <= y1
+    ns = "{http://www.w3.org/2000/svg}"
+    grouped = ET.parse(export_svg(dr, tmp_path / "g.svg")).getroot()
+    flat = ET.parse(export_svg(dr, tmp_path / "f.svg", grouped=False)).getroot()
+    assert list(grouped.iter(f"{ns}g")) and not list(flat.iter(f"{ns}g"))
+
+    def strokes(root):
+        return sum(1 for e in root.iter() if e.tag in (f"{ns}line", f"{ns}circle", f"{ns}path"))
+
+    assert strokes(grouped) == strokes(flat) > 0
+    assert all(e.get("stroke") for e in flat.iter(f"{ns}line"))
+
+
+def _overall(drawing) -> set[str]:
+    """Textes des deux cotes d'encombrement (sans les diamètres)."""
+    return {e.text for e in drawing.entities if type(e).__name__ == "Text2D" and not e.text.startswith("Ø")}
+
+
+def test_overall_dimensions_ignore_axis_crosses(document):
+    """Une vis seule : la croix d'axes dépasse de la tête, la cote d'encombrement doit rester celle de la tête (Ø 5,5)."""
+    from src.core import commands as C
+
+    document.execute(C.InsertGenerated("fastener", {"type": "iso4762", "size": "M3", "length": 10}))
+    plain = project_document(document, "top", hidden=False, axes=False, dimensions=True)
+    crossed = project_document(document, "top", hidden=False, axes=True, dimensions=True)
+    assert _overall(plain) == _overall(crossed) == {"5.50"}
+
+
+def test_overall_dimensions_with_a_hole_open_on_the_edge(document):
+    """Trou débordant du bord : l'arc visible est rentrant, le plan garde les dimensions réelles de la platine."""
+    from src.core import commands as C
+    from src.core.machining import hole_op
+
+    cmd = C.InsertGenerated("plate", {"width": 60, "height": 40, "thickness": 5})
+    document.execute(cmd)
+    document.execute(C.AddOp(cmd.created_id, hole_op((30.0, 5.0, 5.0), (0, 0, -1), (1, 0, 0), diameter=12.0)))
+    drawing = project_document(document, "top", hidden=False, axes=True, dimensions=True)
+    assert _overall(drawing) == {"60.00", "40.00"}
+    x0, y0, x1, y1 = project_document(document, "top", hidden=False, axes=False).bounds()
+    assert (x1 - x0, y1 - y0) == pytest.approx((60.0, 40.0), abs=1e-6)

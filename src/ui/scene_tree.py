@@ -1,7 +1,7 @@
 """Arborescence d'assemblage : groupes rigides, visibilité, visserie regroupée, historique d'usinage."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import commands as C
+from ..core import crashlog
 from ..core.assembly import Group, Part
 from .icons import icon
 
@@ -32,6 +33,7 @@ class _Tree(QTreeWidget):
         self.setDragDropMode(QAbstractItemView.InternalMove)
         self.setDefaultDropAction(Qt.MoveAction)
 
+    @crashlog.guarded("Dépôt dans l'arborescence")
     def dropEvent(self, event):
         target = self.itemAt(event.position().toPoint())
         ids = [it.data(0, ROLE_ID) for it in self.selectedItems() if it.data(0, ROLE_KIND) in ("part", "group")]
@@ -85,7 +87,7 @@ class SceneTree(QWidget):
         self.tree.itemChanged.connect(self._on_item_changed)
         self.tree.itemExpanded.connect(lambda it: self._expanded_state(it, True))
         self.tree.itemCollapsed.connect(lambda it: self._expanded_state(it, False))
-        self.tree.dropped.connect(lambda ids, parent: self.ctl.run(C.Reparent(ids, parent)))
+        self.tree.dropped.connect(lambda ids, parent: self._later(C.Reparent(ids, parent)))
         lay.addWidget(self.tree, 1)
         self._items: dict[str, QTreeWidgetItem] = {}
         self._updating = False
@@ -97,7 +99,13 @@ class SceneTree(QWidget):
         self.ctl.libraryChanged.connect(lambda _c: self.rebuild())
         self.rebuild()
 
+    def _later(self, command, quiet: bool = False) -> None:
+        """Exécute la commande au prochain tour de boucle : elle reconstruit l'arbre, ce qui détruirait l'élément dont
+        Qt est justement en train de traiter la modification ou le glisser-déposer (plantage natif)."""
+        QTimer.singleShot(0, self, lambda: self.ctl.run(command, quiet=quiet))
+
     # ---------------------------------------------------------------- construction
+    @crashlog.guarded("Arborescence")
     def rebuild(self) -> None:
         self._updating = True
         try:
@@ -204,17 +212,19 @@ class SceneTree(QWidget):
             self._collapsed.add(nid)
 
     # ---------------------------------------------------------------- synchronisation
+    @crashlog.guarded("Sélection dans l'arborescence")
     def _on_tree_selection(self) -> None:
         if self._updating:
             return
         items = self.tree.selectedItems()
         ids = []
+        op = None
         for it in items:
             kind = it.data(0, ROLE_KIND)
             if kind in ("part", "group"):
                 ids.append(it.data(0, ROLE_ID))
             elif kind == "op":
-                self.ctl.opSelected.emit(it.data(0, ROLE_ID), it.data(0, ROLE_OP))
+                op = (it.data(0, ROLE_ID), it.data(0, ROLE_OP))
                 ids.append(it.data(0, ROLE_ID))
             elif kind == "folder":
                 for i in range(it.childCount()):
@@ -225,10 +235,13 @@ class SceneTree(QWidget):
                 seen.append(i)
         self._selecting = True
         try:
-            self.ctl.select(seen)
+            self.ctl.select([i for i in seen if i in self.ctl.document.assembly.nodes])
         finally:
             self._selecting = False
+        if op is not None and len(items) == 1:
+            self.ctl.opSelected.emit(*op)  # après la sélection de la pièce, qui affiche sinon ses propriétés
 
+    @crashlog.guarded("Sélection dans l'arborescence")
     def _sync_selection(self, ids) -> None:
         if self._selecting:
             return
@@ -250,6 +263,7 @@ class SceneTree(QWidget):
         finally:
             self.tree.blockSignals(False)
 
+    @crashlog.guarded("Modification dans l'arborescence")
     def _on_item_changed(self, item, column: int) -> None:
         if self._updating or column != 0:
             return
@@ -260,11 +274,11 @@ class SceneTree(QWidget):
         node = self.ctl.document.assembly.node(nid)
         visible = item.checkState(0) == Qt.Checked
         if visible != node.visible:
-            self.ctl.run(C.SetVisible([nid], visible), quiet=True)
+            self._later(C.SetVisible([nid], visible), quiet=True)
             return
         name = item.text(0).strip()
         if name and name != node.name:
-            self.ctl.run(C.Rename(nid, name))
+            self._later(C.Rename(nid, name))
 
     def _apply_filter(self, text: str) -> None:
         text = text.strip().lower()

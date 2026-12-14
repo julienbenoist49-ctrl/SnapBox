@@ -162,11 +162,12 @@ from src.core.settings import Settings
 from src.ui.controller import Controller
 from src.ui.main_window import MainWindow
 from src.ui import dialogs as D
-from src.ui.export_dialog import ExportDialog, FORMATS
+from src.ui.export_dialog import ExportDialog, FORMATS, FORMATS_2D
 from src.ui.settings_dialog import SettingsDialog
 lib = Library.from_settings(Settings()); ensure_samples(lib); lib.refresh()
 ctl = Controller(Settings(), lib)
 ctl.errorRaised.connect(lambda t, m: errors.append((t, m)))
+ctl.alertRaised.connect(lambda t: errors.append(("alerte", t)))
 win = MainWindow(ctl); win.show(); app.processEvents()
 plate = ctl.insert_generated("plate", {"width": 100, "height": 60, "thickness": 3})
 rj = ctl.insert_library(next(e.uuid for e in lib.search("RJ45")))
@@ -180,11 +181,17 @@ def attempt(name, fn):
 topo = ctl.document.provider.topology(ctl.document.assembly.part(plate))
 top = max((f for f in topo.face_infos() if f.kind == "plane"), key=lambda f: f.normal[2])
 def drill():
-    d = D.DrillDialog(ctl, plate, top.index, top.center, parent=win); d.show(); app.processEvents(); d.accept()
+    win.viewport.set_tool("drill"); assert win.viewport.machining.start(plate, top.index); app.processEvents()
+    win.viewport.machining.center_on_face(); assert win.viewport.machining.apply(); win.viewport.exit_tool()
+    assert len(ctl.document.assembly.part(plate).ops) == 1
 def export_all():
     for code, *_ in FORMATS:
         d = ExportDialog(ctl, win.viewport, win, code, None); d.show(); app.processEvents()
-        d.update_preview(); app.processEvents(); d.close()
+        d.update_preview(); app.processEvents()
+        if code in FORMATS_2D:  # ces formats ouvrent la fenêtre d'export 2D
+            d.export2dRequested.connect(lambda ids: win.show_export2d(ids or None)); d.export(); app.processEvents()
+            assert win.export2d.isVisible(); win.export2d.update_preview(); assert win.export2d._drawing is not None; win.export2d.close()
+        d.close()
 attempt("visserie/platines/rails", lambda: [D.PartsDialog(ctl.settings, win, t).close() for t in range(3)])
 attempt("perçage", drill)
 attempt("miroir", lambda: D.MirrorDialog(ctl, win).close())

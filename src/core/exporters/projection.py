@@ -77,22 +77,32 @@ class Drawing:
     title: str = ""
     entities: list = field(default_factory=list)
 
-    def bounds(self) -> tuple[float, float, float, float]:
+    def bounds(self, annotations: bool = True) -> tuple[float, float, float, float]:
+        """Étendue du dessin ; sans ``annotations``, celle des pièces seules (ni croix d'axes, ni cotes)."""
         xs: list[float] = []
         ys: list[float] = []
         for e in self.entities:
+            if not annotations and e.layer in ("axes", "cotes"):
+                continue
             if isinstance(e, Line2D):
                 xs += [e.x1, e.x2]
                 ys += [e.y1, e.y2]
-            elif isinstance(e, (Circle2D, Arc2D)):
+            elif isinstance(e, Circle2D):
                 xs += [e.cx - e.r, e.cx + e.r]
                 ys += [e.cy - e.r, e.cy + e.r]
+            elif isinstance(e, Arc2D):  # seulement la portion tracée : un arc rentrant ne déborde pas de la pièce
+                sweep = (e.a1 - e.a0) % 360.0
+                angles = [e.a0, e.a1] + [q for q in (0.0, 90.0, 180.0, 270.0) if (q - e.a0) % 360.0 < sweep]
+                xs += [e.cx + e.r * math.cos(math.radians(a)) for a in angles]
+                ys += [e.cy + e.r * math.sin(math.radians(a)) for a in angles]
             elif isinstance(e, Poly2D):
                 xs += [p[0] for p in e.points]
                 ys += [p[1] for p in e.points]
-            elif isinstance(e, Text2D):
-                xs.append(e.x)
-                ys.append(e.y)
+            elif isinstance(e, Text2D):  # largeur estimée : une cote ne doit pas sortir de la feuille
+                w = 0.6 * e.height * len(e.text)
+                left = e.x - {"start": 0.0, "middle": 0.5, "end": 1.0}[e.anchor] * w
+                xs += [left, left + w]
+                ys += [e.y, e.y + e.height]
         if not xs:
             return (0.0, 0.0, 0.0, 0.0)
         return (min(xs), min(ys), max(xs), max(ys))
@@ -161,7 +171,27 @@ def project_shapes(shapes: Sequence, view_dir: Sequence[float], xdir: Sequence[f
         for comp in (hlr.HCompound(), hlr.OutLineHCompound()):
             for e in _edges(comp):
                 _classify(e, "aretes_cachees", drawing.entities, "aretes_cachees")
+    drawing.entities = _without_duplicates(drawing.entities)
     return drawing
+
+
+def _without_duplicates(entities: list) -> list:
+    """Un trait n'est tracé qu'une fois : une arête cachée exactement sous une arête visible disparaît (découpe laser,
+    Visio). Les arêtes visibles sont listées en premier et l'emportent."""
+    seen, out = set(), []
+    for e in entities:
+        if isinstance(e, Line2D):
+            key = ("l", *sorted(((round(e.x1, 3), round(e.y1, 3)), (round(e.x2, 3), round(e.y2, 3)))))
+        elif isinstance(e, Circle2D):
+            key = ("c", round(e.cx, 3), round(e.cy, 3), round(e.r, 3))
+        elif isinstance(e, Arc2D):
+            key = ("a", round(e.cx, 3), round(e.cy, 3), round(e.r, 3), round(e.a0, 2), round(e.a1, 2))
+        else:
+            key = None
+        if key is None or key not in seen:
+            out.append(e)
+        seen.add(key)
+    return out
 
 
 def add_axes(drawing: Drawing, overshoot: float = 1.5) -> None:
@@ -172,9 +202,11 @@ def add_axes(drawing: Drawing, overshoot: float = 1.5) -> None:
         drawing.entities.append(Line2D(c.cx, c.cy - ext, c.cx, c.cy + ext, "axes"))
 
 
-def add_dimensions(drawing: Drawing, text_height: float = 3.0) -> None:
-    """Cotations automatiques : encombrement global et diamètres de perçage."""
-    x0, y0, x1, y1 = drawing.bounds()
+def add_dimensions(drawing: Drawing, text_height: float | None = None) -> None:
+    """Cotations automatiques : encombrement global et diamètres de perçage (texte de 3 mm, plus grand sur un grand plan)."""
+    x0, y0, x1, y1 = drawing.bounds(annotations=False)  # les croix d'axes dépassent du contour
+    if text_height is None:
+        text_height = max(3.0, 0.015 * max(x1 - x0, y1 - y0))
     if x1 - x0 < 1e-6 or y1 - y0 < 1e-6:
         return
     gap = max(6.0, 0.06 * max(x1 - x0, y1 - y0))
@@ -206,6 +238,13 @@ def view_for(name: str) -> tuple[tf.Vec, tf.Vec, str]:
         return VIEWS[name]
     except KeyError as exc:
         raise ValueError(f"vue inconnue : {name}") from exc
+
+
+def project_parts(document, part_ids: Sequence[str], view_dir, xdir, hidden: bool = True, title: str = "") -> Drawing:
+    """Projette exactement les pièces demandées (même masquées dans la vue 3D), sans axes ni cotes."""
+    asm = document.assembly
+    shapes = [document.provider.world_shape(asm, asm.part(pid)) for pid in part_ids]
+    return project_shapes(shapes, view_dir, xdir, hidden, title=title)
 
 
 def project_document(document, view: str = "front", ids: list[str] | None = None, hidden: bool = True,

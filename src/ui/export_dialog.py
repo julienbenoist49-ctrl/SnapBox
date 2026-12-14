@@ -1,19 +1,20 @@
-"""Fenêtre d'export unifiée avec aperçu : STEP/IGES/BREP, SVG, DXF, 3MF, STL, GLB, PNG, BOM, Pack & Go."""
+"""Fenêtre d'export unifiée avec aperçu : STEP/IGES/BREP, 3MF, STL, GLB, PNG, BOM, Pack & Go.
+
+Les formats 2D (SVG, DXF) ont leur propre fenêtre interactive : :mod:`src.ui.export2d_dialog`.
+"""
 from __future__ import annotations
 
 import os
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, Qt, QTimer
-from PySide6.QtGui import QGuiApplication, QPixmap
-from PySide6.QtSvgWidgets import QSvgWidget
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -31,13 +32,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import crashlog
 from ..core import exporters as X
-from ..core import geometry as geo
-from ..core import transform as tf
-from ..core.exporters.projection import project_shapes, add_axes, add_dimensions
 from ..core.project import SASMZ_EXT
-from ..render.camera import camera_frame
 from .icons import icon
+from .numeric import NumberSpin
 
 FORMATS = [
     ("step", "STEP AP214 — assemblage hiérarchisé", "export", "STEP (*.step *.stp)", ".step"),
@@ -52,11 +51,13 @@ FORMATS = [
     ("bom", "Nomenclature BOM (CSV)", "bom", "CSV (*.csv)", ".csv"),
     ("pack", "Pack & Go — archive autonome .sasmz", "pack", "Projet autonome (*.sasmz)", SASMZ_EXT),
 ]
-VIEW_CHOICES = [("front", "Face avant"), ("back", "Face arrière"), ("top", "Dessus"), ("bottom", "Dessous"), ("left", "Gauche"),
-                ("right", "Droite"), ("iso", "Isométrique"), ("camera", "Vue caméra actuelle"), ("face", "Face sélectionnée (plan d'usinage)")]
+VIEW_CHOICES = [("front", "Face avant"), ("back", "Face arrière"), ("top", "Dessus"), ("bottom", "Dessous"), ("left", "Gauche"), ("right", "Droite")]
+FORMATS_2D = ("svg", "dxf")
 
 
 class ExportDialog(QDialog):
+    export2dRequested = Signal(list)  # pièces demandées (liste vide = tout le projet)
+
     def __init__(self, controller, viewport, parent=None, preset: str | None = None, ids: list[str] | None = None):
         super().__init__(parent)
         self.ctl = controller
@@ -110,15 +111,13 @@ class ExportDialog(QDialog):
         right = QVBoxLayout()
         right.addWidget(QLabel("<b>Aperçu</b>"))
         self.preview_stack = QStackedWidget()
-        self.svg = QSvgWidget()
-        self.svg.setStyleSheet("background:white;")
         self.image = QLabel()
         self.image.setAlignment(Qt.AlignCenter)
         self.image.setStyleSheet("background:white;border:1px solid #d9dee6;")
         self.text = QTextEdit()
         self.text.setReadOnly(True)
         self.table = QTableWidget()
-        for w in (self.svg, self.image, self.text, self.table):
+        for w in (self.image, self.text, self.table):
             self.preview_stack.addWidget(w)
         right.addWidget(self.preview_stack, 1)
         self.info = QLabel()
@@ -153,25 +152,10 @@ class ExportDialog(QDialog):
             c.addItem("Repère local de la pièce", "local")
             opts["coords"] = c
             f.addRow("Repère", c)
-        elif code in ("svg", "dxf"):
-            v = QComboBox()
-            for k, label in VIEW_CHOICES:
-                v.addItem(label, k)
-            opts["view"] = v
-            f.addRow("Vue", v)
-            h = QCheckBox("Arêtes cachées en pointillés")
-            h.setChecked(code == "svg")
-            a = QCheckBox("Croix d'axes sur les perçages")
-            a.setChecked(True)
-            d = QCheckBox("Cotations automatiques")
-            d.setChecked(code == "svg")
-            for k, cb in (("hidden", h), ("axes", a), ("dims", d)):
-                opts[k] = cb
-                f.addRow(cb)
-            f.addRow(QLabel("Échelle 1:1 — unités en millimètres." + ("\nCalques CONTOURS / PERCAGES / AXES." if code == "dxf" else
-                                                                       "\nGroupes contours / percages / axes / aretes_cachees.")))
+        elif code in FORMATS_2D:
+            f.addRow(QLabel("Choix des pièces, de l'orientation et du tracé\ndans la fenêtre Export 2D, avec aperçu à l'échelle 1:1."))
         elif code in ("stl", "3mf"):
-            s = QDoubleSpinBox()
+            s = NumberSpin()
             s.setRange(0.005, 2.0)
             s.setDecimals(3)
             s.setSuffix(" mm")
@@ -198,7 +182,7 @@ class ExportDialog(QDialog):
             v = QComboBox()
             v.addItem("Isométrique", "iso")
             v.addItem("Vue caméra actuelle", "camera")
-            for k, label in VIEW_CHOICES[:6]:
+            for k, label in VIEW_CHOICES:
                 v.addItem(label, k)
             opts["view"] = v
             f.addRow("Vue", v)
@@ -222,6 +206,7 @@ class ExportDialog(QDialog):
     def _on_format(self, row: int) -> None:
         code = FORMATS[row][0]
         self.options.setCurrentWidget(self.pages[code])
+        self.go.setText("Ouvrir l'export 2D…" if code in FORMATS_2D else "Exporter…")
         self._timer.start()
 
     @property
@@ -236,34 +221,6 @@ class ExportDialog(QDialog):
             return list(self.forced_ids or self.ctl.selection) or None
         return None
 
-    # ---------------------------------------------------------------- projections
-    def drawing(self):
-        doc = self.ctl.document
-        view = self.opt("view").currentData()
-        hidden = self.opt("hidden").isChecked()
-        ids = self.ids()
-        title = dict(VIEW_CHOICES)[view]
-        if view == "camera":
-            d, x = camera_frame(self.viewport.renderer.GetActiveCamera())
-            dr = X.project_document(doc, ids=ids, hidden=hidden, axes=False, view_dir=d, xdir=x, title=title)
-        elif view == "face":
-            lf = getattr(self.viewport, "last_face", None)
-            if not lf or lf[0] not in doc.assembly.nodes:
-                raise ValueError("Double-cliquez d'abord une face plane dans la vue 3D pour la désigner.")
-            part = doc.assembly.part(lf[0])
-            info = doc.provider.topology(part).face_infos()[lf[1]]
-            W = doc.assembly.world(part.id)
-            n = tf.normalize(tf.apply_vector(W, info.normal))
-            x = tf.normalize(tf.apply_vector(W, info.xdir or tf.any_perpendicular(info.normal)))
-            dr = project_shapes([doc.provider.world_shape(doc.assembly, part)], n, x, hidden, title=f"{part.name} — face usinée")
-        else:
-            dr = X.project_document(doc, view, ids=ids, hidden=hidden, axes=False)
-        if self.opt("axes").isChecked():
-            add_axes(dr)
-        if self.opt("dims").isChecked():
-            add_dimensions(dr)
-        return dr
-
     # ---------------------------------------------------------------- aperçu
     def update_preview(self) -> None:
         code = self.code
@@ -271,19 +228,7 @@ class ExportDialog(QDialog):
         self.info.setText("")
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            if code in ("svg", "dxf"):
-                dr = self.drawing()
-                svg = X.drawing_to_svg(dr)
-                self.svg.load(QByteArray(svg.encode("utf-8")))
-                r = self.svg.renderer()
-                if r is not None:
-                    r.setAspectRatioMode(Qt.KeepAspectRatio)
-                self.preview_stack.setCurrentWidget(self.svg)
-                x0, y0, x1, y1 = dr.bounds()
-                self.info.setText(f"Format : {x1 - x0 + 10:.1f} × {y1 - y0 + 10:.1f} mm (marges 5 mm) — {len(dr.entities)} entités")
-            elif code == "png":
-                from ..render.offscreen import render_png
-
+            if code == "png":
                 tmp = Path(tempfile.gettempdir()) / "snapbox_preview.png"
                 self._render_png(tmp, 640, 360)
                 pm = QPixmap(str(tmp))
@@ -322,6 +267,7 @@ class ExportDialog(QDialog):
                 self.text.setPlainText("\n".join(lines))
                 self.preview_stack.setCurrentWidget(self.text)
         except Exception as exc:
+            crashlog.log_exception("Aperçu d'export", exc, notify=False)
             self.text.setPlainText(f"Aperçu indisponible : {exc}")
             self.preview_stack.setCurrentWidget(self.text)
         finally:
@@ -354,6 +300,11 @@ class ExportDialog(QDialog):
 
     def export(self) -> None:
         code, _label, _ic, flt, ext = FORMATS[self.list.currentRow()]
+        if code in FORMATS_2D:
+            ids = self.ids() or []
+            self.accept()
+            self.export2dRequested.emit(ids)
+            return
         doc = self.ctl.document
         base = doc.path.stem if doc.path else doc.assembly.name
         per_part = code == "stl" and self.opt("per_part").isChecked()
@@ -374,10 +325,6 @@ class ExportDialog(QDialog):
             elif code in ("iges", "brep"):
                 parts = [p.id for p in X.mesh_export.export_parts_list(doc, ids)]
                 X.export_parts(doc, parts, path, code, self.opt("coords").currentData())
-            elif code == "svg":
-                X.export_svg(self.drawing(), path)
-            elif code == "dxf":
-                X.export_dxf(self.drawing(), path)
             elif code == "3mf":
                 X.export_3mf(doc, path, ids, deflection=self.opt("deflection").value())
             elif code == "stl":

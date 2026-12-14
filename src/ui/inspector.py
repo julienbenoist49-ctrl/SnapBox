@@ -1,7 +1,7 @@
 """Inspecteur de propriétés contextuel (QStackedWidget : projet, pièce, groupe, multi-sélection, usinage)."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import commands as C
+from ..core import crashlog
 from ..core import geometry as geo
 from ..core import transform as tf
 from ..core.analysis import format_mass
@@ -36,12 +37,13 @@ from ..core.constraints import MateRelation, SupportRelation
 from ..core.fasteners import SIZES, fastener_types, lengths_for, type_family
 from ..core.materials import all_materials, rgba_to_hex
 from .icons import icon
+from .numeric import NumberSpin
 
 PAGES = ("project", "part", "group", "multi", "op")
 
 
 def _spin(value: float, lo: float, hi: float, decimals: int = 2, suffix: str = " mm", step: float = 1.0) -> QDoubleSpinBox:
-    s = QDoubleSpinBox()
+    s = NumberSpin()
     s.setRange(lo, hi)
     s.setDecimals(decimals)
     s.setSingleStep(step)
@@ -123,11 +125,18 @@ class Inspector(QWidget):
             self.scrolls[name] = sa
             self.stack.addWidget(sa)
         self.current_op: tuple[str, str] | None = None
+        self.machining: QWidget | None = None  # panneau de l'atelier, affiché tant que l'outil est actif
+        # Reconstruction différée : une page ne doit jamais être détruite pendant qu'un de ses propres champs est en
+        # train d'émettre le signal qui a provoqué le changement (plantage natif de Qt).
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(0)
+        self._timer.timeout.connect(self.refresh)
         self.ctl.selectionChanged.connect(lambda _ids: self._on_selection())
-        self.ctl.documentChanged.connect(lambda _p: self.refresh())
-        self.ctl.documentReset.connect(self.refresh)
+        self.ctl.documentChanged.connect(lambda _p: self.schedule_refresh())
+        self.ctl.documentReset.connect(self.schedule_refresh)
         self.ctl.opSelected.connect(self._on_op)
-        self.ctl.libraryChanged.connect(lambda _c: self.refresh())
+        self.ctl.libraryChanged.connect(lambda _c: self.schedule_refresh())
         self.refresh()
 
     # ---------------------------------------------------------------- aiguillage
@@ -135,15 +144,37 @@ class Inspector(QWidget):
     def doc(self):
         return self.ctl.document
 
+    def schedule_refresh(self) -> None:
+        self._timer.start()
+
     def _on_selection(self) -> None:
         self.current_op = None
-        self.refresh()
+        self.schedule_refresh()
 
     def _on_op(self, part_id: str, op_id: str) -> None:
         self.current_op = (part_id, op_id)
-        self.refresh()
+        self.schedule_refresh()
 
+    def set_machining_panel(self, panel: QWidget) -> None:
+        self.machining = panel
+        self.stack.addWidget(panel)
+
+    def show_machining(self, on: bool) -> None:
+        """L'atelier d'usinage occupe tout le panneau droit ; on retrouve les propriétés en le quittant."""
+        if self.machining is None:
+            return
+        if on:
+            self.stack.setCurrentWidget(self.machining)
+        elif self.stack.currentWidget() is self.machining:
+            self.refresh()
+
+    def _page_alive(self, node_id: str) -> bool:
+        """Un champ peut encore émettre après la suppression de sa pièce : son action est alors ignorée."""
+        return node_id in self.doc.assembly.nodes
+
+    @crashlog.guarded("Panneau des propriétés")
     def refresh(self) -> None:
+        self._timer.stop()
         asm = self.doc.assembly
         sel = [s for s in self.ctl.selection if s in asm.nodes]
         if self.current_op and self.current_op[0] in asm.nodes and len(sel) <= 1:
@@ -165,11 +196,18 @@ class Inspector(QWidget):
     def _show(self, page: str, widget: QWidget) -> None:
         _compact(widget)
         sa = self.scrolls[page]
+        position = sa.verticalScrollBar().value() if self.stack.currentWidget() is sa else 0
         old = sa.takeWidget()
-        sa.setWidget(widget)
         if old is not None:
+            old.blockSignals(True)
+            for child in old.findChildren(QWidget):
+                child.blockSignals(True)  # la perte de focus d'un champ retiré ne doit plus lancer de commande
+            old.hide()
             old.deleteLater()
-        self.stack.setCurrentWidget(sa)
+        sa.setWidget(widget)
+        sa.verticalScrollBar().setValue(position)
+        if self.machining is None or self.stack.currentWidget() is not self.machining or self.machining.mode.vp.tool != "drill":
+            self.stack.setCurrentWidget(sa)
 
     @staticmethod
     def _page() -> tuple[QWidget, QVBoxLayout]:
@@ -225,7 +263,8 @@ class Inspector(QWidget):
         head = QHBoxLayout()
         name = QLineEdit(part.name)
         name.setStyleSheet("font-weight:700;font-size:13px;")
-        name.editingFinished.connect(lambda: name.text().strip() != part.name and self.ctl.run(C.Rename(part.id, name.text())))
+        name.editingFinished.connect(lambda: self._page_alive(part.id) and name.text().strip() != part.name
+                                     and self.ctl.run(C.Rename(part.id, name.text())))
         head.addWidget(name, 1)
         src = QLabel(info.source_label)
         src.setObjectName("badge" if info.missing else "badgeOk")
@@ -242,7 +281,8 @@ class Inspector(QWidget):
             if key in part.meta_overrides:
                 le.setStyleSheet("background:#fff8e6;")
                 le.setToolTip("Surcharge locale (le modèle maître est différent)")
-            le.editingFinished.connect(lambda k=key, e=le: e.text() != getattr(prov.info(part), k) and self.ctl.run(C.SetMeta(part.id, k, e.text())))
+            le.editingFinished.connect(lambda k=key, e=le: self._page_alive(part.id) and e.text() != getattr(prov.info(part), k)
+                                       and self.ctl.run(C.SetMeta(part.id, k, e.text())))
             f.addRow(label, le)
         if info.url:
             row = QHBoxLayout()
@@ -508,22 +548,27 @@ class Inspector(QWidget):
         errs = self.doc.provider.machining_errors(part)
         for e in errs:
             v.addWidget(_label("⚠ " + e))
+        lw.setCurrentRow(0)
         row = QHBoxLayout()
-        for text, ic, fn in (
-            ("Modifier", "edit", lambda: lw.currentItem() and self.editOpRequested.emit(part.id, lw.currentItem().data(Qt.UserRole))),
-            ("Activer/Désactiver", "eye", lambda: lw.currentItem() and self._toggle_op(part, lw.currentItem().data(Qt.UserRole))),
-            ("Supprimer", "delete", lambda: lw.currentItem() and self.ctl.run(C.RemoveOp(part.id, lw.currentItem().data(Qt.UserRole)))),
+        for text, ic, tip, fn in (
+            ("Modifier", "edit", "Rouvrir l'usinage dans la vue 3D", lambda: lw.currentItem() and self.editOpRequested.emit(part.id, lw.currentItem().data(Qt.UserRole))),
+            ("", "eye", "Activer / désactiver l'usinage", lambda: lw.currentItem() and self._toggle_op(part.id, lw.currentItem().data(Qt.UserRole))),
+            ("", "delete", "Supprimer l'usinage", lambda: lw.currentItem() and self.ctl.run(C.RemoveOp(part.id, lw.currentItem().data(Qt.UserRole)))),
         ):
             b = QPushButton(text)
             b.setIcon(icon(ic))
+            b.setToolTip(tip)
             b.clicked.connect(fn)
-            row.addWidget(b)
+            row.addWidget(b, 1 if text else 0)
         v.addLayout(row)
         return g
 
-    def _toggle_op(self, part: Part, op_id: str) -> None:
-        op = next((o for o in part.ops if o.id == op_id), None)
+    def _toggle_op(self, part_id: str, op_id: str) -> None:
+        if not self._page_alive(part_id):
+            return
+        op = next((o for o in self.doc.assembly.part(part_id).ops if o.id == op_id), None)
         if op is not None:
+            part = self.doc.assembly.part(part_id)
             self.ctl.run(C.UpdateOp(part.id, op_id, {"enabled": not op.enabled}, label="Activer/désactiver l'usinage"))
 
     # ---------------------------------------------------------------- actions rapides
@@ -576,7 +621,8 @@ class Inspector(QWidget):
         asm = self.doc.assembly
         name = QLineEdit(group.name)
         name.setStyleSheet("font-weight:700;font-size:13px;")
-        name.editingFinished.connect(lambda: name.text().strip() != group.name and self.ctl.run(C.Rename(group.id, name.text())))
+        name.editingFinished.connect(lambda: self._page_alive(group.id) and name.text().strip() != group.name
+                                     and self.ctl.run(C.Rename(group.id, name.text())))
         v.addWidget(name)
         g = QGroupBox("Sous-assemblage rigide")
         f = QFormLayout(g)
@@ -594,7 +640,7 @@ class Inspector(QWidget):
         for text, ic, fn in (("Dissocier", "ungroup", self.ctl.ungroup), ("Dupliquer", "duplicate", self.ctl.duplicate)):
             bt = QPushButton(text)
             bt.setIcon(icon(ic))
-            bt.clicked.connect(fn)
+            bt.clicked.connect(lambda _c=False, f=fn: f())
             row.addWidget(bt)
         v.addLayout(row)
         bt = QPushButton("Exporter le sous-assemblage (STEP)")
@@ -629,7 +675,7 @@ class Inspector(QWidget):
                              ("Détacher", "detach", self.ctl.detach)):
             b = QPushButton(text)
             b.setIcon(icon(ic))
-            b.clicked.connect(fn)
+            b.clicked.connect(lambda _c=False, f=fn: f())
             row.addWidget(b)
         v.addLayout(row)
         g2 = QGroupBox("Couleur / matière")
@@ -652,12 +698,22 @@ class Inspector(QWidget):
         w, v = self._page()
         v.addWidget(_label(op.describe(), "title"))
         v.addWidget(_label(f"Pièce : {part.name}", "hint"))
-        g = QGroupBox("Définition géométrique (repère local, anti-TNP)")
+        b = QPushButton("Modifier dans la vue 3D")
+        b.setIcon(icon("edit"))
+        b.setObjectName("primary")
+        b.setToolTip("Rouvre l'usinage avec toutes ses cotes")
+        b.setVisible(not op.linked_instance)
+        b.clicked.connect(lambda: self.editOpRequested.emit(part.id, op.id))
+        v.addWidget(b)
+        g = QGroupBox("Définition géométrique")
+        g.setToolTip("Repère local de la pièce : l'usinage ne dépend d'aucun numéro de face")
         f = QFormLayout(g)
+        f.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        f.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
         o = op.origin
-        f.addRow("Origine", QLabel(f"X {o[0]:.3f}  Y {o[1]:.3f}  Z {o[2]:.3f}"))
+        f.addRow("Origine", _label(f"X {o[0]:.2f}   Y {o[1]:.2f}   Z {o[2]:.2f}"))
         d = op.direction
-        f.addRow("Direction", QLabel(f"({d[0]:.3f}, {d[1]:.3f}, {d[2]:.3f})"))
+        f.addRow("Direction", _label(f"{d[0]:.2f}   {d[1]:.2f}   {d[2]:.2f}"))
         if op.kind == "hole":
             dia = _spin(op.diameter, 0.1, 500, 3)
             _on_commit(dia, lambda val: self.ctl.run(C.UpdateOp(part.id, op.id, {"diameter": val})))
@@ -668,7 +724,8 @@ class Inspector(QWidget):
             depth.setEnabled(op.depth is not None)
             through.toggled.connect(lambda on: self.ctl.run(C.UpdateOp(part.id, op.id, {"depth": None if on else depth.value()})))
             _on_commit(depth, lambda val: self.ctl.run(C.UpdateOp(part.id, op.id, {"depth": val})))
-            f.addRow(through, depth)
+            f.addRow("Profondeur", depth)
+            f.addRow("", through)
             if op.thread:
                 f.addRow("Taraudage", QLabel(op.thread))
         else:
@@ -684,16 +741,10 @@ class Inspector(QWidget):
         en.toggled.connect(lambda on: self.ctl.run(C.UpdateOp(part.id, op.id, {"enabled": on})))
         f.addRow("", en)
         v.addWidget(g)
-        row = QHBoxLayout()
-        b = QPushButton("Modifier…")
-        b.setIcon(icon("edit"))
-        b.clicked.connect(lambda: self.editOpRequested.emit(part.id, op.id))
-        row.addWidget(b)
-        b = QPushButton("Supprimer")
+        b = QPushButton("Supprimer l'usinage")
         b.setIcon(icon("delete"))
         b.setObjectName("danger")
         b.clicked.connect(lambda: self.ctl.run(C.RemoveOp(part.id, op.id)))
-        row.addWidget(b)
-        v.addLayout(row)
+        v.addWidget(b)
         v.addStretch(1)
         return w

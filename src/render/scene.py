@@ -85,7 +85,7 @@ class SceneView:
         self.actor_part: dict[vtkActor, str] = {}
         self.mode = "shaded_edges"
         self.selection: set[str] = set()
-        self.hover: str | None = None
+        self.hover: set[str] = set()  # pièces du bloc sous le pointeur
         self.tints: dict[str, tuple] = {}
         self.offsets: dict[str, tf.Vec] = {}
         self.show_keepout = False
@@ -155,6 +155,9 @@ class SceneView:
         for pid in [p for p in self.parts if p not in alive]:
             self._remove_actors(self.parts.pop(pid))
         self.selection &= alive
+        self.ghosted &= alive
+        self.hover &= alive
+        self.offsets = {k: v for k, v in self.offsets.items() if k in alive}
         self.tints = {k: v for k, v in self.tints.items() if k in alive}
         self.update_matrices(document)
         self.apply_styles()
@@ -294,12 +297,12 @@ class SceneView:
             if pid in self.ghosted:
                 opacity = min(opacity, 0.12)
             prop.SetOpacity(opacity)
-            prop.SetAmbient(0.35 if pid == self.hover else 0.12)
+            prop.SetAmbient(0.35 if pid in self.hover else 0.12)
             prop.SetDiffuse(0.85)
             prop.SetSpecular(0.25)
             prop.SetSpecularPower(30.0)
             ep = pa.edges.GetProperty()
-            if pid == self.hover:
+            if pid in self.hover:
                 ep.SetColor(*HOVER_EDGE)
                 ep.SetLineWidth(2.2)
             elif selected:
@@ -314,10 +317,11 @@ class SceneView:
         self.selection = set(ids) & set(self.parts)
         self.apply_styles()
 
-    def set_hover(self, part_id: str | None) -> bool:
-        if part_id == self.hover:
+    def set_hover(self, part_ids) -> bool:
+        ids = set(part_ids or ())
+        if ids == self.hover:
             return False
-        self.hover = part_id
+        self.hover = ids
         self.apply_styles()
         return True
 

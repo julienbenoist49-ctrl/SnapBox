@@ -19,7 +19,7 @@ Les fichiers de l'application restent dans son dossier :
 - `settings.json` : paramètres ;
 - `lib\` : bibliothèque locale par défaut ;
 - `assets\` : palettes MatLib et normes de visserie ;
-- `crash.log` : diagnostic, créé seulement en cas d'erreur.
+- `crash.log` : diagnostic, créé seulement en cas d'erreur. Une erreur imprévue est aussi signalée dans la barre d'état, sans fermer l'application.
 
 Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` : connecteur RJ45 panneau, entretoise M3x10, carte contrôleur 60x40 et voyant LED.
 
@@ -37,12 +37,19 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
    - Clic droit sur une cote pour changer le bord de référence ou mesurer au centre ou au bord extérieur.
 
    Les mêmes champs sont dans l'inspecteur, à droite.
-5. **Usinage** :
+5. **Déplacer et aligner** :
+   - *Déplacer* (`T`) affiche le Gizmo et des champs numériques. Un groupe se déplace d'un seul bloc.
+   - *Trou sur trou* (`Maj+H`) : cliquer un trou de la pièce à déplacer, puis le trou cible. Options *Inverser*, *Face contre face* et *Décalage*.
+   - *Bord sur bord* (`Maj+B`) : cliquer un bord de la pièce à déplacer, puis le bord de référence, avec un décalage en mm si besoin.
+   - Pour quitter un outil : flèche *Retour* du ruban ou de la mini-barre, `Échap`, ou clic droit bref.
+6. **Usinage** :
    - *Percer l'empreinte* découpe le profil du composant dans sa paroi, avec le jeu réglable.
-   - Pour un perçage libre, double-cliquer une face plane puis utiliser *Perçage*.
+   - *Usinage* (`P`) puis clic sur une face plane : la vue se place face à la paroi et l'empreinte suit le pointeur avec ses cotes. Formes disponibles : trou, rectangle, oblong, polygone, encoche.
+   - Un clic pose l'empreinte, les champs du panneau droit l'ajustent (distances aux bords, point coté, répétition), `Entrée` valide.
    - Chaque opération reste éditable dans l'arborescence, sous la pièce.
-6. **Contrôle** : *Collisions* (`F7`) surligne les collisions solides en rouge et les intrusions dans les zones Keep-Out en orange.
-7. **Exports** (`Ctrl+E`) : une seule fenêtre, avec aperçu, pour tous les formats, sur tout le projet ou sur la sélection.
+7. **Contrôle** : *Collisions* (`F7`) surligne les collisions solides en rouge et les intrusions dans les zones Keep-Out en orange.
+8. **Exports** (`Ctrl+E`) : une seule fenêtre pour les formats 3D, l'image et la nomenclature, sur tout le projet ou sur la sélection.
+9. **Plans SVG et DXF** (`Ctrl+Maj+E`) : cocher les pièces, choisir l'orientation, vérifier l'aperçu et ses dimensions, puis enregistrer à l'échelle 1:1.
 
 ### Bibliothèque partagée sur le réseau
 
@@ -71,22 +78,24 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 |---|---|
 | `1` `2` `3` `4` `5` `6` | Vues Face, Arrière, Gauche, Droite, Dessus, Dessous |
 | `0` / `F` | Vue isométrique / Centrer la scène |
+| `T` | Déplacer / Transformer |
 | `M` | Aimant 2 clics |
+| `Maj+H` / `Maj+B` | Aligner trou sur trou / bord sur bord |
 | `R` | Pivoter de 90° (pendant l'aimantation) |
 | `C` | Cotes aux bords (saisie directe) |
-| `P` | Perçage guidé |
+| `P` | Usinage visuel (trous et découpes) |
 | `Maj+M` | Pied à coulisse (distance, entraxe, diamètres) |
 | `X` | Rayons X |
 | `E` | Vue éclatée |
 | `S` ou `Espace` | Menu flottant sous le curseur |
-| `Échap` | Quitter l'outil / annuler le glissement |
+| `Échap` ou clic droit bref | Quitter l'outil / annuler le glissement |
 | `Suppr` | Supprimer la sélection |
 | `Ctrl+D` | Dupliquer |
 | `Ctrl+G` / `Ctrl+Maj+G` | Grouper en sous-assemblage / Dissocier |
 | `Ctrl+Z` / `Ctrl+Y` | Annuler / Rétablir |
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` | Nouveau / Ouvrir / Enregistrer |
 | `Ctrl+I` | Importer une pièce CAO (STEP, IGES, BREP) |
-| `Ctrl+E` | Exporter |
+| `Ctrl+E` / `Ctrl+Maj+E` | Exporter / Export 2D (SVG, DXF) |
 | `Ctrl+,` | Paramètres généraux |
 | `F3` / `F5` | Bibliothèque / Actualiser la bibliothèque |
 | `F7` | Contrôle des collisions |
@@ -97,14 +106,18 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 - Pendant le glissement, taper une valeur puis `Entrée` pour un déplacement exact.
 - `Alt` : déplacement libre ; `Maj` : pas fin.
 
-**Souris (préréglage SnapBox)** :
+**Souris** : le profil se choisit dans *Paramètres ▸ Navigation 3D & Affichage*.
 
-- Un clic gauche sélectionne ; glisser avec le bouton gauche fait l'orbite.
-- Glisser avec le bouton milieu ou droit fait le panoramique.
-- La molette zoome vers le curseur.
-- Le ViewCube, en haut à droite, oriente la vue en un clic.
+| Profil | Orbite | Panoramique |
+|---|---|---|
+| FreeCAD (par défaut) | glisser bouton droit | glisser bouton milieu |
+| SolidWorks | glisser bouton milieu | `Ctrl` + bouton milieu |
+| Fusion 360 | `Maj` + bouton milieu | glisser bouton milieu |
+| SnapBox Classique | glisser bouton gauche dans le vide, ou bouton droit | glisser bouton milieu |
 
-Les préréglages SolidWorks (milieu = orbite, `Ctrl` + milieu = panoramique) et Fusion 360 (milieu = panoramique, `Maj` + milieu = orbite) sont dans les paramètres.
+- Le clic gauche sélectionne, la molette zoome vers le curseur.
+- Un clic droit bref ouvre le menu ; un glissement droit ne l'ouvre jamais.
+- Le ViewCube, en haut à droite, oriente la vue : faces, arêtes et coins cliquables, flèches pour tourner de 90°, maison pour la vue isométrique.
 
 ## Formats de fichiers
 

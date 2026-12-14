@@ -99,6 +99,41 @@ def _gl_summary(win) -> str:
             f"OpenGL {info.get('version', '?')}")
 
 
+def _machine(win, plate: str) -> str:
+    """Atelier d'usinage : découpe rectangulaire cotée posée sur la plus grande face de la platine, puis perçages répétés."""
+    v = win.viewport
+    part = v.doc.assembly.part(plate)
+    top = max((f for f in v.doc.provider.topology(part).face_infos() if f.kind == "plane"), key=lambda f: (round(f.normal[2], 6), f.area))
+    before = len(part.ops)
+    v.set_tool("drill")
+    if not v.machining.start(plate, top.index):
+        raise RuntimeError("face refusée par l'atelier d'usinage")
+    v.machining.set_tool_values(shape="rect", width=24.0, height=12.0, corner_radius=2.0)
+    v.machining.set_position("x", 110.0)
+    v.machining.set_position("y", 70.0)
+    v.machining.apply()
+    v.machining.set_tool_values(shape="hole", hole_mode="clearance", size="M4")
+    v.machining.set_position("x", 90.0)
+    v.machining.set_position("y", 20.0)
+    v.machining.set_repeat(3, 15.0, "u")
+    v.machining.apply()
+    v.exit_tool()
+    added = len(v.doc.assembly.part(plate).ops) - before
+    if added != 4:
+        raise RuntimeError(f"{added} usinage(s) enregistré(s) au lieu de 4")
+    return f"{added} opérations"
+
+
+def _export2d(win, out: Path) -> str:
+    d = win.show_export2d(view="top")
+    d.update_preview()
+    d.grab().save(str(out / "export2d.png"))
+    if d.save("svg", out / "export2d.svg") is None or d.save("dxf", out / "export2d.dxf") is None:
+        raise RuntimeError(d.info.text())
+    d.close()
+    return d.size_label.text()
+
+
 def _selftest(app, win, ctl, out: Path) -> int:
     """Scénario complet sans interaction : bibliothèque, visserie, aimants, usinage, exports, rendu."""
     from ..core import commands as C
@@ -139,6 +174,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
         return res
 
     code = 0
+    ctl.alertRaised.connect(lambda text: warnings.append(f"[alerte] {text}"))
     try:
         win.resize(1280, 800)
         win.show()
@@ -170,6 +206,9 @@ def _selftest(app, win, ctl, out: Path) -> int:
         step("déplacement", lambda: ctl.run(C.MoveBy([fid], tf.translation(60.0, 0.0, 20.0))))
         step("annuler / rétablir", lambda: (ctl.undo(), ctl.redo()) and None)
         step("collisions", lambda: f"{len(find_collisions(doc))} interférence(s)")
+        step("ViewCube", lambda: [win.viewport.apply_cube_hit(h) for h in (("cube", (1, -1, 1)), ("control", "left"), ("control", "home"))] and None)
+        step("déplacer / transformer", lambda: (ctl.select([fid]), win.viewport.set_tool("move"), win.viewport.apply_move((5.0, 0.0, 0.0), 2, 90.0)) and None)
+        step("usinage visuel", lambda: _machine(win, plate))
         mass, _cog = doc.total_mass()
         lines.append(f"    masse totale : {mass:.1f} g")
         if rj:
@@ -187,6 +226,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
         step("export BOM", lambda: export_bom_csv(doc, out / "selftest.csv"))
         step("enregistrement .sasm", lambda: ctl.save_project(out / "selftest.sasm"))
         step("Pack & Go .sasmz", lambda: ctl.pack_and_go(out / "selftest.sasmz"))
+        step("fenêtre Export 2D", lambda: _export2d(win, out))
         lib_win = step("fenêtre bibliothèque", lambda: win.show_library() and None)
         if win.library_window is not None:
             win.library_window.resize(1100, 700)
@@ -204,7 +244,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
                 ed.reject()
             step("éditeur de composant", _editor)
         missing = [f.name for f in (out / n for n in ("selftest.step", "selftest.svg", "selftest.dxf", "selftest.3mf", "selftest.stl",
-                                                     "selftest.glb", "selftest.csv", "selftest.sasm", "selftest.sasmz"))
+                                                     "selftest.glb", "selftest.csv", "selftest.sasm", "selftest.sasmz", "export2d.svg", "export2d.dxf"))
                    if not f.exists() or f.stat().st_size == 0]
         if missing:
             raise RuntimeError(f"fichiers absents ou vides : {missing}")

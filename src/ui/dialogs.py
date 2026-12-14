@@ -1,23 +1,20 @@
-"""Boîtes de dialogue métier : visserie/platines/rails DIN, perçage guidé, miroir, réseau, mesures, collisions."""
+"""Boîtes de dialogue métier : visserie/platines/rails DIN, miroir, réseau, mesures, collisions."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
-    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
-    QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QPushButton,
-    QRadioButton,
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
@@ -30,15 +27,15 @@ from PySide6.QtWidgets import (
 from ..core import commands as C
 from ..core import geometry as geo
 from ..core import transform as tf
-from ..core.fasteners import SIZES, fastener_types, generate, lengths_for, size_data, type_family
-from ..core.machining import hole_op
+from ..core.fasteners import SIZES, fastener_types, generate, lengths_for, type_family
 from ..core.materials import all_materials
 from ..core.thumbnail import render_mesh_png
 from .icons import icon
+from .numeric import NumberSpin
 
 
 def _spin(value, lo, hi, dec=2, suffix=" mm", step=1.0) -> QDoubleSpinBox:
-    s = QDoubleSpinBox()
+    s = NumberSpin()
     s.setRange(lo, hi)
     s.setDecimals(dec)
     s.setSuffix(suffix)
@@ -227,207 +224,6 @@ class PartsDialog(QDialog):
 
     def _accept(self) -> None:
         self.result_value = self.value()
-        self.accept()
-
-
-# ====================================================================== perçage guidé
-class DrillDialog(QDialog):
-    """Perçage sur face plane : cotes X/Y depuis les bords, trou libre / passage ISO 273 / taraudage, lamage/fraisage."""
-
-    def __init__(self, controller, part_id: str, face: int | None = None, point=None, op_id: str | None = None, parent=None):
-        super().__init__(parent)
-        self.ctl = controller
-        self.part = controller.document.assembly.part(part_id)
-        self.op = next((o for o in self.part.ops if o.id == op_id), None) if op_id else None
-        self.setWindowTitle("Modifier le perçage" if self.op else f"Perçage — {self.part.name}")
-        self.setWindowIcon(icon("drill"))
-        self.face = None
-        lay = QVBoxLayout(self)
-        topo = controller.document.provider.topology(self.part)
-        if face is not None and face >= 0:
-            info = topo.face_infos()[face]
-            if info.kind == "plane":
-                self.face = info
-        g = QGroupBox("Position")
-        f = QFormLayout(g)
-        if self.face is not None:
-            n = self.face.normal
-            self.x = tf.normalize(self.face.xdir or tf.any_perpendicular(n))
-            self.y = tf.cross(n, self.x)
-            umin, umax, vmin, vmax = self.face.uv_bounds
-            self.bounds = (umin, umax, vmin, vmax)
-            rel = tf.sub(point, self.face.center) if point is not None else (0.0, 0.0, 0.0)
-            u, v = tf.dot(rel, self.x), tf.dot(rel, self.y)
-            self.du = _spin(u - umin, -1e5, 1e5, 2, " mm", 0.5)
-            self.dv = _spin(v - vmin, -1e5, 1e5, 2, " mm", 0.5)
-            self.ref_u = QComboBox()
-            self.ref_u.addItems(["du bord gauche", "du bord droit"])
-            self.ref_v = QComboBox()
-            self.ref_v.addItems(["du bord bas", "du bord haut"])
-            self.ref_u.currentIndexChanged.connect(lambda i: self._flip_ref("u", i))
-            self.ref_v.currentIndexChanged.connect(lambda i: self._flip_ref("v", i))
-            r1 = QHBoxLayout()
-            r1.addWidget(self.du)
-            r1.addWidget(self.ref_u)
-            r2 = QHBoxLayout()
-            r2.addWidget(self.dv)
-            r2.addWidget(self.ref_v)
-            f.addRow("Cote horizontale", r1)
-            f.addRow("Cote verticale", r2)
-            f.addRow(QLabel(f"Face : {umax - umin:.2f} × {vmax - vmin:.2f} mm"))
-            self.repeat = QSpinBox()
-            self.repeat.setRange(1, 100)
-            self.step = _spin(10.0, -1e4, 1e4)
-            self.step_axis = QComboBox()
-            self.step_axis.addItems(["horizontal", "vertical"])
-            r3 = QHBoxLayout()
-            r3.addWidget(self.repeat)
-            r3.addWidget(QLabel("trous, pas"))
-            r3.addWidget(self.step)
-            r3.addWidget(self.step_axis)
-            f.addRow("Répétition", r3)
-        else:
-            o = self.op.origin if self.op else (0.0, 0.0, 0.0)
-            self.ox, self.oy, self.oz = (_spin(o[i], -1e6, 1e6, 3) for i in range(3))
-            r = QHBoxLayout()
-            for s, a in ((self.ox, "X"), (self.oy, "Y"), (self.oz, "Z")):
-                r.addWidget(QLabel(a))
-                r.addWidget(s)
-            f.addRow("Origine (repère pièce)", r)
-        lay.addWidget(g)
-
-        g2 = QGroupBox("Trou")
-        f2 = QFormLayout(g2)
-        self.mode = QComboBox()
-        self.mode.addItem("Diamètre libre", "free")
-        self.mode.addItem("Passage de vis (ISO 273)", "clearance")
-        self.mode.addItem("Taraudage (pré-trou)", "tap")
-        self.size = QComboBox()
-        self.size.addItems(SIZES)
-        self.size.setCurrentText("M3")
-        self.fit = QComboBox()
-        self.fit.addItem("Fin (H12)", "fine")
-        self.fit.addItem("Moyen (H13)", "medium")
-        self.fit.addItem("Large (H14)", "coarse")
-        self.fit.setCurrentIndex(max(0, self.fit.findData(controller.settings.fabrication.hole_fit)))
-        self.diameter = _spin(self.op.diameter if self.op else 3.4, 0.1, 500, 3)
-        self.through = QCheckBox("Débouchant")
-        self.through.setChecked(self.op is None or self.op.depth is None)
-        self.depth = _spin(self.op.depth if self.op and self.op.depth else 5.0, 0.1, 1000)
-        self.depth.setEnabled(not self.through.isChecked())
-        self.through.toggled.connect(lambda on: self.depth.setEnabled(not on))
-        self.cbore = QCheckBox("Lamage")
-        self.cbore_d = _spin(self.op.counterbore_diameter if self.op and self.op.counterbore_diameter else 6.5, 0.1, 500)
-        self.cbore_h = _spin(self.op.counterbore_depth if self.op and self.op.counterbore_depth else 3.4, 0.1, 500)
-        self.cbore.setChecked(bool(self.op and self.op.counterbore_diameter))
-        self.csink = QCheckBox("Fraisage 90°")
-        self.csink_d = _spin(self.op.countersink_diameter if self.op and self.op.countersink_diameter else 6.9, 0.1, 500)
-        self.csink.setChecked(bool(self.op and self.op.countersink_diameter))
-        f2.addRow("Type", self.mode)
-        rr = QHBoxLayout()
-        rr.addWidget(self.size)
-        rr.addWidget(self.fit)
-        f2.addRow("Norme", rr)
-        f2.addRow("Diamètre", self.diameter)
-        rd = QHBoxLayout()
-        rd.addWidget(self.through)
-        rd.addWidget(self.depth)
-        f2.addRow("Profondeur", rd)
-        rc = QHBoxLayout()
-        rc.addWidget(self.cbore)
-        rc.addWidget(QLabel("Ø"))
-        rc.addWidget(self.cbore_d)
-        rc.addWidget(QLabel("prof."))
-        rc.addWidget(self.cbore_h)
-        f2.addRow(rc)
-        rs = QHBoxLayout()
-        rs.addWidget(self.csink)
-        rs.addWidget(QLabel("Ø"))
-        rs.addWidget(self.csink_d)
-        f2.addRow(rs)
-        lay.addWidget(g2)
-        for wdg in (self.mode, self.size, self.fit):
-            wdg.currentIndexChanged.connect(self._sync_norm)
-        if self.op and self.op.thread:
-            self.mode.setCurrentIndex(2)
-            self.size.setCurrentText(self.op.thread)
-        self._sync_norm()
-        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.button(QDialogButtonBox.Ok).setText("Appliquer" if self.op else "Percer")
-        bb.button(QDialogButtonBox.Ok).setObjectName("primary")
-        bb.accepted.connect(self._apply)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
-
-    def _flip_ref(self, axis: str, index: int) -> None:
-        umin, umax, vmin, vmax = self.bounds
-        if axis == "u":
-            span = umax - umin
-            self.du.setValue(span - self.du.value())
-        else:
-            span = vmax - vmin
-            self.dv.setValue(span - self.dv.value())
-
-    def _sync_norm(self, *_):
-        mode = self.mode.currentData()
-        self.size.setEnabled(mode != "free")
-        self.fit.setEnabled(mode == "clearance")
-        if mode == "free":
-            return
-        sd = size_data(self.size.currentText())
-        if mode == "clearance":
-            self.diameter.setValue(sd["clearance"].get(self.fit.currentData(), sd["clearance"]["medium"]))
-        else:
-            self.diameter.setValue(sd["tap_drill"])
-        cb = sd.get("counterbore", {})
-        if cb:
-            self.cbore_d.setValue(cb.get("diameter", self.cbore_d.value()))
-            self.cbore_h.setValue(cb.get("depth", self.cbore_h.value()))
-        if sd.get("countersink_diameter"):
-            self.csink_d.setValue(sd["countersink_diameter"])
-
-    def _hole_kwargs(self) -> dict:
-        kw = {"diameter": self.diameter.value(), "depth": None if self.through.isChecked() else self.depth.value()}
-        if self.cbore.isChecked():
-            kw["counterbore_diameter"] = self.cbore_d.value()
-            kw["counterbore_depth"] = self.cbore_h.value()
-        if self.csink.isChecked():
-            kw["countersink_diameter"] = self.csink_d.value()
-        if self.mode.currentData() == "tap":
-            kw["thread"] = self.size.currentText()
-        return kw
-
-    def _apply(self) -> None:
-        kw = self._hole_kwargs()
-        if self.op is not None:
-            changes = dict(kw)
-            changes.setdefault("counterbore_diameter", 0.0)
-            changes.setdefault("countersink_diameter", 0.0)
-            changes.setdefault("thread", "")
-            changes["label"] = ""
-            if self.face is None:
-                changes["origin"] = [self.ox.value(), self.oy.value(), self.oz.value()]
-            self.ctl.run(C.UpdateOp(self.part.id, self.op.id, changes))
-            self.accept()
-            return
-        if self.face is None:
-            o = (self.ox.value(), self.oy.value(), self.oz.value())
-            self.ctl.run(C.AddOp(self.part.id, hole_op(o, (0, 0, -1), (1, 0, 0), **kw)))
-            self.accept()
-            return
-        umin, umax, vmin, vmax = self.bounds
-        u = umin + self.du.value() if self.ref_u.currentIndex() == 0 else umax - self.du.value()
-        v = vmin + self.dv.value() if self.ref_v.currentIndex() == 0 else vmax - self.dv.value()
-        n = self.face.normal
-        direction = tf.scale(n, -1.0)
-        ops = []
-        for i in range(self.repeat.value()):
-            du = self.step.value() * i if self.step_axis.currentIndex() == 0 else 0.0
-            dv = self.step.value() * i if self.step_axis.currentIndex() == 1 else 0.0
-            o = tf.add(self.face.center, tf.add(tf.scale(self.x, u + du), tf.scale(self.y, v + dv)))
-            ops.append(hole_op(o, direction, self.x, **kw))
-        for op in ops:
-            self.ctl.run(C.AddOp(self.part.id, op, label="Perçage"))
         self.accept()
 
 

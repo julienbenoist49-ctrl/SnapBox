@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import time
-import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from ..core import commands as C
+from ..core import crashlog
 from ..core import geometry as geo
 from ..core import transform as tf
 from ..core.assembly import Group, Part
@@ -26,7 +26,8 @@ class Controller(QObject):
     libraryChanged = Signal(set)
     settingsChanged = Signal()
     statusMessage = Signal(str, int)
-    errorRaised = Signal(str, str)        # titre, message
+    errorRaised = Signal(str, str)        # titre, message (boîte : fichiers, réseau)
+    alertRaised = Signal(str)             # alerte discrète dans la barre d'état
     titleChanged = Signal(str)
     toolRequested = Signal(str)           # "select" | "mate" | "drill" | "measure"
 
@@ -64,25 +65,45 @@ class Controller(QObject):
     def error(self, title: str, message: str) -> None:
         self.errorRaised.emit(title, message)
 
+    def alert(self, text: str) -> None:
+        """Message d'alerte non bloquant : l'utilisateur garde la main sur la scène."""
+        self.alertRaised.emit(text)
+
     # ---------------------------------------------------------------- commandes
     def run(self, command: C.Command, quiet: bool = False) -> bool:
         try:
             changed = self.document.execute(command)
         except C.CommandError as exc:
-            self.error(getattr(command, "label", "Commande"), str(exc))
+            self.alert(f"{getattr(command, 'label', 'Commande')} : {exc}")
             return False
         except Exception as exc:  # erreurs géométriques imprévues : l'état est restauré par la pile
-            self.error(getattr(command, "label", "Commande"), f"{exc}\n\n{traceback.format_exc(limit=3)}")
+            label = getattr(command, "label", "Commande")
+            crashlog.log_exception(label, exc, notify=False)
+            self.alert(f"{label} : {crashlog.summary(exc)} — modification annulée, détails dans crash.log")
             return False
         if changed and not quiet:
             self.status(command.label)
         return changed
 
+    def replace_last(self, previous: C.Command, command: C.Command) -> bool:
+        """Rejoue la dernière commande avec d'autres options : une seule étape reste dans l'historique."""
+        if self.document.stack.last_command is not previous:
+            self.alert("L'alignement n'est plus la dernière action : refaites les deux clics pour le modifier")
+            return False
+        self.document.undo()
+        if self.run(command):
+            return True
+        self.document.redo()
+        self.document.stack.last_command = previous
+        return False
+
+    @crashlog.guarded("Annuler")
     def undo(self) -> None:
         label = self.document.stack.undo_label
         if self.document.undo():
             self.status(f"Annulé : {label}")
 
+    @crashlog.guarded("Rétablir")
     def redo(self) -> None:
         label = self.document.stack.redo_label
         if self.document.redo():
@@ -159,9 +180,14 @@ class Controller(QObject):
         except Exception as exc:
             self.error("Import CAO", f"{path.name} : {exc}")
             return None
-        data = geo.shape_to_bytes(res.shape)
         import hashlib
 
+        try:
+            data = geo.shape_to_bytes(res.shape)
+        except Exception as exc:
+            crashlog.log_exception("Import CAO", exc, notify=False)
+            self.error("Import CAO", f"{path.name} : géométrie illisible ({crashlog.summary(exc)})")
+            return None
         key = "imp_" + hashlib.sha1(data).hexdigest()[:16]
         cmd = C.InsertImported(key, data, res.name or path.stem, self.drop_position(), path.name, res.dominant_color)
         if self.run(cmd):

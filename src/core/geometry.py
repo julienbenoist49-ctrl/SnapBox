@@ -46,6 +46,7 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS_Compound, TopoDS_Shape
 from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt, gp_Vec
 
+from . import crashlog
 from . import transform as tf
 from .occ import indexed_map, is_reversed, iter_shapes, make_list, unique_shapes
 
@@ -228,15 +229,29 @@ def make_compound(shapes: Iterable[TopoDS_Shape]) -> TopoDS_Compound:
 
 
 # ------------------------------------------------------------------ booléens sécurisés
+def _check_operand(shape, label: str):
+    """Une forme nulle ou vide passée aux booléens OCCT provoque un plantage natif : on la refuse avant."""
+    if shape is None or shape.IsNull() or count(shape, "face") == 0:
+        raise GeometryError(f"opération booléenne « {label} » : forme d'entrée vide")
+    return shape
+
+
 def _run_boolean(op, label: str) -> TopoDS_Shape:
-    op.Build()
-    has_errors = getattr(op, "HasErrors", None)
-    if not op.IsDone() or (has_errors is not None and has_errors()):
-        raise GeometryError(f"opération booléenne « {label} » en échec")
-    result = op.Shape()
-    if result is None or result.IsNull():
-        raise GeometryError(f"opération booléenne « {label} » : résultat vide")
-    return result
+    """Exécute un booléen OCCT ; toute erreur native remontée par OCP devient une ``GeometryError``."""
+    try:
+        op.SetNonDestructive(True)  # la géométrie de base est partagée entre instances : jamais modifiée
+        op.Build()
+        has_errors = getattr(op, "HasErrors", None)
+        if not op.IsDone() or (has_errors is not None and has_errors()):
+            raise GeometryError(f"opération booléenne « {label} » en échec")
+        result = op.Shape()
+        if result is None or result.IsNull():
+            raise GeometryError(f"opération booléenne « {label} » : résultat vide")
+        return result
+    except GeometryError:
+        raise
+    except Exception as exc:  # Standard_Failure, StdFail_NotDone…
+        raise GeometryError(f"opération booléenne « {label} » en échec ({type(exc).__name__} : {exc})") from exc
 
 
 def safe_cut(base: TopoDS_Shape, tools: Sequence[TopoDS_Shape], validate: bool = True) -> TopoDS_Shape:
@@ -244,6 +259,7 @@ def safe_cut(base: TopoDS_Shape, tools: Sequence[TopoDS_Shape], validate: bool =
     tools = [t for t in tools if t is not None and not t.IsNull()]
     if not tools:
         return base
+    _check_operand(base, "découpe")
     op = BRepAlgoAPI_Cut()
     op.SetArguments(make_list([base]))
     op.SetTools(make_list(tools))
@@ -271,6 +287,7 @@ def cut_with_history(base: TopoDS_Shape, tools: Sequence[TopoDS_Shape]) -> tuple
     tools = [t for t in tools if t is not None and not t.IsNull()]
     if not tools:
         return base, {i: i for i in range(len(unique_shapes(base, "face")))}
+    _check_operand(base, "découpe")
     op = BRepAlgoAPI_Cut()
     op.SetArguments(make_list([base]))
     op.SetTools(make_list(tools))
@@ -317,12 +334,14 @@ def geometric_face_map(base: TopoDS_Shape, result: TopoDS_Shape, tol: float = 1e
 
 
 def safe_common(a: TopoDS_Shape, b: TopoDS_Shape) -> TopoDS_Shape | None:
-    op = BRepAlgoAPI_Common()
-    op.SetArguments(make_list([a]))
-    op.SetTools(make_list([b]))
+    """Intersection ``BRepAlgoAPI_Common`` ; ``None`` si l'opération échoue (jamais d'exception)."""
     try:
+        op = BRepAlgoAPI_Common()
+        op.SetArguments(make_list([_check_operand(a, "intersection")]))
+        op.SetTools(make_list([_check_operand(b, "intersection")]))
         return _run_boolean(op, "intersection")
-    except GeometryError:
+    except Exception as exc:
+        crashlog.log_exception("Intersection booléenne", exc, notify=False)
         return None
 
 

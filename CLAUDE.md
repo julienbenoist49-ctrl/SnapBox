@@ -32,10 +32,15 @@ Tu es un architecte logiciel senior spécialisé en CAO 3D, génie mécanique, P
    - Sépare strictement le **moteur géométrique (`src/core/`)** de l'**interface graphique (`src/ui/`)**.
    - **Instanciation mémoire partagée** : Les instances non usinées d'un même composant partagent la même géométrie B-Rep de base (via `TopLoc_Location`) et le même `vtkPolyData` dans VTK (uniquement un `vtkActor` par instance), garantissant une faible empreinte RAM et une fluidité élevée. Une copie B-Rep dédiée n'est créée que lorsqu'une instance subit une opération d'usinage (perçage/découpe).
    - Toutes les actions doivent passer par des commandes/fonctions Python claires et découplées de l'UI (pattern Command/Controller) pour assurer l'historique `Ctrl+Z` / `Ctrl+Y`.
+4. **Stabilité (aucune fermeture brutale)** :
+   - Tout gestionnaire d'événement souris/clavier du viewport, tout slot de l'inspecteur ou de l'arborescence et tout booléen OCC est protégé : `crashlog.guarded("contexte")` ou `try … except Exception` + `crashlog.log_exception`. L'erreur va dans `crash.log` et dans un message discret de la barre d'état (`controller.alert`), jamais dans une boîte modale ni dans une fermeture.
+   - Une commande qui échoue restaure l'état précédent (pile d'historique) ; une forme nulle ou vide n'atteint jamais `BRepAlgoAPI_*` (`geo.safe_cut`, `geo.safe_common`).
+   - Un widget n'est jamais reconstruit ni détruit depuis son propre signal : rafraîchissement différé (`schedule_refresh`, `_later`).
+   - Toute correction de plantage s'accompagne d'un scénario dans `tests/test_ui_stability.py` (vrais événements Qt, sous-processus, socle `tests/gui_harness.py`).
 
 ## Ergonomie et Organisation de l'IHM de SnapBox (4 Zones)
 1. **Barre d'outils supérieure (Ruban court orienté métier)** :
-   - Accès direct aux modes principaux : *Projet (Nouveau / Ouvrir / Sauvegarder / Pack & Go)*, *Ouvrir Bibliothèque*, *Visserie & Platines/Rails DIN*, *Aimant (2 clics)*, *Règle & Cotes aux bords*, *Aligner / Centrer / Miroir*, *Dupliquer / Réseau linéaire*, *Démontage / Vue éclatée*, *Perçage / Empreinte*, *Mesurer (Pied à coulisse)*, *Coupe dynamique & Modes d'affichage*, *Couleurs / MatLib*, *Vérifier Collisions*, *Exporter (STEP / SVG / DXF / 3MF-STL / PNG / BOM)*, *Annuler / Rétablir*, et *Paramètres Généraux (`Ctrl+,`)*.
+   - Accès direct aux modes principaux : *Projet (Nouveau / Ouvrir / Sauvegarder / Pack & Go)*, *Ouvrir Bibliothèque*, *Visserie & Platines/Rails DIN*, *Retour / Quitter l'outil*, *Déplacer / Transformer (`T`)*, *Aimant (2 clics)*, *Trou sur trou (`Maj+H`)*, *Bord sur bord (`Maj+B`)*, *Règle & Cotes aux bords*, *Aligner / Centrer / Miroir*, *Dupliquer / Réseau linéaire*, *Démontage / Vue éclatée*, *Perçage / Empreinte*, *Mesurer (Pied à coulisse)*, *Coupe dynamique & Modes d'affichage*, *Couleurs / MatLib*, *Vérifier Collisions*, *Exporter (STEP / 3MF-STL / PNG / BOM)*, *Export 2D SVG / DXF (`Ctrl+Maj+E`)*, *Annuler / Rétablir*, et *Paramètres Généraux (`Ctrl+,`)*.
 2. **Panneau Gauche : Arborescence d'Assemblage (Scene Tree)** :
    - Liste hiérarchique de toutes les pièces présentes dans la scène, avec support des **Sous-assemblages / Groupes rigides** (ex. regrouper une carte PCB + ses entretoises + ses vis pour les déplacer, dupliquer ou masquer d'un bloc) et regroupement optionnel de la visserie.
    - Cases à cocher / icône œil pour masquer/afficher rapidement un composant ou un sous-assemblage.
@@ -43,7 +48,10 @@ Tu es un architecte logiciel senior spécialisé en CAO 3D, génie mécanique, P
    - Menu contextuel (clic droit) incluant *"Grouper en sous-assemblage (`Ctrl+G`)"*, *"Dissocier (`Ctrl+Shift+G`)"*, *"Libérer / Détacher les contraintes (Démontage)"*, *"Dupliquer (`Ctrl+D`)"*, *"Symétrie / Miroir..."*, *"Répétition linéaire..."* et *"Exporter cette pièce usinée (STEP / IGES / BREP / 3MF / STL)..."*.
    - Indicateur visuel distinguant les pièces importées localement, les instances héritées de la bibliothèque, les pièces générées et la visserie paramétrique.
 3. **Zone Centrale : Viewport 3D Interactif** :
-   - Navigation fluide à la souris (orbite, pan, zoom centré sur le curseur) + **ViewCube** interactif dans le coin supérieur droit et raccourcis clavier standards (`1` Face, `2` Arrière, `3` Gauche, `4` Droite, `5` Dessus, `6` Dessous, `0` Isométrique, `F` Centrer).
+   - Navigation fluide à la souris (orbite, pan, zoom centré sur le curseur) selon le **profil de navigation** choisi, et raccourcis clavier standards (`1` Face, `2` Arrière, `3` Gauche, `4` Droite, `5` Dessus, `6` Dessous, `0` Isométrique, `F` Centrer).
+   - **ViewCube façon FreeCAD** en haut à droite : faces nommées (AVANT, ARRIÈRE, GAUCHE, DROITE, DESSUS, DESSOUS), arêtes et coins cliquables, flèches de rotation à 90° et maison (isométrique). Petit trièdre X/Y/Z en bas à gauche.
+   - **Clic droit bref** (≤ 4 px) : menu contextuel, ou sortie de l'outil actif. **Glissement droit** : navigation seulement, jamais de menu ni de sortie d'outil.
+   - **Mini-barre de l'outil actif** (HUD) : nom, étape en cours, options de l'outil et flèche « Retour / Quitter l'outil » toujours visible. `Échap` fait la même chose.
    - **Gizmo 3D interactif** sur la sélection (3 flèches d'axes, 3 poignées carrées de glissement planaire sur une paroi et 3 arcs de rotation avec saisie clavier directe à la volée).
    - **Règles & Cotes aux bords persistantes en surimpression** : Dès qu'on sélectionne ou déplace un composant posé sur une paroi, réaffichage automatique de ses distances en mm par rapport aux bords de référence, modifiables à tout moment d'un simple clic sur la valeur.
    - **Plan de coupe dynamique (Section View)** et **Curseur de Vue Éclatée (Exploded View)** : Panneau flottant discret permettant d'activer/déplacer un plan de coupe (X, Y ou Z) ou d'écarter temporairement les pièces assemblées pour inspecter ou sélectionner un composant interne.
@@ -67,7 +75,7 @@ Tu es un architecte logiciel senior spécialisé en CAO 3D, génie mécanique, P
      - Mode de cotation aux bords par défaut lors de la pose d'un composant (*Centre du composant* ou *Bord extérieur*).
      - Rayon de détection magnétique des Mate Connectors (en pixels).
   3. **Onglet Navigation 3D & Affichage** :
-     - Préréglage des boutons souris (Standard SnapBox / style SolidWorks / style Fusion 360), inversion du sens du zoom molette, thème d'arrière-plan du viewport (Dégradé clair / Sombre / Blanc studio), finesse de tessellation viewport (`linear_deflection`), affichage automatique des zones *Keep-Out*.
+     - **Profil de navigation souris** : *FreeCAD* (défaut : clic gauche = sélection seule, glissement droit = orbite, milieu = panoramique), *SolidWorks* (milieu = orbite, `Ctrl`+milieu = panoramique), *Fusion 360* (milieu = panoramique, `Maj`+milieu = orbite), *SnapBox Classique* (glissement gauche dans le vide ou droit = orbite, milieu = panoramique). L'ancienne valeur `snapbox` de `settings.json` est migrée vers *FreeCAD*. Inversion du sens du zoom molette, thème d'arrière-plan du viewport (Dégradé clair / Sombre / Blanc studio), finesse de tessellation viewport (`linear_deflection`), affichage automatique des zones *Keep-Out*.
   4. **Onglet Fabrication, Métiers & Sauvegarde** :
      - Jeu radial par défaut lors de la découpe d'empreinte d'un composant (`0,2 mm` par défaut), matière/couleur par défaut de la visserie (ex. Inox A2) et des platines (ex. Aluminium brut), intervalle de sauvegarde automatique des projets (`auto-save` en minutes) et nombre maximal d'étapes `Ctrl+Z`.
 
@@ -115,6 +123,9 @@ Chaque fichier JSON embarqué doit inclure un champ `"schema_version": 1` et une
   - **À tout moment** (immédiatement lors de la pose ou plus tard en re-sélectionnant la pièce, même après réouverture du projet `.sasm`), les lignes de cote en mm entre la pièce et les bords de la paroi s'affichent dans le viewport et dans l'inspecteur droit.
   - Il suffit de cliquer sur la cote affichée à l'écran (ou dans l'inspecteur) pour saisir une nouvelle valeur (ex. `15.5` + `Entrée`), inverser le bord de référence (Gauche/Droite, Haut/Bas) ou basculer la mesure entre le **centre** et le **bord extérieur** du composant.
 - **3. Boîte à Outils Complète de Positionnement et Manipulation** :
+  - **Déplacer / Transformer (`T`)** : outil explicite (ruban, menu contextuel), avec Gizmo et saisie numérique ΔX/ΔY/ΔZ et rotation. Un sous-assemblage ou une multi-sélection se déplace toujours d'un seul bloc rigide (`MoveBy`), sans modifier ses relations internes.
+  - **Trou sur trou (`Maj+H`)** : clic sur un trou de la pièce mobile, puis sur un trou cible -> axes confondus (`AlignAxes`), avec *Inverser*, *Face contre face* et *Décalage*.
+  - **Bord sur bord (`Maj+B`)** : clic sur un bord ou une face de la pièce mobile, puis sur la référence -> affleurement exact (`AlignPlanes`), avec décalage en mm.
   - **Gizmo 3D Planaire & Saisie Clavier Directe** : 3 flèches d'axes (`X`, `Y`, `Z`), 3 poignées carrées de glissement planaire (`XY`, `XZ`, `YZ` pour glisser sur une façade sans la décoller) et 3 arcs de rotation avec pas magnétique réglable et saisie numérique directe au clavier pendant le glissement.
   - **Aligner sur une ligne & Répartir** : Sur une multi-sélection (`Shift+Clic`), aligner en 1 clic les centres ou les bords (gauche/droite/haut/bas) sur une même ligne directrice, centrer sur une paroi ou répartir à intervalles égaux entre les deux extrémités.
   - **Symétrie / Miroir (Mirror)** : Dupliquer ou déplacer en miroir un composant ou un sous-assemblage par rapport au plan médian d'une paroi ou un axe de référence.
@@ -130,7 +141,11 @@ Chaque fichier JSON embarqué doit inclure un champ `"schema_version": 1` et une
 
 ### 7. Usinage Rapide Non Destructif : Perçages et Découpes Booléennes
 - **Résilience Topologique (Anti-TNP)** : Chaque opération d'usinage (perçage cylindrique, trou normalisé M2..M10 avec lamage/fraisage, ou découpe d'empreinte) est enregistrée dans l'historique de la pièce par sa **définition géométrique intrinsèque** (repère plan local + origine 2D + profil/diamètre + profondeur), pas par un index de face volatil. Modifier ou supprimer une opération recalcule proprement le solide depuis la géométrie de base.
-- **Perçage manuel guidé** : Double-clic sur une face plane (alignement automatique de la caméra perpendiculairement à la paroi) -> placement de trous avec saisie directe des cotes X/Y par rapport aux bords de la pièce.
+- **Atelier d'usinage visuel (`P`)** : jamais de dialogue bloquant. Clic sur une face plane -> caméra perpendiculaire à la paroi, autres pièces estompées, empreinte en aperçu direct sous le pointeur avec ses cotes aux bords.
+  - Formes : trou (libre, passage, taraudage, lamage/fraisage), rectangle (congés), oblong, polygone régulier ou points libres, encoche de bord ou de coin. Profondeur débouchante ou borgne, répétition linéaire.
+  - Point coté au choix (centre, bords ou coins de l'empreinte) et bord de référence au choix sur chaque axe. Le clic pose l'empreinte, les champs X/Y la recalent, *Valider* ou `Entrée` enregistre ; l'atelier reste ouvert pour la suivante.
+  - Le panneau droit (`MachiningPanel`) reste entièrement lisible à 300 px de large : contenu défilant, boutons *Valider* / *Quitter* fixes en bas. Une opération existante se rouvre dans le même atelier.
+  - La logique (repère, cotes, formes) est dans `src/core/workshop.py`, sans Qt.
 - **Découpe d'empreinte par composant** : Sélection d'un composant aimanté sur une paroi -> clic sur *"Percer l'empreinte"* -> soustraction booléenne automatique du profil de découpe du composant (avec jeu/tolérance paramétrable en mm) dans la paroi support.
 
 ### 8. Exports Complets du Projet et de Fabrication
@@ -139,10 +154,11 @@ Menu et Fenêtre d'Export unifiée permettant de récupérer l'intégralité du 
    - **Export complet de l'assemblage fini** : Construction d'une arborescence d'assemblage XCAF (`XCAFDoc_ShapeTool`) avec `STEPCAFControl_Writer` (protocole STEP AP214) afin que tout logiciel CAO externe (FreeCAD, SolidWorks, Fusion 360, Inventor, Creo) rouvre le projet SnapBox avec **chaque pièce et sous-assemblage distinct dans son arborescence**, ses coordonnées exactes, ses noms de composants, ses opérations d'usinage appliquées et ses couleurs par face/solide.
    - **Export de pièce isolée usinée** : Exportation d'une ou plusieurs pièces sélectionnées (ex. boîtier ou façade après perçages/empreintes) ou enregistrement direct dans la bibliothèque active.
 2. **Export Vectoriel 2D SVG (Échelle 1:1 pour Microsoft Visio)** :
+   - **Fenêtre Export 2D dédiée (`Ctrl+Maj+E`)**, légère et non modale, commune au SVG et au DXF : pièces à cocher, boutons d'orientation, aperçu immédiat du plan réel, dimensions L × H, options *arêtes cachées*, *axes*, *cotes*, *calques*, puis « Enregistrer en SVG (1:1 mm) » ou « Enregistrer en DXF ».
    - Sélection de la vue : Vues orthographiques standards (*Face Avant*, *Face Arrière*, *Dessus*, *Dessous*, *Gauche*, *Droite*), *Vue Isométrique*, *Vue Caméra actuelle*, ou *Face sélectionnée* (pour le plan d'usinage d'une paroi).
    - Projection orthogonale propre via OpenCASCADE (`HLRBRep_Algo`).
    - Dimensions physiques exactes en millimètres (`width="...mm" height="...mm"` et `viewBox` en mm) pour une insertion à l'échelle 1:1 sans déformation dans Visio.
-   - Structuration en groupes SVG (`<g id="contours">`, `<g id="percages">`, `<g id="axes">`, `<g id="aretes_cachees">`) pour une conversion propre en formes Visio.
+   - Structuration en groupes SVG (`<g id="contours">`, `<g id="percages">`, `<g id="axes">`, `<g id="aretes_cachees">`, `<g id="cotes">`) pour une conversion propre en formes Visio. Aucun trait en double : une arête cachée sous une arête visible n'est pas tracée.
    - Options activables : affichage des arêtes cachées en pointillés, croix d'axes sur les perçages, cotations automatiques.
 3. **Export 2D Fabrication CNC / Découpe Laser (`.dxf`)** :
    - Export des projections orthogonales ou d'une face usinée au format **DXF R2000** à l'échelle 1:1 en mm, avec calques séparés (`CONTOURS`, `PERCAGES`, `AXES`) et primitives propres (`LINE`, `CIRCLE`, `ARC`).

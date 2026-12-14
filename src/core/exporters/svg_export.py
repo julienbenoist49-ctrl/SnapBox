@@ -20,7 +20,8 @@ def _f(v: float) -> str:
     return f"{v:.4f}".rstrip("0").rstrip(".") if "." in f"{v:.4f}" else f"{v:.4f}"
 
 
-def drawing_to_svg(drawing: Drawing, margin: float = 5.0) -> str:
+def drawing_to_svg(drawing: Drawing, margin: float = 5.0, grouped: bool = True) -> str:
+    """``grouped`` : un groupe ``<g id=…>`` par nature de trait (formes groupées dans Visio), sinon des tracés isolés."""
     x0, y0, x1, y1 = drawing.bounds()
     w = (x1 - x0) + 2 * margin
     h = (y1 - y0) + 2 * margin
@@ -39,35 +40,37 @@ def drawing_to_svg(drawing: Drawing, margin: float = 5.0) -> str:
         f"<title>{escape(drawing.title or 'SnapBox')}</title>",
         "<desc>Export SnapBox — échelle 1:1, unités en millimètres</desc>",
     ]
-    for layer, style in LAYERS:
-        items = drawing.layer(layer)
-        out.append(f'<g id="{layer}" {style}>')
-        for e in items:
+    for layer, layer_style in LAYERS:
+        if grouped:
+            out.append(f'<g id="{layer}" {layer_style}>')
+        style = "" if grouped else f" {layer_style}"
+        for e in drawing.layer(layer):
             if isinstance(e, Line2D):
-                out.append(f'<line x1="{_f(X(e.x1))}" y1="{_f(Y(e.y1))}" x2="{_f(X(e.x2))}" y2="{_f(Y(e.y2))}"/>')
+                out.append(f'<line x1="{_f(X(e.x1))}" y1="{_f(Y(e.y1))}" x2="{_f(X(e.x2))}" y2="{_f(Y(e.y2))}"{style}/>')
             elif isinstance(e, Circle2D):
-                out.append(f'<circle cx="{_f(X(e.cx))}" cy="{_f(Y(e.cy))}" r="{_f(e.r)}"/>')
+                out.append(f'<circle cx="{_f(X(e.cx))}" cy="{_f(Y(e.cy))}" r="{_f(e.r)}"{style}/>')
             elif isinstance(e, Arc2D):
                 a0, a1 = math.radians(e.a0), math.radians(e.a1)
                 sweep = (e.a1 - e.a0) % 360.0
                 large = 1 if sweep > 180.0 else 0
                 sx, sy = X(e.cx + e.r * math.cos(a0)), Y(e.cy + e.r * math.sin(a0))
                 ex, ey = X(e.cx + e.r * math.cos(a1)), Y(e.cy + e.r * math.sin(a1))
-                out.append(f'<path d="M {_f(sx)} {_f(sy)} A {_f(e.r)} {_f(e.r)} 0 {large} 0 {_f(ex)} {_f(ey)}"/>')
+                out.append(f'<path d="M {_f(sx)} {_f(sy)} A {_f(e.r)} {_f(e.r)} 0 {large} 0 {_f(ex)} {_f(ey)}"{style}/>')
             elif isinstance(e, Poly2D):
                 pts = " L ".join(f"{_f(X(px))} {_f(Y(py))}" for px, py in e.points)
-                out.append(f'<path d="M {pts}"/>')
+                out.append(f'<path d="M {pts}"{style}/>')
             elif isinstance(e, Text2D):
                 out.append(
                     f'<text x="{_f(X(e.x))}" y="{_f(Y(e.y))}" font-family="Arial" font-size="{_f(e.height)}" '
                     f'fill="#0050C8" stroke="none" text-anchor="{e.anchor}">{escape(e.text)}</text>'
                 )
-        out.append("</g>")
+        if grouped:
+            out.append("</g>")
     out.append("</svg>")
     return "\n".join(out)
 
 
-def export_svg(drawing: Drawing, path: Path | str, margin: float = 5.0) -> Path:
+def export_svg(drawing: Drawing, path: Path | str, margin: float = 5.0, grouped: bool = True) -> Path:
     path = Path(path)
-    path.write_text(drawing_to_svg(drawing, margin), encoding="utf-8")
+    path.write_text(drawing_to_svg(drawing, margin, grouped), encoding="utf-8")
     return path

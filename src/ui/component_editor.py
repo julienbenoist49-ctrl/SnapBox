@@ -53,6 +53,7 @@ from ..render import gl_support  # noqa: E402
 from ..render.scene import apply_background  # noqa: E402
 from ..render.vtk_utils import edges_polydata, face_color_array, lines_polydata, mesh_polydata  # noqa: E402
 from .icons import icon  # noqa: E402
+from .numeric import NumberSpin  # noqa: E402
 
 NORMALS = [("−Z", (0.0, 0.0, -1.0)), ("+Z", (0.0, 0.0, 1.0)), ("−X", (-1.0, 0.0, 0.0)), ("+X", (1.0, 0.0, 0.0)),
            ("−Y", (0.0, -1.0, 0.0)), ("+Y", (0.0, 1.0, 0.0))]
@@ -67,7 +68,7 @@ class _Preview(QVTKRenderWindowInteractor):
 
 
 def _spin(value=0.0, lo=-1e5, hi=1e5, dec=3, suffix=" mm") -> QDoubleSpinBox:
-    s = QDoubleSpinBox()
+    s = NumberSpin()
     s.setRange(lo, hi)
     s.setDecimals(dec)
     s.setSuffix(suffix)

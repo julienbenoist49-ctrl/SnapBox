@@ -75,6 +75,22 @@ ICONS: dict[str, str] = {
     "info": f'<circle {_S} cx="12" cy="12" r="9"/><path {_S} d="M12 11v6M12 7.5v.5"/>',
     "warning": f'<path {_S} d="M12 3l10 18H2z"/><path {_S} d="M12 10v5M12 18v.5"/>',
     "menu": f'<path {_S} d="M4 6h16M4 12h16M4 18h16"/>',
+    "back": f'<path {_S.replace("1.7", "2.3")} d="M10 5l-7 7 7 7"/><path {_S.replace("1.7", "2.3")} d="M3 12h18"/>',
+    "move": f'<path {_S} d="M12 2v20M2 12h20"/><path {_S} d="M9.5 4.5L12 2l2.5 2.5M9.5 19.5L12 22l2.5-2.5M4.5 9.5L2 12l2.5 2.5M19.5 9.5L22 12l-2.5 2.5"/>',
+    "coaxial": f'<path {_S} stroke-dasharray="4 1.6 1.2 1.6" d="M1 12h22"/><ellipse {_S} cx="6.5" cy="12" rx="2.6" ry="5"/><ellipse {_S} cx="17.5" cy="12" rx="2.6" ry="5"/>',
+    "coplanar": f'<path {_S} stroke-dasharray="3 2" d="M2 6h20"/><rect {_S} x="4" y="6" width="6.5" height="13"/><rect {_S} x="13.5" y="6" width="6.5" height="8"/>',
+    "export2d": f'<path {_S} d="M4 3h10l5 5v13H4z"/><path {_S} d="M14 3v5h5"/><rect {_S} x="7" y="11" width="9" height="6"/><circle {_F.format(a="{c}")} cx="11.5" cy="14" r="1.3"/>',
+    "shape_hole": f'<circle {_S} cx="12" cy="12" r="7.5"/><path {_S.replace("1.7", "1")} d="M12 2v20M2 12h20"/>',
+    "shape_rect": f'<rect {_S} x="3" y="6" width="18" height="12" rx="1"/>',
+    "shape_slot": f'<rect {_S} x="2" y="7.5" width="20" height="9" rx="4.5"/>',
+    "shape_polygon": f'<path {_S} d="M12 3l7.8 4.5v9L12 21l-7.8-4.5v-9z"/>',
+    "shape_notch": f'<path {_S} d="M4 4h8v7h8v9H4z"/>',
+    "view_front": f'<path {_S} d="M4 8l4-4h12v12l-4 4H4z"/><path {_S} d="M16 8l4-4M16 8v12"/><rect {_F.format(a="{c}")} opacity="0.4" x="4" y="8" width="12" height="12"/>',
+    "view_back": f'<path {_S} stroke-dasharray="2 1.8" d="M4 8h12v12M16 8l4-4"/><path {_S} d="M4 8l4-4h12v12l-4 4H4z"/><rect {_F.format(a="{c}")} opacity="0.4" x="8" y="4" width="12" height="12"/>',
+    "view_top": f'<path {_S} d="M4 8l4-4h12v12l-4 4H4z"/><path {_S} d="M16 8l4-4M16 8v12M4 8h12"/><path {_F.format(a="{c}")} opacity="0.4" d="M4 8l4-4h12l-4 4z"/>',
+    "view_bottom": f'<path {_S} d="M4 8l4-4h12v12l-4 4H4z"/><path {_S} stroke-dasharray="2 1.8" d="M8 4v12h12M8 16l-4 4"/><path {_F.format(a="{c}")} opacity="0.4" d="M4 20l4-4h12l-4 4z"/>',
+    "view_right": f'<path {_S} d="M4 8l4-4h12v12l-4 4H4z"/><path {_S} d="M16 8l4-4M16 8v12M4 8h12"/><path {_F.format(a="{c}")} opacity="0.4" d="M16 8l4-4v12l-4 4z"/>',
+    "view_left": f'<path {_S} d="M4 8l4-4h12v12l-4 4H4z"/><path {_S} stroke-dasharray="2 1.8" d="M8 4v12h12M8 16l-4 4"/><path {_F.format(a="{c}")} opacity="0.4" d="M4 8l4-4v12l-4 4z"/>',
 }
 
 

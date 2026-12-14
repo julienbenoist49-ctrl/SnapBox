@@ -1,0 +1,267 @@
+"""Mini-barre flottante de l'outil actif : flèche « Quitter l'outil », consigne et réglages propres à l'outil.
+
+La barre ne contient aucune logique : elle émet des signaux que le Viewport traduit en commandes.
+"""
+from __future__ import annotations
+
+from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QComboBox,
+    QDoubleSpinBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..core.workshop import ANCHORS, SHAPES
+from .icons import icon
+from .numeric import NumberSpin
+
+TITLES = {
+    "select": "Sélection",
+    "move": "Déplacer / Transformer",
+    "mate": "Aimant",
+    "align_hole": "Trou sur trou",
+    "align_edge": "Bord sur bord",
+    "drill": "Usinage / Perçage",
+    "measure": "Pied à coulisse",
+}
+
+SHAPE_ICONS = {"hole": "shape_hole", "rect": "shape_rect", "slot": "shape_slot", "polygon": "shape_polygon", "notch": "shape_notch"}
+
+
+def _button(text: str, ic: str, tip: str, slot=None, checkable: bool = False) -> QToolButton:
+    b = QToolButton()
+    b.setIcon(icon(ic))
+    b.setIconSize(QSize(18, 18))
+    b.setToolTip(tip)
+    b.setCheckable(checkable)
+    if text:
+        b.setText(text)
+        b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+    if slot is not None:
+        b.clicked.connect(slot)
+    return b
+
+
+def _spin(suffix: str = " mm", lo: float = -1e5, hi: float = 1e5, width: int = 84) -> QDoubleSpinBox:
+    s = NumberSpin()
+    s.setRange(lo, hi)
+    s.setDecimals(2)
+    s.setSuffix(suffix)
+    s.setKeyboardTracking(False)
+    s.setFixedWidth(width)
+    return s
+
+
+class ToolHud(QFrame):
+    exitRequested = Signal()
+    mateFlip = Signal()
+    mateRotate = Signal()
+    mateOffset = Signal(float)
+    mateDetach = Signal()
+    moveApplied = Signal(tuple, int, float)  # translation (mm), axe de rotation, angle (°)
+    holeOptions = Signal()
+    edgeOptions = Signal()
+    shapeChosen = Signal(str)
+    anchorChosen = Signal(tuple)
+    machiningApply = Signal()
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setObjectName("hud")
+        self.setAttribute(Qt.WA_NativeWindow)  # au-dessus du rendu OpenGL
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 4, 8, 4)
+        root.setSpacing(2)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.back = _button("Quitter", "back", "Quitter l'outil et revenir à la sélection (Échap)", self.exitRequested.emit)
+        self.back.setObjectName("exitTool")
+        self.back.setIconSize(QSize(20, 20))
+        row.addWidget(self.back)
+        self.title = QLabel("")
+        self.title.setObjectName("hudTitle")
+        row.addWidget(self.title)
+        self.pages: dict[str, QWidget] = {
+            "mate": self._mate_page(),
+            "move": self._move_page(),
+            "align_hole": self._hole_page(),
+            "align_edge": self._edge_page(),
+            "drill": self._machining_page(),
+        }
+        self.row, self.second = row, QHBoxLayout()
+        for w in self.pages.values():
+            w.setVisible(False)
+            row.addWidget(w)
+        row.addStretch(1)
+        self.second.addStretch(1)
+        root.addLayout(row)
+        root.addLayout(self.second)
+        self.hint = QLabel("")
+        self.hint.setObjectName("hint")
+        self.hint.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        root.addWidget(self.hint)
+        self.hide()
+
+    # ---------------------------------------------------------------- pages
+    @staticmethod
+    def _row() -> tuple[QWidget, QHBoxLayout]:
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(4)
+        return w, h
+
+    def _mate_page(self) -> QWidget:
+        w, h = self._row()
+        h.addWidget(_button("Inverser", "flip", "Inverser la normale de plaquage", self.mateFlip.emit))
+        h.addWidget(_button("90° (R)", "rotate", "Pivoter la pièce de 90° autour de la normale", self.mateRotate.emit))
+        h.addWidget(QLabel("Décalage"))
+        self.mate_offset = _spin(lo=-1000, hi=1000)
+        self.mate_offset.valueChanged.connect(self.mateOffset.emit)
+        h.addWidget(self.mate_offset)
+        h.addWidget(_button("", "detach", "Libérer / démonter la pièce", self.mateDetach.emit))
+        return w
+
+    def _move_page(self) -> QWidget:
+        w, h = self._row()
+        self.move_spins = []
+        for axis in "XYZ":
+            h.addWidget(QLabel(f"Δ{axis}"))
+            s = _spin(width=76)
+            s.setToolTip(f"Translation relative selon {axis}")
+            self.move_spins.append(s)
+            h.addWidget(s)
+        self.move_axis = QComboBox()
+        self.move_axis.addItems(["Rot. X", "Rot. Y", "Rot. Z"])
+        self.move_axis.setCurrentIndex(2)
+        self.move_axis.setToolTip("Axe de rotation (autour du centre de la sélection)")
+        self.move_angle = _spin(" °", -360, 360, 70)
+        self.move_angle.setSingleStep(15.0)
+        h.addWidget(self.move_axis)
+        h.addWidget(self.move_angle)
+        self.move_apply = QPushButton("Appliquer")
+        self.move_apply.setObjectName("primary")
+        self.move_apply.setToolTip("Déplace toute la sélection d'un bloc")
+        self.move_apply.clicked.connect(self._emit_move)
+        h.addWidget(self.move_apply)
+        return w
+
+    def _emit_move(self) -> None:
+        for s in (*self.move_spins, self.move_angle):
+            s.interpretText()  # valeur tapée mais pas encore validée
+        delta = tuple(s.value() for s in self.move_spins)
+        axis, angle = self.move_axis.currentIndex(), self.move_angle.value()
+        for s in (*self.move_spins, self.move_angle):  # valeurs relatives : remises à zéro une fois appliquées
+            s.setValue(0.0)
+        self.moveApplied.emit(delta, axis, angle)
+
+    def _hole_page(self) -> QWidget:
+        w, h = self._row()
+        self.hole_invert = _button("Inverser le sens", "flip", "Retourner la pièce mobile bout pour bout sur l'axe", checkable=True)
+        self.hole_face = _button("Face contre face", "coplanar", "Plaquer les deux ouvertures l'une contre l'autre", checkable=True)
+        self.hole_offset = _spin()
+        self.hole_offset.setToolTip("Décalage le long de l'axe")
+        h.addWidget(self.hole_invert)
+        h.addWidget(self.hole_face)
+        h.addWidget(QLabel("Décalage"))
+        h.addWidget(self.hole_offset)
+        for b in (self.hole_invert, self.hole_face):
+            b.toggled.connect(lambda _on: self.holeOptions.emit())
+        self.hole_offset.valueChanged.connect(lambda _v: self.holeOptions.emit())
+        return w
+
+    def _edge_page(self) -> QWidget:
+        w, h = self._row()
+        self.edge_offset = _spin()
+        self.edge_offset.setToolTip("0 = parfaitement affleurant ; positif = dépasse vers l'extérieur de la référence")
+        h.addWidget(QLabel("Décalage"))
+        h.addWidget(self.edge_offset)
+        self.edge_offset.valueChanged.connect(lambda _v: self.edgeOptions.emit())
+        return w
+
+    def _machining_page(self) -> QWidget:
+        w, h = self._row()
+        self.shape_group = QButtonGroup(self)
+        self.shape_buttons: dict[str, QToolButton] = {}
+        for code, label in SHAPES.items():
+            b = _button("", SHAPE_ICONS[code], label, checkable=True)
+            b.setIconSize(QSize(22, 22))
+            b.clicked.connect(lambda _c=False, s=code: self.shapeChosen.emit(s))
+            self.shape_group.addButton(b)
+            self.shape_buttons[code] = b
+            h.addWidget(b)
+        self.anchor_combo = QComboBox()
+        self.anchor_combo.setToolTip("Point de référence des cotes sur la forme")
+        for key, label in ANCHORS.items():
+            self.anchor_combo.addItem(label, key)
+        self.anchor_combo.activated.connect(lambda _i: self.anchorChosen.emit(tuple(self.anchor_combo.currentData())))
+        h.addWidget(QLabel("Réf."))
+        h.addWidget(self.anchor_combo)
+        self.machining_apply = QPushButton("Valider")
+        self.machining_apply.setObjectName("primary")
+        self.machining_apply.setToolTip("Enregistrer l'usinage (Entrée)")
+        self.machining_apply.clicked.connect(self.machiningApply.emit)
+        h.addWidget(self.machining_apply)
+        return w
+
+    # ---------------------------------------------------------------- affichage
+    def present(self, tool: str, hint: str, options: bool = True, title: str | None = None) -> None:
+        """Affiche la barre pour ``tool`` ; ``options=False`` tant que les réglages n'ont pas d'objet."""
+        self.title.setText(title or TITLES.get(tool, tool))
+        for name, w in self.pages.items():
+            w.setVisible(options and name == tool)
+        self.set_hint(hint)
+        self.show()
+        self.place()
+
+    def set_hint(self, text: str) -> None:
+        self.hint.setText(text)
+        self.hint.setVisible(bool(text))
+
+    def place(self, reserved_right: int = 165) -> None:
+        """Centrée en haut, sans jamais recouvrir le ViewCube ni sortir du viewport."""
+        if not self.isVisible():
+            return
+        available = max(260, self.parentWidget().width() - reserved_right - 8)
+        for w in self.pages.values():  # réglages sur une seconde ligne quand la vue est étroite : jamais tronqués
+            if not w.isHidden():
+                head = self.back.sizeHint().width() + self.title.sizeHint().width() + 40
+                target = self.row if head + w.sizeHint().width() <= available else self.second
+                if target.indexOf(w) < 0:
+                    (self.second if target is self.row else self.row).removeWidget(w)
+                    target.insertWidget(2 if target is self.row else 0, w)
+        self.hint.setWordWrap(self.hint.fontMetrics().horizontalAdvance(self.hint.text()) > available - 30)
+        self.setMaximumWidth(available)
+        self.adjustSize()
+        width = min(self.width(), available)
+        centered = (self.parentWidget().width() - width) // 2
+        self.move(max(8, min(centered, available + 8 - width)), 8)
+        self.raise_()
+
+    def reset_options(self) -> None:
+        for w in (self.hole_invert, self.hole_face, self.hole_offset, self.edge_offset):
+            w.blockSignals(True)
+        self.hole_invert.setChecked(False)
+        self.hole_face.setChecked(False)
+        self.hole_offset.setValue(0.0)
+        self.edge_offset.setValue(0.0)
+        for w in (self.hole_invert, self.hole_face, self.hole_offset, self.edge_offset):
+            w.blockSignals(False)
+
+    def set_mate_offset(self, value: float) -> None:
+        self.mate_offset.blockSignals(True)
+        self.mate_offset.setValue(value)
+        self.mate_offset.blockSignals(False)
+
+    def sync_machining(self, shape: str, anchor: tuple[int, int], ready: bool) -> None:
+        self.shape_buttons[shape].setChecked(True)
+        self.anchor_combo.setCurrentIndex(list(ANCHORS).index(tuple(anchor)))
+        self.machining_apply.setEnabled(ready)

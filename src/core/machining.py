@@ -15,6 +15,7 @@ from typing import Any
 
 from OCP.TopoDS import TopoDS_Shape
 
+from . import crashlog
 from . import geometry as geo
 from . import transform as tf
 from .component import CutoutFeature
@@ -40,6 +41,7 @@ class MachiningOp:
     clearance: float = 0.0
     linked_instance: str | None = None
     enabled: bool = True
+    params: dict[str, Any] = field(default_factory=dict)  # réglages de l'atelier (ré-édition), sans effet géométrique
     id: str = field(default_factory=lambda: "op_" + uuid.uuid4().hex[:8])
 
     # ---------------------------------------------------------------- sérialisation
@@ -67,6 +69,8 @@ class MachiningOp:
             d.update(features=[f.to_dict() for f in self.features], clearance=self.clearance)
         if self.linked_instance:
             d["linked_instance"] = self.linked_instance
+        if self.params:
+            d["params"] = dict(self.params)
         return d
 
     @classmethod
@@ -89,6 +93,7 @@ class MachiningOp:
             clearance=float(d.get("clearance", 0.0)),
             linked_instance=d.get("linked_instance"),
             enabled=bool(d.get("enabled", True)),
+            params=dict(d.get("params") or {}),
         )
 
     def copy(self, new_id: bool = False) -> "MachiningOp":
@@ -187,11 +192,14 @@ def apply_ops_with_history(base: TopoDS_Shape, ops: list[MachiningOp]) -> tuple[
         return base, errors, identity
     try:
         shape, fmap = geo.cut_with_history(base, tools)
-    except geo.GeometryError as exc:
+        if geo.count(shape, "face") == 0:
+            raise geo.GeometryError("l'usinage supprime toute la matière de la pièce")
+        if fmap is None:
+            fmap = geo.geometric_face_map(base, shape)
+    except Exception as exc:  # la pièce reste affichée non usinée, l'erreur est signalée dans l'arbre
+        crashlog.log_exception("Usinage", exc)
         errors.append(str(exc))
         return base, errors, identity
-    if fmap is None:
-        fmap = geo.geometric_face_map(base, shape)
     return shape, errors, fmap
 
 
@@ -202,6 +210,7 @@ def ops_signature(ops: list[MachiningOp]) -> str:
     for d in active:
         d.pop("label", None)
         d.pop("id", None)
+        d.pop("params", None)
     blob = json.dumps(active, sort_keys=True).encode("utf-8")
     return hashlib.sha1(blob).hexdigest()[:16]
 

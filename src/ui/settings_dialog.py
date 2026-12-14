@@ -28,10 +28,12 @@ from ..core.materials import all_materials
 from ..core.paths import check_dir_access, get_app_root, get_default_library_dir, is_network_path, resolve_user_path
 from ..core.settings import Settings
 from .icons import icon
+from .mouse_profiles import DEFAULT_PROFILE, PROFILES
+from .numeric import NumberSpin
 
 
 def _dspin(value, lo, hi, dec=2, suffix="", step=1.0) -> QDoubleSpinBox:
-    s = QDoubleSpinBox()
+    s = NumberSpin()
     s.setRange(lo, hi)
     s.setDecimals(dec)
     s.setSuffix(suffix)
@@ -170,10 +172,19 @@ class SettingsDialog(QDialog):
         w = QWidget()
         f = QFormLayout(w)
         self.mouse = QComboBox()
-        self.mouse.addItem("Standard SnapBox (gauche : orbite, milieu/droit : panoramique)", "snapbox")
-        self.mouse.addItem("Style SolidWorks (milieu : orbite, Ctrl+milieu : panoramique)", "solidworks")
-        self.mouse.addItem("Style Fusion 360 (milieu : panoramique, Maj+milieu : orbite)", "fusion")
+        for key, (label, _help) in PROFILES.items():
+            self.mouse.addItem(f"{label} — par défaut" if key == DEFAULT_PROFILE else label, key)
         self.mouse.setCurrentIndex(max(0, self.mouse.findData(d.mouse_preset)))
+        self.mouse_help = QLabel()
+        self.mouse_help.setObjectName("hint")
+        self.mouse_help.setWordWrap(True)
+        self.mouse_help.setMinimumWidth(380)
+
+        def describe_mouse(*_):
+            self.mouse_help.setText(PROFILES[self.mouse.currentData()][1].replace(" · ", "\n"))
+
+        self.mouse.currentIndexChanged.connect(describe_mouse)
+        describe_mouse()
         self.invert = QCheckBox("Inverser le sens du zoom molette")
         self.invert.setChecked(d.invert_zoom)
         self.bg = QComboBox()
@@ -185,7 +196,8 @@ class SettingsDialog(QDialog):
         self.ang = _dspin(d.angular_deflection, 0.05, 1.5, 2, " rad", 0.05)
         self.keepout = QCheckBox("Afficher automatiquement les zones Keep-Out")
         self.keepout.setChecked(d.show_keepout)
-        f.addRow("Boutons de la souris", self.mouse)
+        f.addRow("Profil de navigation souris", self.mouse)
+        f.addRow("", self.mouse_help)
         f.addRow("", self.invert)
         f.addRow("Arrière-plan du viewport", self.bg)
         f.addRow("Finesse de tessellation (flèche)", self.lin)

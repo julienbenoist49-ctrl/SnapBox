@@ -25,7 +25,7 @@ class AssemblySettings:
 
 @dataclass
 class DisplaySettings:
-    mouse_preset: str = "snapbox"  # "snapbox" | "solidworks" | "fusion"
+    mouse_preset: str = "freecad"  # "freecad" | "solidworks" | "fusion" | "classic"
     invert_zoom: bool = False
     background: str = "gradient_light"  # "gradient_light" | "dark" | "studio_white"
     linear_deflection: float = 0.1
@@ -81,6 +81,10 @@ class Settings:
             else:
                 setattr(s, f.name, value)
         s.schema_version = SCHEMA_VERSION
+        # « snapbox » était la valeur par défaut des versions de développement, jamais un choix explicite : elle
+        # prend le nouveau profil par défaut ; l'ancien comportement reste disponible sous le nom « classic »
+        if s.display.mouse_preset not in ("freecad", "solidworks", "fusion", "classic"):
+            s.display.mouse_preset = "freecad"
         return s
 
     def add_recent(self, path: str, limit: int = 10) -> None:

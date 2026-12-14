@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from OCP.TopoDS import TopoDS_Shape
 
+from . import crashlog
 from . import geometry as geo
 from . import transform as tf
 from .assembly import Assembly, Group, Node, Part
@@ -270,7 +271,10 @@ class Document:
     # ---------------------------------------------------------------- notifications
     def notify(self, event: str, payload: Any = None) -> None:
         for cb in list(self.listeners):
-            cb(event, payload)
+            try:
+                cb(event, payload)
+            except Exception as exc:  # une vue défaillante ne doit ni annuler la commande ni bloquer les autres vues
+                crashlog.log_exception("Rafraîchissement de l'interface", exc)
 
     def set_assembly(self, assembly: Assembly, path: Path | None = None) -> None:
         self.assembly = assembly
@@ -329,6 +333,7 @@ class Document:
     def solve(self) -> list[str]:
         """Réévalue toutes les relations dans l'ordre des dépendances ; retourne les nœuds libérés."""
         asm = self.assembly
+        self.lift_group_constraints()
         constrained = {n.id: n for n in asm.constrained_nodes()}
         broken: list[str] = []
         order: list[str] = []
@@ -373,6 +378,53 @@ class Document:
                 asm.set_world(nid, world)
         self.refresh_linked_ops()
         return broken
+
+    def lift_group_constraints(self) -> None:
+        """Rigidité des sous-assemblages : une pièce groupée ne peut pas rester accrochée à une cible extérieure au
+        groupe (elle s'en détacherait au premier déplacement). Sa relation est reportée sur le groupe entier, ou
+        abandonnée si le groupe en porte déjà une."""
+        asm = self.assembly
+        for node in asm.constrained_nodes():
+            rel = node.constraint
+            if node.parent is None or rel.target not in asm.nodes:
+                continue
+            inside = set(asm.ancestors(rel.target)) | {rel.target}
+            carrier = node.id
+            for anc in asm.ancestors(node.id):
+                if anc in inside:
+                    break
+                carrier = anc
+            if carrier == node.id:
+                continue
+            node.constraint = None
+            group = asm.nodes[carrier]
+            if group.constraint is not None or self.would_cycle(carrier, rel.target):
+                continue
+            world, target_world = asm.world(carrier), asm.world(rel.target)
+            to_group = tf.mul(tf.inverse(world), asm.world(node.id))
+            rel.moving_origin = tf.apply_point(to_group, rel.moving_origin)
+            rel.moving_normal = tf.normalize(tf.apply_vector(to_group, rel.moving_normal))
+            rel.moving_xdir = tf.normalize(tf.apply_vector(to_group, rel.moving_xdir))
+            if rel.update_from_world(world, target_world, lambda r, g=group: self.node_extents(g, r)):
+                group.constraint = rel
+
+    def dependents_closure(self, ids) -> list[str]:
+        """Pièces entraînées (directement ou non) par le déplacement de ``ids`` : elles sont aimantées dessus."""
+        asm = self.assembly
+        from .commands import moved_block
+
+        moved = moved_block(asm, ids)
+        extra: list[str] = []
+        changed = True
+        while changed:
+            changed = False
+            for n in asm.constrained_nodes():
+                if n.id not in moved and n.constraint.target in moved:
+                    sub = {n.id, *asm.descendants(n.id)}
+                    moved |= sub
+                    extra.append(n.id)
+                    changed = True
+        return extra
 
     def refresh_linked_ops(self) -> None:
         """Empreintes associatives : suivent la position et le profil du composant source."""

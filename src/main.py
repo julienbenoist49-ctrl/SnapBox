@@ -4,23 +4,23 @@ from __future__ import annotations
 import faulthandler
 import os
 import sys
-import traceback
 
 
 def _install_crash_log() -> None:
+    from src.core import crashlog
     from src.core.paths import get_crash_log_path
 
     log_path = get_crash_log_path()
 
     def hook(exc_type, exc, tb):
-        text = "".join(traceback.format_exception(exc_type, exc, tb))
-        try:
-            with open(log_path, "a", encoding="utf-8") as fh:
-                fh.write(text + "\n")
-        except OSError:
-            pass
-        if sys.stderr is not None:
-            sys.stderr.write(text)
+        """Exception non interceptée (slot Qt, événement) : journal + alerte discrète, l'application reste ouverte."""
+        exc = exc if exc is not None else exc_type()
+        if exc.__traceback__ is None:
+            exc = exc.with_traceback(tb)
+        crashlog.log_exception("Erreur inattendue", exc)
+        if crashlog.has_notifier():
+            return
+        # l'interface n'est pas encore construite : la barre d'état n'existe pas, on prévient par une boîte
         try:
             from PySide6.QtWidgets import QApplication, QMessageBox
 

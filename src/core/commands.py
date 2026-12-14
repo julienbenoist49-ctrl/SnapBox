@@ -34,10 +34,12 @@ class CommandStack:
         self.limit = max(1, int(limit))
         self._undo: list[tuple[str, str, str]] = []
         self._redo: list[tuple[str, str, str]] = []
+        self.last_command: Command | None = None  # dernière commande exécutée, tant que rien n'a été annulé
 
     def clear(self) -> None:
         self._undo.clear()
         self._redo.clear()
+        self.last_command = None
 
     def execute(self, command: Command) -> bool:
         asm = self.doc.assembly
@@ -54,6 +56,7 @@ class CommandStack:
         self._undo.append((command.label, before, after))
         del self._undo[:-self.limit]
         self._redo.clear()
+        self.last_command = command
         self.doc.modified = True
         self.doc.notify("changed", command)
         return True
@@ -61,6 +64,7 @@ class CommandStack:
     def undo(self) -> bool:
         if not self._undo:
             return False
+        self.last_command = None
         label, before, after = self._undo.pop()
         self.doc.assembly.restore(before)
         self._redo.append((label, before, after))
@@ -71,6 +75,7 @@ class CommandStack:
     def redo(self) -> bool:
         if not self._redo:
             return False
+        self.last_command = None
         label, before, after = self._redo.pop()
         self.doc.assembly.restore(after)
         self._undo.append((label, before, after))
@@ -341,16 +346,34 @@ class SetWorld(Command):
             move_node_world(doc, nid, m)
 
 
+def moved_block(asm, ids) -> set[str]:
+    """Tous les nœuds qui bougent d'un bloc avec ``ids`` (descendance des sous-assemblages incluse)."""
+    out: set[str] = set()
+    for nid in asm.top_level(ids):
+        out.add(nid)
+        out.update(asm.descendants(nid))
+    return out
+
+
 @dataclass
 class MoveBy(Command):
+    """Déplace un bloc rigide : pièces, sous-assemblages ou sélection multiple gardent leurs positions relatives."""
+
     ids: list[str]
     delta: tf.Mat
     label: str = "Déplacer"
 
     def apply(self, doc) -> None:
         asm = doc.assembly
-        for nid in asm.top_level(self.ids):
-            move_node_world(doc, nid, tf.mul(self.delta, asm.world(nid)))
+        block = moved_block(asm, self.ids)
+        worlds = {nid: tf.mul(self.delta, asm.world(nid)) for nid in asm.top_level(self.ids)}
+        for nid, world in worlds.items():
+            rel = asm.node(nid).constraint
+            if rel is not None and rel.target in block:
+                # la pièce support se déplace aussi : la relation reste valable telle quelle
+                asm.set_world(nid, tf.orthonormalize(world))
+            else:
+                move_node_world(doc, nid, world)
 
 
 @dataclass
@@ -539,7 +562,120 @@ class CenterOnSupport(Command):
             rel.ref_v, rel.mode_v, rel.dv = "min", "center", (vmax - vmin) / 2.0
 
 
+# ====================================================================== alignements mécaniques en 2 clics
+def _rotation_between(a: tf.Vec, b: tf.Vec, center: tf.Vec) -> tf.Mat:
+    """Plus petite rotation amenant la direction ``a`` sur ``b`` autour de ``center``."""
+    a, b = tf.normalize(a), tf.normalize(b)
+    d = max(-1.0, min(1.0, tf.dot(a, b)))
+    if d > 1.0 - 1e-12:
+        return tf.identity()
+    axis = tf.any_perpendicular(a) if d < -1.0 + 1e-12 else tf.normalize(tf.cross(a, b))
+    return tf.rotation(axis, math.degrees(math.acos(d)), center)
+
+
+def _check_alignment(doc, moving_id: str, target_id: str) -> None:
+    asm = doc.assembly
+    if target_id == moving_id or target_id in asm.descendants(moving_id):
+        raise CommandError("Choisissez la référence sur une autre pièce que celle à déplacer")
+    for nid in doc.dependents_closure([moving_id]):
+        if target_id == nid or target_id in asm.descendants(nid):
+            raise CommandError("La référence est aimantée sur la pièce à déplacer : elle la suivrait. "
+                               "Inversez les deux clics ou libérez-la d'abord.")
+
+
+@dataclass
+class AlignAxes(Command):
+    """Trou sur trou (coaxialité) : l'axe de la pièce mobile vient sur l'axe de la cible, sans la déplacer plus que
+    nécessaire (rotation minimale, position le long de l'axe conservée sauf plaquage face contre face)."""
+
+    moving_id: str
+    moving_axis: tuple  # (origine, normale extérieure) dans le repère du nœud mobile
+    target_id: str
+    target_axis: tuple  # (origine, normale extérieure) dans le repère de la pièce cible
+    invert: bool = False
+    face_to_face: bool = False
+    offset: float = 0.0
+    label: str = "Aligner trou sur trou"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        _check_alignment(doc, self.moving_id, self.target_id)
+        node = asm.node(self.moving_id)
+        mo, mn = tf.vec(self.moving_axis[0]), tf.normalize(self.moving_axis[1])
+        to, tn = tf.vec(self.target_axis[0]), tf.normalize(self.target_axis[1])
+        W, TW = asm.world(node.id), asm.world(self.target_id)
+        o_m, d_m = tf.apply_point(W, mo), tf.normalize(tf.apply_vector(W, mn))
+        o_t, d_t = tf.apply_point(TW, to), tf.normalize(tf.apply_vector(TW, tn))
+        same = False if self.face_to_face else tf.dot(d_m, d_t) >= 0.0  # sens le plus proche de la pose actuelle
+        if self.invert:
+            same = not same
+        turned = tf.mul(_rotation_between(d_m, d_t if same else tf.scale(d_t, -1.0), o_m), W)
+        axial = self.offset if self.face_to_face else tf.dot(tf.sub(o_m, o_t), d_t) + self.offset
+        goal = tf.add(o_t, tf.scale(d_t, axial))
+        world = tf.mul(tf.translation(*tf.sub(goal, o_m)), turned)
+        rel = MateRelation(self.target_id, to, tn, tf.any_perpendicular(tn), mo, mn, tf.any_perpendicular(mn),
+                           flip=same, label="Coaxialité")
+        if not rel.update_from_world(world, TW):
+            raise CommandError("Alignement des axes impossible")
+        node.constraint = rel
+        asm.set_world(node.id, world)
+
+
+@dataclass
+class AlignPlanes(Command):
+    """Bord sur bord (coplanarité / affleurement) : la face ou le bord mobile vient au niveau de la référence."""
+
+    moving_id: str
+    moving_plane: tuple  # (point, normale) dans le repère du nœud mobile
+    target_id: str
+    target_plane: tuple  # (point, normale) dans le repère de la pièce cible
+    offset: float = 0.0  # mm, positif vers l'extérieur de la référence
+    normal_world: tf.Vec = (0.0, 0.0, 0.0)  # résultat : direction de l'alignement
+    rotated: bool = False  # résultat : la pièce a dû être redressée
+    label: str = "Aligner bord sur bord"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        _check_alignment(doc, self.moving_id, self.target_id)
+        W, TW = asm.world(self.moving_id), asm.world(self.target_id)
+        p_m = tf.apply_point(W, self.moving_plane[0])
+        n_m = tf.normalize(tf.apply_vector(W, self.moving_plane[1]))
+        p_t = tf.apply_point(TW, self.target_plane[0])
+        n_t = tf.normalize(tf.apply_vector(TW, self.target_plane[1]))
+        self.normal_world = n_t
+        world = W
+        self.rotated = abs(tf.dot(n_m, n_t)) < 1.0 - 1e-9
+        if self.rotated:
+            world = tf.mul(_rotation_between(n_m, n_t if tf.dot(n_m, n_t) >= 0 else tf.scale(n_t, -1.0), p_m), world)
+        shift = tf.dot(tf.sub(p_t, p_m), n_t) + self.offset
+        world = tf.mul(tf.translation(*tf.scale(n_t, shift)), world)
+        move_node_world(doc, self.moving_id, world)
+
+
 # ====================================================================== usinage
+@dataclass
+class AddOps(Command):
+    """Ajoute plusieurs opérations (répétition de perçages) en une seule étape d'historique."""
+
+    part_id: str
+    ops: list[MachiningOp]
+    label: str = "Usinage"
+
+    def apply(self, doc) -> None:
+        part = doc.assembly.part(self.part_id)
+        before = set(doc.provider.machining_errors(part))
+        part.ops.extend(op.copy() for op in self.ops)
+        _refuse_failed_machining(doc, part, before)
+
+
+def _refuse_failed_machining(doc, part: Part, before: set[str]) -> None:
+    """Un usinage que le moteur géométrique refuse n'entre pas dans l'historique (état restauré par la pile)."""
+    new = [e for e in doc.provider.machining_errors(part) if e not in before]
+    if new:
+        doc.provider.invalidate(part.geom_key())  # un échec n'est pas mémorisé : la même opération reste retentable
+        raise CommandError("Usinage impossible : " + " ; ".join(new))
+
+
 @dataclass
 class AddOp(Command):
     part_id: str
@@ -547,7 +683,10 @@ class AddOp(Command):
     label: str = "Perçage"
 
     def apply(self, doc) -> None:
-        doc.assembly.part(self.part_id).ops.append(self.op.copy())
+        part = doc.assembly.part(self.part_id)
+        before = set(doc.provider.machining_errors(part))
+        part.ops.append(self.op.copy())
+        _refuse_failed_machining(doc, part, before)
 
 
 @dataclass
@@ -570,11 +709,13 @@ class UpdateOp(Command):
 
     def apply(self, doc) -> None:
         p = doc.assembly.part(self.part_id)
+        before = set(doc.provider.machining_errors(p))
         for i, op in enumerate(p.ops):
             if op.id == self.op_id:
                 d = op.to_dict()
                 d.update(self.changes)
                 p.ops[i] = MachiningOp.from_dict(d)
+                _refuse_failed_machining(doc, p, before)
                 return
         raise CommandError("Opération introuvable")
 

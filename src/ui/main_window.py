@@ -1,6 +1,7 @@
 """Fenêtre principale SnapBox : ruban métier, arborescence, viewport 3D, inspecteur."""
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import commands as C
+from ..core import crashlog
 from ..core.analysis import find_collisions, format_mass
 from ..core.assembly import Group, Part
 from ..core.library import Library
@@ -27,14 +29,33 @@ from ..core.paths import APP_VERSION
 from ..core.project import SASM_EXT, SASMZ_EXT
 from ..core.step_io import CAD_EXTENSIONS
 from ..render.scene import DISPLAY_MODES
-from .dialogs import CollisionsDialog, DrillDialog, DuplicateDialog, MeasureDialog, MirrorDialog, PartsDialog, PatternDialog
-from .export_dialog import ExportDialog
+from .dialogs import CollisionsDialog, DuplicateDialog, MeasureDialog, MirrorDialog, PartsDialog, PatternDialog
+from .export2d_dialog import Export2DDialog
+from .export_dialog import FORMATS_2D, ExportDialog
 from .icons import app_icon, icon
 from .inspector import Inspector
 from .library_window import LibraryWindow
+from .machining_panel import MachiningPanel
+from .mouse_profiles import PROFILES
 from .scene_tree import SceneTree
 from .settings_dialog import SettingsDialog
 from .viewport import Viewport
+
+#: outils modaux du viewport : action du ruban <-> outil
+TOOL_ACTIONS = ("move", "mate", "align_hole", "align_edge", "drill", "measure")
+
+
+def _safe_slot(context: str, slot):
+    """Action protégée, appelée avec ou sans l'état coché selon ce qu'elle accepte."""
+    try:
+        params = [p for p in inspect.signature(slot).parameters.values()
+                  if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD, p.VAR_POSITIONAL)]
+    except (TypeError, ValueError):
+        params = []
+    guarded = crashlog.guarded(context)(slot)
+    if params and not all(p.default is not p.empty for p in params):
+        return lambda checked=False: guarded(checked)
+    return lambda _checked=False: guarded()
 
 
 class MainWindow(QMainWindow):
@@ -51,10 +72,14 @@ class MainWindow(QMainWindow):
         self.inspector = Inspector(controller)
         self.tree_dock = self._dock("Assemblage", self.tree, Qt.LeftDockWidgetArea, 290)
         self.insp_dock = self._dock("Propriétés", self.inspector, Qt.RightDockWidgetArea, 360)
+        self.inspector.set_machining_panel(MachiningPanel(self.viewport.machining))
+        self._dock_was_hidden = False
         self.library_window: LibraryWindow | None = None
+        self.export2d: Export2DDialog | None = None
         self.measure_dialog = MeasureDialog(self)
         self.collisions_dialog = CollisionsDialog(self)
         self.collisions_dialog.pairSelected.connect(lambda ids: self.ctl.select(ids))
+        self.collisions_dialog.finished.connect(lambda _r: self.viewport.set_collision_tints([]))
         self.actions: dict[str, QAction] = {}
         self._create_actions()
         self._create_ribbon()
@@ -85,7 +110,7 @@ class MainWindow(QMainWindow):
         a.setStatusTip(tip_text)
         a.setCheckable(checkable)
         if slot is not None:
-            a.triggered.connect(slot)
+            a.triggered.connect(_safe_slot(tip_text, slot))
         self.actions[key] = a
         self.addAction(a)
         return a
@@ -103,8 +128,15 @@ class MainWindow(QMainWindow):
         A("fastener", "Visserie", "fastener", lambda: self.insert_parts(0), None, "Visserie ISO M2–M10, écrous, rondelles, entretoises")
         A("plate", "Platine…", "plate", lambda: self.insert_parts(1), None, "Platine / façade rectangulaire")
         A("din", "Rail DIN…", "din", lambda: self.insert_parts(2), None, "Rail DIN symétrique 35 mm (EN 60715)")
+        A("exit_tool", "Retour", "back", self.viewport.exit_tool, None, "Quitter l'outil actif et revenir à la sélection (Échap)")
+        A("move", "Déplacer", "move", lambda on: self.viewport.set_tool("move" if on else "select"), "T",
+          "Déplacer / Transformer la pièce ou le groupe : flèches, rotations et saisie des valeurs", checkable=True)
         A("mate", "Aimant", "magnet", lambda on: self.viewport.set_tool("mate" if on else "select"), "M",
           "Aimant 2 clics : connecteur mobile puis connecteur cible", checkable=True)
+        A("align_hole", "Trou sur trou (coaxialité)", "coaxial", lambda on: self.viewport.set_tool("align_hole" if on else "select"), "Shift+H",
+          "Aligner les axes de deux trous ou cylindres en 2 clics", checkable=True)
+        A("align_edge", "Bord sur bord (affleurement)", "coplanar", lambda on: self.viewport.set_tool("align_edge" if on else "select"), "Shift+B",
+          "Mettre deux bords ou deux faces au même niveau en 2 clics", checkable=True)
         A("dims", "Cotes", "ruler", self.edit_dims, "C", "Recoter aux bords de la paroi (valeur modifiable à tout moment)")
         A("mirror", "Miroir…", "mirror", self.mirror, None, "Symétrie / miroir de la sélection")
         A("duplicate", "Dupliquer", "duplicate", lambda: c.duplicate(), "Ctrl+D", "Dupliquer la sélection")
@@ -114,8 +146,8 @@ class MainWindow(QMainWindow):
         A("ungroup", "Dissocier", "ungroup", c.ungroup, "Ctrl+Shift+G", "Dissocier le sous-assemblage")
         A("detach", "Démonter", "detach", c.detach, None, "Libérer / détacher les contraintes de la sélection")
         A("explode", "Éclaté", "explode", self.toggle_explode, "E", "Vue éclatée temporaire", checkable=True)
-        A("drill", "Perçage", "drill", lambda on: self.viewport.set_tool("drill" if on else "select"), "P",
-          "Perçage guidé sur face plane", checkable=True)
+        A("drill", "Usinage", "drill", lambda on: self.viewport.set_tool("drill" if on else "select"), "P",
+          "Usinage / Perçage sur une face plane : trous, rectangles, oblongs, polygones, encoches", checkable=True)
         A("footprint", "Empreinte", "footprint", c.drill_footprint, None, "Percer l'empreinte du composant dans sa paroi support")
         A("fastener_holes", "Perçage vis", "op_hole", lambda: c.drill_fastener(), None, "Percer les trous de passage d'une vis aimantée")
         A("measure", "Mesurer", "measure", lambda on: self.viewport.set_tool("measure" if on else "select"), "Shift+M",
@@ -125,6 +157,8 @@ class MainWindow(QMainWindow):
         A("xray", "Rayons X", "xray", lambda: self.viewport.set_mode("shaded_edges" if self.viewport.scene.mode == "xray" else "xray"), "X")
         A("collisions", "Collisions", "collision", self.check_collisions, "F7", "Contrôle des collisions et zones Keep-Out")
         A("export", "Exporter", "export", lambda: self.export(), "Ctrl+E", "Exporter (STEP, SVG, DXF, 3MF, STL, GLB, PNG, BOM)")
+        A("export2d", "Export 2D (SVG / DXF)…", "export2d", lambda: self.show_export2d(), "Ctrl+Shift+E",
+          "Plan 2D à l'échelle 1:1 avec aperçu : pièces, orientation, cotes")
         A("undo", "Annuler", "undo", c.undo, "Ctrl+Z")
         A("redo", "Rétablir", "redo", c.redo, "Ctrl+Y")
         A("settings", "Paramètres", "settings", self.show_settings, "Ctrl+,", "Paramètres généraux")
@@ -134,12 +168,14 @@ class MainWindow(QMainWindow):
         A("select_all", "Tout sélectionner", None, lambda: c.select(list(c.document.assembly.roots)), "Ctrl+A")
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
-        for k in ("mate", "drill", "measure"):
+        for k in TOOL_ACTIONS:
             self.tool_group.addAction(self.actions[k])
+        self.actions["exit_tool"].setEnabled(False)
 
     def _tool_button(self, bar: QToolBar, key: str, menu: QMenu | None = None, popup=QToolButton.MenuButtonPopup,
-                     icon_only: bool = False) -> QToolButton:
+                     icon_only: bool = False, name: str = "") -> QToolButton:
         b = QToolButton()
+        b.setObjectName(name)
         b.setDefaultAction(self.actions[key])
         b.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else Qt.ToolButtonTextUnderIcon)
         b.setIconSize(QSize(24, 24))
@@ -167,6 +203,8 @@ class MainWindow(QMainWindow):
         self._tool_button(bar, "new")
         self._tool_button(bar, "open")
         self._tool_button(bar, "save", proj)
+        self._tool_button(bar, "undo", icon_only=True)  # à gauche : toujours visibles, même sur un petit écran
+        self._tool_button(bar, "redo", icon_only=True)
         bar.addSeparator()
         self._tool_button(bar, "library")
         parts = QMenu(self)
@@ -174,9 +212,14 @@ class MainWindow(QMainWindow):
             parts.addAction(self.actions[k])
         self._tool_button(bar, "fastener", parts)
         bar.addSeparator()
+        self._tool_button(bar, "exit_tool", name="exitTool")
+        self._tool_button(bar, "move")
         self._tool_button(bar, "mate")
         self._tool_button(bar, "dims")
         align = QMenu(self)
+        align.addAction(self.actions["align_hole"])
+        align.addAction(self.actions["align_edge"])
+        align.addSeparator()
         for axis in "xyz":
             sub = align.addMenu(f"Aligner en {axis.upper()}")
             for mode, label in (("min", "Bords min"), ("center", "Centres"), ("max", "Bords max")):
@@ -188,7 +231,7 @@ class MainWindow(QMainWindow):
         align.addAction(icon("center"), "Centrer sur la paroi support", self.center_on_support)
         align.addAction(self.actions["mirror"])
         self.actions["align"] = QAction(icon("align"), "Aligner", self)
-        self.actions["align"].setToolTip("Aligner / répartir / centrer (Maj+clic pour multi-sélection)")
+        self.actions["align"].setToolTip("Trou sur trou, bord sur bord, aligner, répartir, centrer (Maj+clic pour multi-sélection)")
         self.actions["align"].triggered.connect(lambda: align.exec(QCursor.pos()))
         self._tool_button(bar, "align", align, QToolButton.InstantPopup)
         dup = QMenu(self)
@@ -248,9 +291,6 @@ class MainWindow(QMainWindow):
         for code, label, ic, _f, _e in FORMATS:
             exp.addAction(icon(ic), label.replace("&", "&&"), lambda c=code: self.export(c))
         self._tool_button(bar, "export", exp)
-        bar.addSeparator()
-        self._tool_button(bar, "undo", icon_only=True)
-        self._tool_button(bar, "redo", icon_only=True)
         spacer = QWidget()
         spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         bar.addWidget(spacer)
@@ -264,6 +304,7 @@ class MainWindow(QMainWindow):
         f.addMenu(self.recent_menu)
         f.addSeparator()
         f.addAction(self.actions["export"])
+        f.addAction(self.actions["export2d"])
         f.addSeparator()
         f.addAction(self.actions["settings"])
         f.addAction("Quitter", self.close)
@@ -271,9 +312,12 @@ class MainWindow(QMainWindow):
         for k in ("undo", "redo", "delete", "select_all", "duplicate", "duplicate_offset", "pattern", "mirror", "group", "ungroup", "detach"):
             e.addAction(self.actions[k])
         o = mb.addMenu("&Outils")
-        for k in ("library", "fastener", "plate", "din", "mate", "dims", "drill", "footprint", "fastener_holes", "measure", "mass",
-                  "collisions"):
-            o.addAction(self.actions[k])
+        for k in ("library", "fastener", "plate", "din", None, "move", "mate", "align_hole", "align_edge", "dims", None, "drill", "footprint",
+                  "fastener_holes", None, "measure", "mass", "collisions", None, "exit_tool"):
+            if k is None:
+                o.addSeparator()
+            else:
+                o.addAction(self.actions[k])
         v = mb.addMenu("&Affichage")
         for k, label in DISPLAY_MODES.items():
             v.addAction(label, lambda m=k: self.viewport.set_mode(m))
@@ -301,7 +345,10 @@ class MainWindow(QMainWindow):
 
     def _connect(self) -> None:
         c = self.ctl
-        c.statusMessage.connect(lambda t, ms: self.statusBar().showMessage(t, ms))
+        c.statusMessage.connect(self._show_status)
+        c.alertRaised.connect(self._show_alert)
+        self.statusBar().messageChanged.connect(lambda t: None if t else self._alert_style(False))
+        crashlog.set_notifier(c.alert)  # erreurs imprévues : message discret, l'application continue
         c.errorRaised.connect(lambda title, msg: QMessageBox.warning(self, title, msg))
         c.titleChanged.connect(self.setWindowTitle)
         c.documentChanged.connect(lambda _p: self._update_status())
@@ -311,7 +358,6 @@ class MainWindow(QMainWindow):
         v = self.viewport
         v.contextMenuRequested.connect(self.context_menu)
         v.floatingMenuRequested.connect(self.floating_menu)
-        v.drillRequested.connect(self.drill_at)
         v.measureDone.connect(self.measure_dialog.show_lines)
         v.toolChanged.connect(self._on_tool)
         self.tree.contextMenuRequested.connect(self.context_menu)
@@ -336,7 +382,25 @@ class MainWindow(QMainWindow):
         if gl_support.status_message():
             QMessageBox.information(self, "Affichage 3D", gl_support.status_message())
 
+    # ================================================================ messages
+    def _alert_style(self, on: bool) -> None:
+        sb = self.statusBar()
+        if bool(sb.property("alert")) != on:
+            sb.setProperty("alert", on)
+            sb.style().unpolish(sb)
+            sb.style().polish(sb)
+
+    def _show_status(self, text: str, ms: int) -> None:
+        self._alert_style(False)
+        self.statusBar().showMessage(text, ms)
+
+    def _show_alert(self, text: str) -> None:
+        """Alerte discrète : la barre d'état passe en rouge quelques secondes, rien ne bloque."""
+        self.statusBar().showMessage(text if text.startswith("⚠") else f"⚠ {text}", 10000)
+        self._alert_style(True)
+
     # ================================================================ état
+    @crashlog.guarded("Barre d'état")
     def _update_status(self) -> None:
         c = self.ctl
         asm = c.document.assembly
@@ -360,12 +424,25 @@ class MainWindow(QMainWindow):
         if hasattr(self, "mode_actions") and self.viewport.scene.mode in self.mode_actions:
             self.mode_actions[self.viewport.scene.mode].setChecked(True)
 
+    @crashlog.guarded("Changement d'outil")
     def _on_tool(self, tool: str) -> None:
-        for k in ("mate", "drill", "measure"):
-            a = self.actions[k]
-            a.blockSignals(True)
-            a.setChecked(k == tool)
-            a.blockSignals(False)
+        self.tool_group.blockSignals(True)
+        for k in TOOL_ACTIONS:  # les signaux de l'action restent actifs : ses boutons se redessinent
+            self.actions[k].setChecked(k == tool)
+        self.tool_group.blockSignals(False)
+        self.actions["exit_tool"].setEnabled(tool != "select")
+        if tool == "drill":
+            if not self.inspector.machining.isVisible():
+                self._dock_was_hidden = self.insp_dock.isHidden()
+            self.insp_dock.show()
+            self.insp_dock.raise_()
+            self.insp_dock.setWindowTitle("Usinage / Perçage")
+        elif self._dock_was_hidden:
+            self.insp_dock.hide()
+            self._dock_was_hidden = False
+        if tool != "drill":
+            self.insp_dock.setWindowTitle("Propriétés")
+        self.inspector.show_machining(tool == "drill")
 
     def _update_recent(self) -> None:
         self.recent_menu.clear()
@@ -531,23 +608,13 @@ class MainWindow(QMainWindow):
     def toggle_explode(self, on: bool) -> None:
         self.viewport.explode_slider.setValue(60 if on else 0)
 
-    def drill_at(self, part_id: str, face: int, point: tuple) -> None:
-        part = self.ctl.document.assembly.part(part_id)
-        info = self.ctl.document.provider.topology(part).face_infos()[face] if face >= 0 else None
-        if info is None or info.kind != "plane":
-            self.ctl.status("Le perçage guidé se fait sur une face plane", 4000)
-            return
-        DrillDialog(self.ctl, part_id, face, point, parent=self).exec()
-
+    @crashlog.guarded("Modifier l'usinage")
     def edit_op(self, part_id: str, op_id: str) -> None:
-        part = self.ctl.document.assembly.part(part_id)
-        op = next((o for o in part.ops if o.id == op_id), None)
-        if op is None:
+        asm = self.ctl.document.assembly
+        if part_id not in asm.nodes or all(o.id != op_id for o in asm.part(part_id).ops):
             return
-        if op.kind == "hole":
-            DrillDialog(self.ctl, part_id, op_id=op_id, parent=self).exec()
-        else:
-            self.ctl.opSelected.emit(part_id, op_id)
+        if not self.viewport.edit_operation(part_id, op_id):
+            self.ctl.opSelected.emit(part_id, op_id)  # empreinte liée à un composant : réglages dans l'inspecteur
 
     def show_mass(self) -> None:
         doc = self.ctl.document
@@ -584,7 +651,6 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
         self.viewport.set_collision_tints(cols)
         self.collisions_dialog.set_collisions(cols)
-        self.collisions_dialog.finished.connect(lambda _r: self.viewport.set_collision_tints([]))
         solid = sum(1 for c in cols if c.kind == "solid")
         self.ctl.status(f"Contrôle des collisions : {solid} collision(s), {sum(1 for c in cols if c.kind == 'keepout')} intrusion(s) Keep-Out", 8000)
 
@@ -598,7 +664,23 @@ class MainWindow(QMainWindow):
             self.ctl.run(C.SetColor(list(self.ctl.selection), (c.redF(), c.greenF(), c.blueF(), c.alphaF())))
 
     def export(self, preset: str | None = None, ids: list[str] | None = None) -> None:
-        ExportDialog(self.ctl, self.viewport, self, preset, ids).exec()
+        if preset in FORMATS_2D:
+            self.show_export2d(ids)
+            return
+        dlg = ExportDialog(self.ctl, self.viewport, self, preset, ids)
+        dlg.export2dRequested.connect(lambda chosen: self.show_export2d(chosen or None))
+        dlg.exec()
+        dlg.deleteLater()
+
+    def show_export2d(self, ids: list[str] | None = None, view: str | None = None) -> Export2DDialog:
+        """Fenêtre non modale : on peut choisir une face ou masquer une pièce pendant qu'elle est ouverte."""
+        if self.export2d is None:
+            self.export2d = Export2DDialog(self.ctl, self.viewport, self, ids)
+        self.export2d.start(ids, view)
+        self.export2d.show()
+        self.export2d.raise_()
+        self.export2d.activateWindow()
+        return self.export2d
 
     def show_settings(self) -> None:
         dlg = SettingsDialog(self.ctl.settings, self)
@@ -630,6 +712,8 @@ class MainWindow(QMainWindow):
             menu.addSeparator()
             menu.addAction(self.actions["fit"])
             return
+        menu.addAction(icon("move"), "Déplacer / Transformer l'objet", lambda: self.viewport.set_tool("move"))
+        menu.addSeparator()
         menu.addAction(self.actions["group"])
         if any(isinstance(asm.nodes[s], Group) for s in sel):
             menu.addAction(self.actions["ungroup"])
@@ -641,6 +725,9 @@ class MainWindow(QMainWindow):
         menu.addAction(self.actions["pattern"])
         menu.addSeparator()
         menu.addAction(self.actions["mate"])
+        menu.addAction(self.actions["align_hole"])
+        menu.addAction(self.actions["align_edge"])
+        menu.addAction(self.actions["drill"])
         menu.addAction(self.actions["footprint"])
         vis = menu.addAction("Masquer" if all(asm.nodes[s].visible for s in sel) else "Afficher")
         vis.triggered.connect(lambda: c.run(C.SetVisible(sel, not all(asm.nodes[s].visible for s in sel))))
@@ -651,6 +738,7 @@ class MainWindow(QMainWindow):
         if len(sel) == 1 and isinstance(asm.nodes[sel[0]], Part) and asm.nodes[sel[0]].source.kind == "library":
             menu.addAction(icon("library"), "Éditer le modèle maître…", lambda: self.edit_master(asm.part(sel[0]).source.component_uuid))
         menu.addAction(icon("export"), "Exporter cette pièce usinée (STEP / IGES / BREP / 3MF / STL)…", lambda: self.export("step", sel))
+        menu.addAction(icon("export2d"), "Export 2D de la sélection (SVG / DXF)…", lambda: self.show_export2d(sel))
         menu.addSeparator()
         menu.addAction(self.actions["delete"])
 
@@ -673,7 +761,7 @@ class MainWindow(QMainWindow):
         """Menu flottant sous le curseur (S / Espace)."""
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { font-size: 11pt; } QMenu::item { padding: 6px 24px 6px 12px; }")
-        for k in ("mate", "dims", "align", "duplicate", "detach", "footprint", "drill", "measure"):
+        for k in ("move", "mate", "align_hole", "align_edge", "dims", "align", "duplicate", "detach", "footprint", "drill", "measure"):
             menu.addAction(self.actions[k])
         menu.addSeparator()
         menu.addAction(self.actions["library"])
@@ -696,10 +784,14 @@ class MainWindow(QMainWindow):
     def show_shortcuts(self) -> None:
         QMessageBox.information(self, "Raccourcis clavier", (
             "1 Face · 2 Arrière · 3 Gauche · 4 Droite · 5 Dessus · 6 Dessous · 0 Isométrique · F Centrer\n"
-            "M Aimant 2 clics · R Pivoter 90° (aimant) · C Cotes aux bords · P Perçage · Maj+M Mesurer\n"
+            "T Déplacer / Transformer · M Aimant 2 clics · R Pivoter 90° (aimant) · C Cotes aux bords\n"
+            "Maj+H Trou sur trou · Maj+B Bord sur bord · P Usinage / Perçage (Entrée : valider) · Maj+M Mesurer\n"
             "X Rayons X · E Vue éclatée · S / Espace Menu flottant · Échap Quitter l'outil\n"
+            "Flèches : déplacer la sélection d'un pas (Maj : pas fin)\n"
             "Ctrl+D Dupliquer · Ctrl+G Grouper · Ctrl+Maj+G Dissocier · Suppr Supprimer\n"
-            "Ctrl+Z / Ctrl+Y Annuler / Rétablir · Ctrl+S Enregistrer · Ctrl+E Exporter · Ctrl+, Paramètres · F3 Bibliothèque · F7 Collisions\n\n"
+            "Ctrl+Z / Ctrl+Y Annuler / Rétablir · Ctrl+S Enregistrer · Ctrl+E Exporter · Ctrl+Maj+E Export 2D\n"
+            "Ctrl+, Paramètres · F3 Bibliothèque · F7 Collisions\n\n"
+            f"Souris — {PROFILES[self.ctl.settings.display.mouse_preset][0]} : {PROFILES[self.ctl.settings.display.mouse_preset][1]}\n\n"
             "Gizmo : glisser une flèche (axe), un carré (plan) ou un arc (rotation) ; pendant le glissement, tapez une valeur puis Entrée.\n"
             "Alt = déplacement libre, Maj = pas fin."))
 
@@ -716,8 +808,12 @@ class MainWindow(QMainWindow):
         if not self.maybe_save():
             ev.ignore()
             return
+        if self.viewport.tool != "select":
+            self.viewport.set_tool("select")  # rend au panneau droit son état normal avant de le mémoriser
         self._save_state()
-        if self.library_window is not None:
-            self.library_window.close()
+        for w in (self.library_window, self.export2d):
+            if w is not None:
+                w.close()
+        crashlog.set_notifier(None)
         self.viewport.shutdown()
         ev.accept()
