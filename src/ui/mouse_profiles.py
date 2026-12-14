@@ -15,7 +15,8 @@ CLICK_TOLERANCE_PX = 4.0
 #: clé -> (libellé, aide détaillée)
 PROFILES: dict[str, tuple[str, str]] = {
     "freecad": ("Style FreeCAD (Gesture / CAD)",
-                "Gauche : sélection et Gizmo · Droit maintenu : orbite · Molette maintenue : panoramique · "
+                "Gauche : sélection et Gizmo · Molette maintenue : panoramique · Molette + clic droit : orbite · "
+                "Droit maintenu : orbite · "
                 "Molette : zoom sous le curseur · Clic droit bref : menu contextuel"),
     "solidworks": ("Style SolidWorks",
                    "Gauche : sélection · Molette maintenue : orbite · Ctrl + molette maintenue : panoramique · "
@@ -45,6 +46,16 @@ def camera_action(profile: str, button, mods, on_background: bool = False) -> st
         return "pan"
     if profile == "classic" and button == Qt.LeftButton and on_background:
         return "orbit"
+    return None
+
+
+def gesture(profile: str, buttons, mods, on_background: bool = False) -> str | None:
+    """Action de caméra pour l'ensemble des boutons enfoncés. Molette + clic droit (ou gauche) : orbite dans tous les profils."""
+    if buttons & Qt.MiddleButton and (buttons & Qt.RightButton or buttons & Qt.LeftButton):
+        return "orbit"
+    for button in (Qt.MiddleButton, Qt.RightButton, Qt.LeftButton):
+        if buttons == button:
+            return camera_action(profile, button, mods, on_background)
     return None
 
 

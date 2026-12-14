@@ -122,6 +122,7 @@
     }
   },
   "din_rail": {
-    "TS35x7.5": {"width": 35.0, "height": 7.5, "thickness": 1.0, "base_width": 27.0, "slot_width": 5.2, "slot_length": 15.0, "slot_pitch": 25.0}
+    "TH35-7.5": {"label": "TH 35-7,5", "width": 35.0, "inner_width": 27.0, "height": 7.5, "thickness": 1.0, "bend_radius": 0.8, "slot_width": 6.2, "slot_length": 18.0, "slot_pitch": 25.0},
+    "TH35-15": {"label": "TH 35-15", "width": 35.0, "inner_width": 27.0, "height": 15.0, "thickness": 1.5, "bend_radius": 1.0, "slot_width": 6.2, "slot_length": 18.0, "slot_pitch": 25.0}
   }
 }

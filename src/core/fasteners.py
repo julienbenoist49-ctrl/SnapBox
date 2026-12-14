@@ -14,6 +14,7 @@ from typing import Any
 from OCP.TopoDS import TopoDS_Shape
 
 from . import geometry as geo
+from . import profile2d as p2
 from . import transform as tf
 from .component import Anchor
 from .materials import RGBA, material_or_default
@@ -287,31 +288,42 @@ def build_plate(params: dict[str, Any]) -> GeneratedPart:
 
 
 # ------------------------------------------------------------------ rail DIN
-def din_rail_profile(width: float = 35.0, height: float = 7.5, thickness: float = 1.0, base_width: float = 27.0):
-    hw = width / 2.0
-    hb = base_width / 2.0
-    hi = hb - thickness
-    return [
-        (-hw, height), (-hi, height), (-hi, thickness), (hi, thickness), (hi, height), (hw, height),
-        (hw, height - thickness), (hb, height - thickness), (hb, 0.0), (-hb, 0.0), (-hb, height - thickness),
-        (-hw, height - thickness),
-    ]
+def din_rail_types() -> dict[str, str]:
+    return {k: f"{v['label']} — hauteur {_fmt(v['height'])} mm, tôle {_fmt(v['thickness'])} mm" for k, v in standards()["din_rail"].items()}
+
+
+def din_rail_profile(spec: dict[str, float]) -> p2.Contour:
+    """Section EN 60715 en tôle pliée d'épaisseur constante : canal intérieur de 27 mm et deux retours de 4 mm (35 mm hors tout).
+
+    Chaque pli a un rayon intérieur ``R`` et un rayon extérieur ``R + e``, de même centre.
+    """
+    e, h, r = spec["thickness"], spec["height"], spec["bend_radius"]
+    edge, inner = spec["width"] / 2.0, spec["inner_width"] / 2.0
+    outer = inner + e
+    half = [(inner, e, r), (inner, h, r + e), (edge, h, 0.0), (edge, h - e, 0.0), (outer, h - e, r), (outer, 0.0, r + e)]
+    corners = half + [(-x, y, k) for x, y, k in reversed(half)]
+    contour = p2.polygon([(x, y) for x, y, _k in corners])
+    for i in range(len(corners) - 1, -1, -1):
+        if corners[i][2] > 0.0:
+            contour = p2.fillet(contour, i, corners[i][2])
+    return contour
 
 
 def build_din_rail(params: dict[str, Any]) -> GeneratedPart:
-    spec = standards()["din_rail"]["TS35x7.5"]
+    table = standards()["din_rail"]
+    code = params.get("profile", "TH35-7.5")
+    spec = table.get(code) or table["TH35-7.5"]
     length = float(params.get("length", 200.0))
     slotted = bool(params.get("slotted", True))
     mat = _mat(params, "Acier zingué")
-    profile = din_rail_profile(spec["width"], spec["height"], spec["thickness"], spec["base_width"])
     frame = tf.from_frame((-length / 2.0, 0.0, 0.0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0))
-    body = geo.extrude_polygon(profile, length, frame)
+    body = geo.prism(geo.path_face(din_rail_profile(spec), frame), (length, 0.0, 0.0))
     if slotted:
         sl, sw, pitch = spec["slot_length"], spec["slot_width"], spec["slot_pitch"]
         n = int(math.floor((length / 2.0 - sl / 2.0 - 4.0) / pitch))
         tools = []
         for i in range(-n, n + 1):
-            f = geo.obround_face(sl, sw, tf.translation(i * pitch, 0.0, -0.5))
+            f = geo.path_face(p2.rectangle(sl, sw, sw / 2.0, i * pitch), tf.translation(0.0, 0.0, -0.5))
             tools.append(geo.prism(f, (0.0, 0.0, spec["thickness"] + 1.0)))
         if tools:
             body = geo.safe_cut(body, tools)
@@ -321,9 +333,9 @@ def build_din_rail(params: dict[str, Any]) -> GeneratedPart:
     ]
     return GeneratedPart(
         shape=body,
-        name=f"Rail DIN EN 60715 TS35x7,5 L={_fmt(length)} mm{' perforé' if slotted else ''} – {mat.name}",
+        name=f"Rail DIN EN 60715 {spec['label']} L={_fmt(length)} mm{' perforé' if slotted else ''} – {mat.name}",
         category="Rail DIN",
-        reference=f"TS35x7.5-{_fmt(length)}",
+        reference=f"{code}-{_fmt(length)}",
         material=mat.name,
         body_color=mat.rgba,
         density=mat.density,

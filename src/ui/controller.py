@@ -23,6 +23,7 @@ class Controller(QObject):
     documentReset = Signal()
     selectionChanged = Signal(list)
     opSelected = Signal(str, str)         # part_id, op_id
+    bodySelected = Signal(str, str)       # part_id, sous-corps d'un composant composé
     libraryChanged = Signal(set)
     settingsChanged = Signal()
     statusMessage = Signal(str, int)
@@ -110,7 +111,8 @@ class Controller(QObject):
             self.status(f"Rétabli : {label}")
 
     # ---------------------------------------------------------------- sélection
-    def select(self, ids: list[str], add: bool = False) -> None:
+    def select(self, ids: list[str], add: bool = False, again: bool = False) -> None:
+        """``again`` : signale la sélection même inchangée (retour d'un usinage ou d'un sous-corps à sa pièce)."""
         asm = self.document.assembly
         ids = [i for i in ids if i in asm.nodes]
         if add:
@@ -121,7 +123,7 @@ class Controller(QObject):
                 else:
                     current.append(i)
             ids = current
-        if ids == self.selection:
+        if ids == self.selection and not again:
             return
         self.selection = ids
         self.selectionChanged.emit(list(ids))
@@ -189,9 +191,12 @@ class Controller(QObject):
             self.error("Import CAO", f"{path.name} : géométrie illisible ({crashlog.summary(exc)})")
             return None
         key = "imp_" + hashlib.sha1(data).hexdigest()[:16]
-        cmd = C.InsertImported(key, data, res.name or path.stem, self.drop_position(), path.name, res.dominant_color)
+        cmd = C.InsertImported(key, data, res.name or path.stem, self.drop_position(), path.name, res.dominant_color,
+                               face_colors=res.face_colors, bodies=res.bodies if len(res.bodies) > 1 else [])
         if self.run(cmd):
             self.select([cmd.created_id])
+            if res.warnings:
+                self.alert(f"{path.name} : " + " ; ".join(res.warnings))
             return cmd.created_id
         return None
 

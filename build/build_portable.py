@@ -3,8 +3,13 @@
 Étapes : icône et fiche de version -> PyInstaller (--onedir, spec) -> copie de assets/ et lib/ (composants d'exemple
 pré-compilés) à côté de l'exe -> auto-test ``SnapBox.exe --selftest`` -> archive ZIP.
 
+``dist/SnapBox`` sert aussi au quotidien : tout est compilé, testé et archivé dans ``dist/nouveau``, puis seuls les fichiers
+du programme sont remplacés dans ``dist/SnapBox``. La bibliothèque, les réglages, les sauvegardes et les fichiers ajoutés par
+l'utilisateur ne sont jamais touchés ni archivés. Si SnapBox est ouvert, la nouvelle version attend dans ``dist/nouveau``.
+
 Options :
   --skip-selftest   ne pas lancer l'auto-test de l'exécutable
+  --install-only    mettre en place la version déjà compilée dans dist/nouveau (SnapBox était ouvert)
   --software-gl     auto-test avec le rendu OpenGL logiciel (Mesa de PySide6), pour les machines sans GPU (CI)
 """
 from __future__ import annotations
@@ -22,7 +27,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
-APP_DIR = DIST / "SnapBox"
+TARGET = DIST / "SnapBox"  # dossier utilisé au quotidien
+STAGE = DIST / "nouveau"
+APP_DIR = STAGE / "SnapBox"  # version en cours de fabrication
 ZIP_PATH = DIST / "SnapBox-win64-portable.zip"
 sys.path.insert(0, str(ROOT))
 
@@ -107,13 +114,88 @@ def build_sample_library(target: Path) -> int:
     return len(lib)
 
 
+# ---------------------------------------------------------------------------------------------- mise en place
+def is_running(app_dir: Path) -> bool:
+    """Vrai si le SnapBox de ce dossier est ouvert : Windows refuse l'accès en écriture à un exécutable lancé.
+
+    Ne pas se fier au renommage : un ``.exe`` lancé et un dossier dont des DLL sont chargées se renomment sans erreur.
+    """
+    exe = app_dir / "SnapBox.exe"
+    try:
+        with open(exe, "r+b"):
+            return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _discard(path: Path) -> None:
+    """Supprime l'ancienne version ; un reste encore verrouillé sera retiré à la mise en place suivante."""
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            log(f"à supprimer plus tard : {path} ({exc})")
+
+
+def install(new: Path, target: Path) -> bool:
+    """Remplace le programme de ``target`` par celui de ``new`` sans toucher aux fichiers de l'utilisateur.
+
+    Faux, et rien n'a changé, si SnapBox est ouvert ou si un fichier du programme est verrouillé.
+    """
+    if not target.exists():
+        new.rename(target)
+        return True
+    if is_running(target):
+        return False
+    swapped: list[tuple[Path, Path]] = []
+    try:
+        for name in ("_internal", "SnapBox.exe", "LISEZMOI.md"):
+            current, old = target / name, target / f"{name}.old"
+            _discard(old)
+            if current.exists():
+                current.rename(old)
+                swapped.append((current, old))
+            if (new / name).exists():
+                (new / name).rename(current)
+    except OSError as exc:
+        for current, old in reversed(swapped):
+            if current.exists():
+                current.rename(new / current.name)
+            old.rename(current)
+        log(f"mise en place impossible ({exc})")
+        return False
+    shutil.copytree(new / "assets", target / "assets", dirs_exist_ok=True)
+    if not (target / "lib").exists():
+        (new / "lib").rename(target / "lib")
+    for _current, old in swapped:
+        _discard(old)
+    shutil.rmtree(new)
+    return True
+
+
+def put_in_place() -> int:
+    if not (APP_DIR / "SnapBox.exe").is_file():
+        log(f"aucune version à mettre en place dans {APP_DIR}")
+        return 1
+    if not install(APP_DIR, TARGET):
+        log(f"SnapBox est ouvert : la nouvelle version est prête dans {APP_DIR}. Fermez SnapBox, puis relancez avec --install-only")
+        return 2
+    shutil.rmtree(STAGE, ignore_errors=True)
+    log(f"nouvelle version en place dans {TARGET} ; fichiers de l'utilisateur inchangés")
+    return 0
+
+
 # ---------------------------------------------------------------------------------------------- étapes
 def run_pyinstaller() -> None:
     for d in (APP_DIR, BUILD / "work"):
         if d.exists():
             shutil.rmtree(d)
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN",
-           "--distpath", str(DIST), "--workpath", str(BUILD / "work"), str(BUILD / "snapbox.spec")]
+           "--distpath", str(STAGE), "--workpath", str(BUILD / "work"), str(BUILD / "snapbox.spec")]
     log(" ".join(cmd))
     subprocess.run(cmd, cwd=ROOT, check=True)
     if not (APP_DIR / "SnapBox.exe").is_file():
@@ -165,7 +247,7 @@ def _selftest_once(software_gl: bool) -> tuple[int, str]:
     env = {k: v for k, v in os.environ.items() if k not in ("SNAPBOX_APP_ROOT", "QT_QPA_PLATFORM", "SNAPBOX_GL")}
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run([str(APP_DIR / "SnapBox.exe"), "--selftest", "--selftest-out", str(out)], cwd=DIST,
+        proc = subprocess.run([str(APP_DIR / "SnapBox.exe"), "--selftest", "--selftest-out", str(out)], cwd=STAGE,
                               env=env, timeout=900)
         code = proc.returncode & 0xFFFFFFFF
     finally:
@@ -198,7 +280,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--skip-selftest", action="store_true")
     ap.add_argument("--software-gl", action="store_true")
+    ap.add_argument("--install-only", action="store_true")
     args = ap.parse_args()
+    if args.install_only:
+        return put_in_place()
     t0 = time.perf_counter()
     BUILD.mkdir(exist_ok=True)
     make_icon(BUILD / "snapbox.ico")
@@ -209,7 +294,8 @@ def main() -> int:
         selftest(args.software_gl)
     make_zip()
     size = sum(f.stat().st_size for f in APP_DIR.rglob("*") if f.is_file())
-    log(f"dist/SnapBox : {size / 1e6:.0f} Mo — terminé en {time.perf_counter() - t0:.0f} s")
+    log(f"version compilée : {size / 1e6:.0f} Mo — terminé en {time.perf_counter() - t0:.0f} s")
+    put_in_place()  # SnapBox ouvert n'est pas un échec : l'archive et la nouvelle version sont prêtes
     return 0
 
 

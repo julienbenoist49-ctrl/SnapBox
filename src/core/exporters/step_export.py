@@ -35,7 +35,8 @@ def _new_doc() -> TDocStd_Document:
 
 
 def _set_name(label, name: str) -> None:
-    TDataStd_Name.Set_s(label, TCollection_ExtendedString(name))
+    """Nom d'une étiquette. Sans ``True`` (texte multi-octets), OCCT prend chaque octet UTF-8 pour un caractère : « ô » → « Ã´ »."""
+    TDataStd_Name.Set_s(label, TCollection_ExtendedString(name, True))
 
 
 def _qcolor(rgba) -> Quantity_Color:

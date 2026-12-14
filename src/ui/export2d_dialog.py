@@ -167,7 +167,7 @@ class Export2DDialog(QDialog):
         self.svg_button.setObjectName("primary")
         self.svg_button.clicked.connect(lambda: self.save("svg"))
         for b in (self.dxf_button, self.svg_button):
-            b.setIcon(icon("export", "#ffffff" if b is self.svg_button else "#2d3748"))
+            b.setIcon(icon("export", "#ffffff" if b is self.svg_button else None))
             b.setAutoDefault(False)
             row.addWidget(b)
         close.setAutoDefault(False)

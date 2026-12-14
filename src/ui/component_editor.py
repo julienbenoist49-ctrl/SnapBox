@@ -12,6 +12,7 @@ vtkmodules.qt.PyQtImpl = "PySide6"
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,
     QCheckBox,
     QColorDialog,
     QComboBox,
@@ -39,20 +40,27 @@ from PySide6.QtWidgets import (  # noqa: E402
 )
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor  # noqa: E402
 from vtkmodules.vtkFiltersSources import vtkCubeSource  # noqa: E402
-from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera  # noqa: E402
+from vtkmodules.vtkInteractionStyle import vtkInteractorStyleUser  # noqa: E402
 from vtkmodules.vtkRenderingCore import vtkActor, vtkCellPicker, vtkLightKit, vtkPolyDataMapper, vtkRenderer  # noqa: E402
 
+from ..core import bodies as bd  # noqa: E402
+from ..core import crashlog  # noqa: E402
 from ..core import geometry as geo  # noqa: E402
+from ..core import profile2d as p2  # noqa: E402
 from ..core import transform as tf  # noqa: E402
 from ..core.component import Anchor, ComponentDefinition, CutoutFeature, CutoutProfile, KeepOutZone  # noqa: E402
 from ..core.connectors import face_connectors, nearest  # noqa: E402
+from ..core.footprint import footprint  # noqa: E402
 from ..core.library import ReadOnlyLibraryError  # noqa: E402
 from ..core.materials import all_materials, material_or_default, rgba_to_hex  # noqa: E402
-from ..render.camera import STANDARD_VIEWS, set_view  # noqa: E402
+from ..render.camera import STANDARD_VIEWS, frame_depth, set_view  # noqa: E402
 from ..render import gl_support  # noqa: E402
 from ..render.scene import apply_background  # noqa: E402
 from ..render.vtk_utils import edges_polydata, face_color_array, lines_polydata, mesh_polydata  # noqa: E402
+from .bodies_tab import BodiesTab  # noqa: E402
 from .icons import icon  # noqa: E402
+from .mouse_profiles import DEFAULT_PROFILE, is_drag  # noqa: E402
+from .navigation import CameraNavigator  # noqa: E402
 from .numeric import NumberSpin  # noqa: E402
 
 NORMALS = [("−Z", (0.0, 0.0, -1.0)), ("+Z", (0.0, 0.0, 1.0)), ("−X", (-1.0, 0.0, 0.0)), ("+X", (1.0, 0.0, 0.0)),
@@ -60,6 +68,79 @@ NORMALS = [("−Z", (0.0, 0.0, -1.0)), ("+Z", (0.0, 0.0, 1.0)), ("−X", (-1.0, 
 
 
 class _Preview(QVTKRenderWindowInteractor):
+    """Aperçu isolé : mêmes gestes de caméra que la vue principale ; un clic gauche bref choisit une face."""
+
+    def __init__(self, parent, editor: "ComponentEditor"):
+        super().__init__(parent)
+        self.editor = editor
+        self.nav: CameraNavigator | None = None
+        self._down = None
+        self.closed = False
+
+    @crashlog.guarded("Clic dans l'aperçu")
+    def mousePressEvent(self, ev):
+        if self.nav is None:
+            return
+        pos, button, buttons = ev.position(), ev.button(), ev.buttons() | ev.button()
+        if button != Qt.LeftButton or self.nav.engaged or buttons != button:
+            self._down = None
+            self.nav.press(buttons, pos, ev.modifiers())
+            return
+        self._down = pos
+        if self.editor.mouse_profile() == "classic" and self.editor.pick(pos) is None:
+            self.nav.press(buttons, pos, ev.modifiers(), background=True)
+
+    @crashlog.guarded("Navigation dans l'aperçu")
+    def mouseMoveEvent(self, ev):
+        if self.nav is None or not self.nav.engaged:
+            return
+        if ev.buttons() == Qt.NoButton:  # bouton relâché hors de la fenêtre
+            self.nav.reset()
+        elif self.nav.move(ev.buttons(), ev.position()):
+            self.editor.render()
+
+    @crashlog.guarded("Clic dans l'aperçu")
+    def mouseReleaseEvent(self, ev):
+        if self.nav is None:
+            return
+        down = self._down
+        if self.nav.engaged:
+            result = self.nav.release(ev.buttons(), ev.modifiers())
+            if result != "click":
+                self._down = None
+                return
+        if ev.button() == Qt.LeftButton and down is not None:
+            self._down = None
+            if not is_drag(down, ev.position()):
+                self.editor.click_face(down, bool(ev.modifiers() & Qt.ShiftModifier))
+
+    def mouseDoubleClickEvent(self, ev):
+        self.mousePressEvent(ev)
+
+    @crashlog.guarded("Zoom dans l'aperçu")
+    def wheelEvent(self, ev):
+        if self.nav is not None:
+            steps = ev.angleDelta().y() / 120.0 * (-1.0 if self.editor.invert_zoom() else 1.0)
+            self.nav.zoom_at(*self.editor.display(ev.position()), 1.18 ** steps)
+            self.editor.render()
+
+    def paintEvent(self, ev):
+        if not self.closed:  # la fenêtre OpenGL est rendue à Windows avant que Qt ait fini de masquer la boîte
+            super().paintEvent(ev)
+
+    def resizeEvent(self, ev):
+        if not self.closed:
+            super().resizeEvent(ev)
+
+    def enterEvent(self, ev):
+        pass
+
+    def leaveEvent(self, ev):
+        pass
+
+    def contextMenuEvent(self, ev):
+        ev.accept()
+
     def keyPressEvent(self, ev):  # pas de raccourcis VTK ('e'/'q')
         ev.ignore()
 
@@ -84,13 +165,16 @@ class ComponentEditor(QDialog):
         self.shape = shape
         self.original_shape = shape
         self.d = definition.copy()
+        self.d.bodies = self.d.bodies or bd.from_shape(shape)
+        self.moved = tf.identity()  # recalage appliqué depuis l'import
+        self.at_origin = True
+        self.creator = None
         self.is_new = is_new
         self.selected_faces: set[int] = set()
         self.last_pick: tuple | None = None
         self.saved_path: Path | None = None
         self.setWindowTitle(("Nouveau composant" if is_new else "Éditer le modèle maître") + f" — {self.d.name}")
         self.setWindowIcon(icon("library"))
-        self.resize(1200, 760)
         lay = QVBoxLayout(self)
         split = QSplitter()
         lay.addWidget(split, 1)
@@ -98,7 +182,7 @@ class ComponentEditor(QDialog):
         left = QWidget()
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
-        self.vtk = _Preview(left)
+        self.vtk = _Preview(left, self)
         lv.addWidget(self.vtk, 1)
         bar = QHBoxLayout()
         for key in ("front", "top", "right", "iso"):
@@ -120,7 +204,8 @@ class ComponentEditor(QDialog):
         rw.AddRenderer(self.renderer)
         rw.SetMultiSamples(gl_support.multisamples(4))
         self.iren = rw.GetInteractor()
-        self.iren.SetInteractorStyle(vtkInteractorStyleTrackballCamera())
+        self.iren.SetInteractorStyle(vtkInteractorStyleUser())
+        self.vtk.nav = CameraNavigator(self.renderer, self._ratio, self.mouse_profile)
         self.renderer.GetActiveCamera().SetParallelProjection(True)
         self.actor = vtkActor()
         self.mapper = vtkPolyDataMapper()
@@ -159,20 +244,20 @@ class ComponentEditor(QDialog):
             self.renderer.AddActor(a)
         self.picker = vtkCellPicker()
         self.picker.SetTolerance(0.0005)
-        self._press_pos = None
-        self.iren.AddObserver("LeftButtonPressEvent", self._on_press, 1.0)
-        self.iren.AddObserver("LeftButtonReleaseEvent", self._on_release, 1.0)
 
         # ---------------------------------------------------------------- onglets
         right = QWidget()
         rv = QVBoxLayout(right)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._info_tab(), icon("info"), "Infos")
-        self.tabs.addTab(self._align_tab(), icon("rotate"), "Recalage")
-        self.tabs.addTab(self._color_tab(), icon("colors"), "Couleurs")
-        self.tabs.addTab(self._anchor_tab(), icon("anchor"), "Ancres")
-        self.tabs.addTab(self._cutout_tab(), icon("footprint"), "Empreinte")
-        self.tabs.addTab(self._keepout_tab(), icon("keepout"), "Keep-Out")
+        self.tabs.setObjectName("compactTabs")  # sept onglets visibles d'un coup, sans flèches de défilement
+        self.tabs.addTab(self._info_tab(), "Infos")
+        self.tabs.addTab(self._align_tab(), "Recalage")
+        self.bodies_tab = BodiesTab(self)
+        self.tabs.addTab(self.bodies_tab, "Sous-pièces")
+        self.tabs.addTab(self._color_tab(), "Couleurs")
+        self.tabs.addTab(self._anchor_tab(), "Ancres")
+        self.tabs.addTab(self._cutout_tab(), "Empreinte")
+        self.tabs.addTab(self._keepout_tab(), "Keep-Out")
         if not is_new:
             self.tabs.setTabEnabled(1, False)
             self.tabs.setTabToolTip(1, "La géométrie d'un modèle maître est immuable (instances existantes).")
@@ -192,15 +277,39 @@ class ComponentEditor(QDialog):
         row.addWidget(self.compile_btn)
         rv.addLayout(row)
         split.addWidget(right)
-        split.setSizes([720, 480])
+        split.setSizes([660, 560])
         ro = library.read_only
         self.target.setText(f"Destination : {library.directory}" + ("  —  LECTURE SEULE" if ro else ""))
         self.compile_btn.setEnabled(not ro)
         self._rebuild_mesh()
         self._load_fields()
+        self.bodies_tab.populate()
+        if is_new and bd.is_composed(self.d.bodies):
+            self.tabs.setCurrentWidget(self.bodies_tab)
         self.vtk.Initialize()
         self.vtk.Start()
+        self.resize(1240, 780)  # la création de la fenêtre OpenGL native a ramené la boîte à sa taille minimale
         self._view("iso")
+
+    # ================================================================ aperçu
+    def mouse_profile(self) -> str:
+        return self.ctl.settings.display.mouse_preset if self.ctl is not None else DEFAULT_PROFILE
+
+    def invert_zoom(self) -> bool:
+        return self.ctl is not None and self.ctl.settings.display.invert_zoom
+
+    def _ratio(self) -> float:
+        return float(self.vtk.devicePixelRatioF() or 1.0)
+
+    def display(self, pos) -> tuple[float, float]:
+        r = self._ratio()
+        return pos.x() * r, (self.vtk.height() - pos.y() - 1) * r
+
+    def render(self) -> None:
+        if self.vtk.closed:
+            return
+        frame_depth(self.renderer)
+        self.vtk.GetRenderWindow().Render()
 
     # ================================================================ onglets
     def _info_tab(self) -> QWidget:
@@ -353,7 +462,9 @@ class ComponentEditor(QDialog):
         self.c_enable = QCheckBox("Définir un contour d'empreinte (perçage automatique de la paroi support)")
         self.c_enable.toggled.connect(self._cutout_changed)
         v.addWidget(self.c_enable)
-        v.addWidget(QLabel("Plan de découpe = ancre de plaquage (origine, normale = sens de pénétration dans la paroi)."))
+        plane = QLabel("Plan de découpe = ancre de plaquage (origine, normale = sens de pénétration dans la paroi).")
+        plane.setWordWrap(True)
+        v.addWidget(plane)
         self.c_table = QTableWidget(0, 6)
         self.c_table.setHorizontalHeaderLabels(["Forme", "X", "Y", "Largeur / Ø", "Hauteur", "Rayon"])
         self.c_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -368,7 +479,12 @@ class ComponentEditor(QDialog):
         dele.clicked.connect(lambda: (self.c_table.removeRow(self.c_table.currentRow()), self._cutout_changed()))
         row.addWidget(dele)
         v.addLayout(row)
-        auto = QPushButton("Générer automatiquement (section traversante sous l'ancre)")
+        shape = QPushButton("Créateur de formes (tracé, DXF / SVG, formes normalisées)…")
+        shape.setIcon(icon("shape_editor"))
+        shape.clicked.connect(self.open_creator)
+        v.addWidget(shape)
+        auto = QPushButton("Générer depuis les sous-pièces qui traversent l'appui")
+        auto.setToolTip("Contour réel des corps cochés « Empreinte » dans l'onglet Sous-pièces, sinon de tous les corps visibles")
         auto.setIcon(icon("footprint"))
         auto.clicked.connect(self._auto_cutout)
         v.addWidget(auto)
@@ -474,18 +590,28 @@ class ComponentEditor(QDialog):
         diag = max(geo.bounds_size(b)) or 1.0
         self.mesh = geo.tessellate(self.shape, max(0.02, diag / 400.0), 0.4)
         self.topo = geo.ShapeTopology(self.shape)
-        self.polydata = mesh_polydata(self.mesh)
-        self.mapper.SetInputData(self.polydata)
-        self.edges_mapper.SetInputData(edges_polydata(self.mesh))
+        self._show_mesh()
         s = geo.bounds_size(b)
         self.bbox_label.setText(f"{s[0]:.2f} × {s[1]:.2f} × {s[2]:.2f} mm  (X {b[0]:.1f}…{b[3]:.1f}, Y {b[1]:.1f}…{b[4]:.1f}, Z {b[2]:.1f}…{b[5]:.1f})")
+        self._refresh_colors()
+
+    def _show_mesh(self) -> None:
+        """Affiche les corps visibles seulement ; l'identifiant de face des triangles reste celui du B-Rep complet."""
+        hidden = bd.hidden_faces(self.d.bodies)
+        self.shown = self.mesh.without_faces(hidden, [i.edges for i in self.topo.face_infos()]) if hidden else self.mesh
+        self.polydata = mesh_polydata(self.shown)
+        self.mapper.SetInputData(self.polydata)
+        self.edges_mapper.SetInputData(edges_polydata(self.shown))
+
+    def refresh_visibility(self) -> None:
+        self._show_mesh()
         self._refresh_colors()
 
     def _refresh_colors(self) -> None:
         colors = dict(self.d.face_colors)
         for f in self.selected_faces:
             colors[f] = (0.13, 0.55, 0.98, 1.0)
-        self.polydata.GetCellData().SetScalars(face_color_array(self.mesh, self.d.body_color, colors))
+        self.polydata.GetCellData().SetScalars(face_color_array(self.shown, self.d.body_color, colors))
         self.mapper.SetScalarModeToUseCellData()
         self.mapper.SetColorModeToDirectScalars()
         self.mapper.ScalarVisibilityOn()
@@ -493,7 +619,7 @@ class ComponentEditor(QDialog):
         self.body_btn.setStyleSheet(f"background:{rgba_to_hex(self.d.body_color)};")
         self.color_info.setText(f"{len(self.selected_faces)} face(s) sélectionnée(s) — {len(self.d.face_colors)} face(s) colorée(s) "
                                 f"sur {len(self.topo.faces)}")
-        self.vtk.GetRenderWindow().Render()
+        self.render()
 
     def _refresh_overlays(self) -> None:
         b = geo.bounds(self.shape, False)
@@ -516,8 +642,7 @@ class ComponentEditor(QDialog):
         if cut is not None:
             F = cut.frame()
             for feat in cut.features:
-                pts2d = _feature_outline(feat)
-                pts = [tf.apply_point(F, (p[0], p[1], 0.0)) for p in pts2d]
+                pts = [tf.apply_point(F, (p[0], p[1], 0.0)) for p in p2.outline(p2.from_feature(feat))]
                 csegs += [(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
         self.cutout_mapper.SetInputData(lines_polydata(csegs) if csegs else lines_polydata([((0, 0, 0), (0, 0, 0))]))
         self.cutout_actor.SetVisibility(bool(csegs))
@@ -526,31 +651,41 @@ class ComponentEditor(QDialog):
             self.ko_cube.SetBounds(ko.min[0], ko.max[0], ko.min[1], ko.max[1], ko.min[2], ko.max[2])
             self.ko_cube.Update()
         self.ko_actor.SetVisibility(ko is not None)
-        self.vtk.GetRenderWindow().Render()
+        self.render()
 
     def _view(self, key: str) -> None:
         d, up, _l, _k = STANDARD_VIEWS[key]
         b = geo.bounds(self.shape, False)
         set_view(self.renderer.GetActiveCamera(), d, up, (b[0], b[3], b[1], b[4], b[2], b[5]))
-        self.vtk.GetRenderWindow().Render()
+        self.render()
 
     # ================================================================ sélection de faces
-    def _on_press(self, obj, _evt) -> None:
-        self._press_pos = obj.GetEventPosition()
-
-    def _on_release(self, obj, _evt) -> None:
-        pos = obj.GetEventPosition()
-        if self._press_pos is None or abs(pos[0] - self._press_pos[0]) + abs(pos[1] - self._press_pos[1]) > 3:
-            return
-        if not self.picker.Pick(pos[0], pos[1], 0, self.renderer) or self.picker.GetActor() is not self.actor:
-            if not obj.GetShiftKey():
-                self.selected_faces.clear()
-                self._refresh_colors()
-            return
+    def pick(self, pos) -> tuple[int, tuple] | None:
+        """``(face, point)`` sous le pointeur."""
+        if not self.picker.Pick(*self.display(pos), 0.0, self.renderer) or self.picker.GetActor() is not self.actor:
+            return None
         arr = self.polydata.GetCellData().GetArray("face_id")
-        face = int(arr.GetValue(self.picker.GetCellId()))
-        self.last_pick = (face, tuple(self.picker.GetPickPosition()))
-        if obj.GetShiftKey():
+        return int(arr.GetValue(self.picker.GetCellId())), tuple(self.picker.GetPickPosition())
+
+    def click_face(self, pos, add: bool = False) -> None:
+        by_body = self.tabs.currentWidget() is self.bodies_tab  # dans cet onglet, une face désigne toute sa sous-pièce
+        hit = self.pick(pos)
+        if hit is None:
+            if not add:
+                if by_body:
+                    self.bodies_tab.select_face(-1)
+                else:
+                    self.selected_faces.clear()
+                    self._refresh_colors()
+            return
+        face = hit[0]
+        self.last_pick = hit
+        if by_body:
+            self.bodies_tab.select_face(face, add)
+            body = bd.body_of_face(self.d.bodies, face)
+            self.pick_label.setText(body.name if body is not None else "")
+            return
+        if add:
             self.selected_faces ^= {face}
         else:
             self.selected_faces = {face}
@@ -562,6 +697,11 @@ class ComponentEditor(QDialog):
     # ================================================================ recalage
     def _apply_matrix(self, m: tf.Mat) -> None:
         self.shape = geo.transformed_copy(self.shape, m)
+        self.moved, self.at_origin = tf.mul(m, self.moved), False
+        self._move_definition(m)
+
+    def _move_definition(self, m: tf.Mat) -> None:
+        """Ancres, empreinte et Keep-Out suivent la géométrie."""
         d = self.d
         d.anchors = [Anchor(a.name, tf.apply_point(m, a.origin), tf.normalize(tf.apply_vector(m, a.normal)),
                             tf.normalize(tf.apply_vector(m, a.xdir)), a.kind) for a in d.anchors]
@@ -617,10 +757,9 @@ class ComponentEditor(QDialog):
         self._apply_matrix(tf.rotation((1.0, 0.0, 0.0) if axis == 0 else (0.0, 1.0, 0.0) if axis == 1 else (0.0, 0.0, 1.0), deg))
 
     def _reset_geometry(self) -> None:
-        self.shape = self.original_shape
-        self.selected_faces.clear()
-        self._rebuild_mesh()
-        self._view("iso")
+        back = tf.inverse(self.moved)
+        self.shape, self.moved, self.at_origin = self.original_shape, tf.identity(), True
+        self._move_definition(back)
 
     # ================================================================ couleurs
     def _apply_color(self, rgba, material=None) -> None:
@@ -636,6 +775,7 @@ class ComponentEditor(QDialog):
                 self.f_mat.blockSignals(False)
                 self.f_density.setValue(material.density)
         self._refresh_colors()
+        self.bodies_tab.sync()
 
     def _custom_color(self) -> None:
         c = QColorDialog.getColor(QColor.fromRgbF(*self.d.body_color[:3]), self, "Couleur", QColorDialog.ShowAlphaChannel)
@@ -656,6 +796,7 @@ class ComponentEditor(QDialog):
             self.d.face_colors.pop(f, None)
         self.selected_faces.clear()
         self._refresh_colors()
+        self.bodies_tab.sync()
 
     def _select_same_color(self) -> None:
         cols = {self.d.face_colors.get(f) for f in self.selected_faces}
@@ -745,12 +886,26 @@ class ComponentEditor(QDialog):
         combo.addItem("Rectangle", "rect")
         combo.addItem("Cercle", "circle")
         combo.addItem("Oblong", "obround")
+        free = feat.shape in ("path", "polygon")
+        if free:  # contour libre : sa forme se modifie dans le créateur, seul son décalage est numérique
+            combo.clear()
+            combo.addItem("Contour", feat.shape)
+            combo.setEnabled(False)
+            combo.setToolTip("Contour libre : modifiable dans le créateur de formes")
         combo.setCurrentIndex(max(0, combo.findData(feat.shape)))
         combo.currentIndexChanged.connect(lambda _i: self._cutout_changed())
         self.c_table.setCellWidget(r, 0, combo)
-        size = feat.diameter if feat.shape == "circle" else feat.width
-        for c, val in enumerate((feat.x, feat.y, size, feat.height, feat.corner_radius), start=1):
-            self.c_table.setItem(r, c, QTableWidgetItem(f"{val:g}"))
+        size, height, radius = feat.diameter if feat.shape == "circle" else feat.width, feat.height, feat.corner_radius
+        if free:
+            x0, x1, y0, y1 = p2.bounds([p2.from_feature(feat)])
+            size, height, radius = round(x1 - x0, 3), round(y1 - y0, 3), 0.0
+        for c, val in enumerate((feat.x, feat.y, size, height, radius), start=1):
+            it = QTableWidgetItem(f"{val:g}")
+            if free and c > 2:
+                it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.c_table.setItem(r, c, it)
+        if free:
+            self.c_table.item(r, 1).setData(Qt.UserRole, [list(p) for p in feat.points])
         self.c_table.blockSignals(False)
         if refresh:
             self.c_enable.setChecked(True)
@@ -768,7 +923,10 @@ class ComponentEditor(QDialog):
                 except ValueError:
                     vals.append(0.0)
             shape = combo.currentData() if combo else "rect"
-            if shape == "circle":
+            if shape in ("path", "polygon"):
+                points = self.c_table.item(r, 1).data(Qt.UserRole) or []
+                feats.append(CutoutFeature(shape, vals[0], vals[1], points=[tuple(float(v) for v in p) for p in points]))
+            elif shape == "circle":
                 feats.append(CutoutFeature("circle", vals[0], vals[1], diameter=max(0.01, vals[2])))
             else:
                 feats.append(CutoutFeature(shape, vals[0], vals[1], max(0.01, vals[2]), max(0.01, vals[3]), corner_radius=max(0.0, vals[4])))
@@ -785,19 +943,41 @@ class ComponentEditor(QDialog):
         a = self._mount_anchor()
         F = tf.from_frame(a.origin, a.xdir, a.normal)  # z local = sens de pénétration
         inv = tf.inverse(F)
-        local = geo.transformed_copy(self.shape, inv)
-        b = geo.bounds(local, False)
-        if b[5] <= 0.01:
-            QMessageBox.information(self, "Empreinte", "Aucune partie du composant ne traverse le plan d'appui.")
+        leaves = bd.leaves(self.d.bodies)
+        marked = [b.id for b in leaves if b.cutout]
+        visible = [b.id for b in leaves if b.visible]
+        shapes = [bd.shape_of(self.shape, self.d.bodies, [i]) for i in marked] or [
+            bd.shape_of(self.shape, self.d.bodies, visible) if visible else self.shape]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            features = footprint(geo.transformed_copy(s, inv) for s in shapes)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not features:
+            QMessageBox.information(self, "Empreinte", "Aucun des corps retenus ne traverse le plan d'appui (ancre de plaquage).")
             return
-        big = max(geo.bounds_size(b)) * 4 + 10
-        slab = geo.box(big, big, b[5] + 1.0, (-big / 2, -big / 2, 0.05))
-        part = geo.safe_common(local, slab)
-        pb = geo.bounds(part, False) if part is not None and not part.IsNull() else b
-        w, h = pb[3] - pb[0], pb[4] - pb[1]
+        self._set_features(features)
+
+    def _set_features(self, features: list[CutoutFeature]) -> None:
+        a = self._mount_anchor()
         self.d.cutout = CutoutProfile(a.origin, tf.normalize(a.normal), a.xdir, [])
         self.c_table.setRowCount(0)
-        self._add_feature(CutoutFeature("rect", (pb[0] + pb[3]) / 2, (pb[1] + pb[4]) / 2, w, h, corner_radius=0.5))
+        for f in features:
+            self._add_feature(f, refresh=False)
+        self.c_enable.setChecked(True)
+        self._cutout_changed()
+
+    @crashlog.guarded("Créateur de formes")
+    def open_creator(self, _checked: bool = False) -> None:
+        """Le créateur montre la découpe vue de face (y vers le haut) ; le plan de découpe regarde dans l'autre sens."""
+        from .shape_creator import ShapeCreator
+
+        if self.creator is None:
+            self.creator = ShapeCreator(self)
+            self.creator.shapeReady.connect(lambda contours, _name: self._set_features(p2.to_features(contours, mirror_y=True)))
+        cut = self._cutout_from_table()
+        current = [p2.transformed(p2.from_feature(f), mirror_y=True) for f in cut.features] if self.c_enable.isChecked() else []
+        self.creator.start(current, self.f_name.text(), recenter=not current)
 
     def _holes_from_face(self) -> None:
         info = self._selected_planar()
@@ -863,34 +1043,17 @@ class ComponentEditor(QDialog):
         self.d = d
         self.accept()
 
-    def closeEvent(self, ev):
-        try:
+    def _release(self) -> None:
+        if not self.vtk.closed:
+            self.vtk.closed = True
+            if self.creator is not None:
+                self.creator.close()
             self.vtk.GetRenderWindow().Finalize()
-        except Exception:
-            pass
+
+    def closeEvent(self, ev):
+        self._release()
         super().closeEvent(ev)
 
     def done(self, r):
-        try:
-            self.vtk.GetRenderWindow().Finalize()
-        except Exception:
-            pass
+        self._release()
         super().done(r)
-
-
-def _feature_outline(f: CutoutFeature) -> list[tuple[float, float]]:
-    if f.shape == "circle":
-        r = f.diameter / 2.0
-        return [(f.x + r * math.cos(t), f.y + r * math.sin(t)) for t in [2 * math.pi * i / 32 for i in range(32)]]
-    w, h = f.width / 2.0, f.height / 2.0
-    if f.shape == "obround":
-        r = min(w, h)
-        pts = []
-        if w >= h:
-            for cx, a0 in ((f.x + w - r, -90), (f.x - w + r, 90)):
-                pts += [(cx + r * math.cos(math.radians(a0 + 180 * i / 12)), f.y + r * math.sin(math.radians(a0 + 180 * i / 12))) for i in range(13)]
-        else:
-            for cy, a0 in ((f.y + h - r, 0), (f.y - h + r, 180)):
-                pts += [(f.x + r * math.cos(math.radians(a0 + 180 * i / 12)), cy + r * math.sin(math.radians(a0 + 180 * i / 12))) for i in range(13)]
-        return pts
-    return [(f.x - w, f.y - h), (f.x + w, f.y - h), (f.x + w, f.y + h), (f.x - w, f.y + h)]

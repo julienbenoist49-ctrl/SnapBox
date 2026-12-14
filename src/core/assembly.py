@@ -13,6 +13,7 @@ from . import transform as tf
 from .constraints import Relation, relation_from_dict
 from .fasteners import generator_key
 from .machining import MachiningOp, ops_signature
+from .bodies import SubBody
 from .materials import RGBA, normalize_rgba
 
 
@@ -96,6 +97,9 @@ class Part(Node):
     meta_overrides: dict[str, str] = field(default_factory=dict)
     face_colors: dict[int, RGBA] = field(default_factory=dict)  # surcharges par face (index B-Rep de base)
     ops: list[MachiningOp] = field(default_factory=list)
+    bodies: list[SubBody] = field(default_factory=list)  # arborescence d'un fichier importé (hors bibliothèque)
+    body_visibility: dict[str, bool] = field(default_factory=dict)  # sous-corps affichés ou masqués dans cette instance
+    block: bool = False  # figée en bloc : l'arborescence ne montre pas ses sous-corps
 
     @property
     def is_part(self) -> bool:
@@ -325,6 +329,12 @@ class Assembly:
                 d["meta_overrides"] = dict(n.meta_overrides)
             if n.face_colors:
                 d["face_colors"] = {str(k): list(v) for k, v in sorted(n.face_colors.items())}
+            if n.bodies:
+                d["bodies"] = [b.to_dict() for b in n.bodies]
+            if n.body_visibility:
+                d["body_visibility"] = dict(n.body_visibility)
+            if n.block:
+                d["block"] = True
             d["machining"] = [op.to_dict() for op in n.ops]
         return d
 
@@ -355,6 +365,9 @@ class Assembly:
                 meta_overrides=dict(d.get("meta_overrides", {})),
                 face_colors={int(k): normalize_rgba(v) for k, v in (d.get("face_colors") or {}).items()},
                 ops=[MachiningOp.from_dict(o) for o in d.get("machining", [])],
+                bodies=[SubBody.from_dict(b) for b in d.get("bodies") or []],
+                body_visibility={str(k): bool(v) for k, v in (d.get("body_visibility") or {}).items()},
+                block=bool(d.get("block", False)),
                 constraint=relation_from_dict(d.get("constraint")),
             )
             self.add(p, parent)

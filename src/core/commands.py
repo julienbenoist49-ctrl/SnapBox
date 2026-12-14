@@ -9,6 +9,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
+from . import bodies as bd
 from . import geometry as geo
 from . import transform as tf
 from .assembly import Group, Node, Part, PartSource, new_id
@@ -184,6 +185,8 @@ class InsertImported(Command):
     world: tf.Mat = field(default_factory=tf.identity)
     file_name: str = ""
     color: tuple | None = None
+    face_colors: dict[int, tuple] = field(default_factory=dict)
+    bodies: list = field(default_factory=list)
     created_id: str = ""
     label: str = "Importer une pièce"
 
@@ -192,6 +195,8 @@ class InsertImported(Command):
         part = Part(new_id("p"), doc.assembly.unique_name(self.name),
                     source=PartSource("imported", shape_key=self.key, file_name=self.file_name))
         part.color_override = self.color
+        part.face_colors = {f: tuple(c) for f, c in self.face_colors.items() if c != self.color}
+        part.bodies = list(self.bodies)
         doc.assembly.add(part, None)
         doc.assembly.set_world(part.id, self.world)
         self.created_id = part.id
@@ -230,6 +235,38 @@ class SetVisible(Command):
     def apply(self, doc) -> None:
         for nid in self.ids:
             doc.assembly.node(nid).visible = self.visible
+
+
+@dataclass
+class SetBodiesVisible(Command):
+    """Affiche ou masque des sous-corps dans une seule instance ; le modèle maître n'est pas modifié."""
+
+    part_id: str
+    body_ids: list[str]
+    visible: bool
+    label: str = "Afficher/Masquer un sous-corps"
+
+    def apply(self, doc) -> None:
+        part = doc.assembly.part(self.part_id)
+        bodies = doc.provider.bodies(part)
+        for body in (b for i in self.body_ids for b in bd.leaves(bodies, i)):
+            if body.visible == self.visible:
+                part.body_visibility.pop(body.id, None)
+            else:
+                part.body_visibility[body.id] = self.visible
+
+
+@dataclass
+class SetBlock(Command):
+    """Fige un composant composé en un seul bloc dans l'arborescence, ou rouvre ses sous-corps."""
+
+    ids: list[str]
+    block: bool
+    label: str = "Figer en bloc"
+
+    def apply(self, doc) -> None:
+        for p in _parts_of(doc, self.ids):
+            p.block = self.block
 
 
 @dataclass

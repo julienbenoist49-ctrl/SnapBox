@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from OCP.TopoDS import TopoDS_Shape
 
+from . import bodies as bd
 from . import crashlog
 from . import geometry as geo
 from . import transform as tf
@@ -62,15 +63,16 @@ class GeometryProvider:
         self._bounds: dict[str, geo.Bounds] = {}
         self._meshes: dict[tuple[str, float, float], geo.MeshData] = {}
         self._extents: dict[tuple, Extents] = {}
+        self._bodies: dict[str, list[bd.SubBody]] = {}  # arborescences déduites du B-Rep (composants sans hiérarchie)
 
     # ---------------------------------------------------------------- caches
     def invalidate(self, prefix: str | None = None) -> None:
         if prefix is None:
-            for c in (self._base, self._machined, self._topology, self._volume, self._bounds, self._extents):
+            for c in (self._base, self._machined, self._topology, self._volume, self._bounds, self._extents, self._bodies):
                 c.clear()
             self._meshes.clear()
             return
-        for cache in (self._base, self._machined, self._topology, self._volume, self._bounds):
+        for cache in (self._base, self._machined, self._topology, self._volume, self._bounds, self._bodies):
             for k in [k for k in cache if k.startswith(prefix)]:
                 del cache[k]
         for k in [k for k in self._meshes if k[0].startswith(prefix)]:
@@ -133,6 +135,41 @@ class GeometryProvider:
             return info.body_color, {}
         fmap = self.face_map(part)
         return info.body_color, {r: base_colors[b] for r, b in fmap.items() if b in base_colors}
+
+    def bodies(self, part: Part) -> list[bd.SubBody]:
+        """Sous-corps du composant (index de faces du B-Rep de base) ; liste vide pour une pièce d'un seul tenant."""
+        src = part.source
+        known = part.bodies
+        if src.kind == "library" and self.library is not None:
+            d = self.library.definition(src.component_uuid)
+            known = d.bodies if d is not None else []
+        if not known and src.kind != "generated":
+            key = src.base_key()
+            if key not in self._bodies:
+                shape = self.base_shape(part)
+                self._bodies[key] = bd.from_shape(shape) if geo.count(shape, "solid") > 1 else []
+            known = self._bodies[key]
+        return known if bd.is_composed(known) else []
+
+    def hidden_faces(self, part: Part) -> frozenset[int]:
+        """Faces masquées, exprimées sur le solide usiné."""
+        hidden = bd.hidden_faces(self.bodies(part), part.body_visibility)
+        if not hidden:
+            return frozenset()
+        return frozenset(r for r, b in self.face_map(part).items() if b in hidden)
+
+    def body_faces(self, part: Part, body_id: str) -> frozenset[int]:
+        """Faces d'un sous-corps sur le solide usiné (surbrillance)."""
+        wanted = bd.faces_of(self.bodies(part), body_id)
+        return frozenset(r for r, b in self.face_map(part).items() if b in wanted)
+
+    def body_shape(self, part: Part, body_id: str) -> TopoDS_Shape:
+        return bd.shape_of(self.base_shape(part), self.bodies(part), [body_id])
+
+    def visible_mesh(self, part: Part, linear: float = 0.1, angular: float = 0.5) -> geo.MeshData:
+        mesh = self.mesh(part, linear, angular)
+        hidden = self.hidden_faces(part)
+        return mesh.without_faces(hidden, [i.edges for i in self.topology(part).face_infos()]) if hidden else mesh
 
     def topology(self, part: Part) -> geo.ShapeTopology:
         key = part.geom_key()

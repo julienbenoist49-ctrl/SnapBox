@@ -49,6 +49,38 @@ def set_view(camera, direction, up, bounds=None, margin: float = 1.15) -> None:
     camera.SetClippingRange(dist * 0.01, dist * 10.0)
 
 
+def frame_depth(renderer, *overlays) -> None:
+    """Règle la profondeur visible avant un rendu : toute la scène reste devant la caméra.
+
+    En projection parallèle le zoom ne change que l'échelle, pas la distance. Une caméra placée pour une petite pièce se
+    retrouve donc à l'intérieur d'un grand boîtier inséré ensuite, et VTK efface tout ce qui est derrière elle (le plan de
+    coupe avant ne recule jamais au-delà de la caméra). La reculer selon l'axe de visée ne change rien à l'image.
+    """
+    cam = renderer.GetActiveCamera()
+    if not cam.GetParallelProjection():
+        renderer.ResetCameraClippingRange()
+        return
+    corners = []
+    for ren in (renderer, *overlays):
+        b = ren.ComputeVisiblePropBounds()
+        if b is not None and b[0] <= b[1] and max(abs(v) for v in b) < 1e30:
+            corners += [(x, y, z) for x in b[0:2] for y in b[2:4] for z in b[4:6]]
+    if not corners:
+        renderer.ResetCameraClippingRange()
+        return
+    focal = cam.GetFocalPoint()
+    d = cam.GetDirectionOfProjection()
+    depths = [tf.dot(tf.sub(p, focal), d) for p in corners]
+    near, far = min(depths), max(depths)
+    margin = max(0.05 * (far - near), 1.0)
+    distance = cam.GetDistance()
+    needed = 2.0 * margin - near
+    if distance < needed:
+        distance = needed
+        cam.SetPosition(*tf.sub(focal, tf.scale(d, distance)))
+    cam.SetClippingRange(distance + near - margin, distance + far + margin)
+
+
 def camera_frame(camera) -> tuple[tf.Vec, tf.Vec]:
     """(direction vers l'observateur, axe x écran) de la caméra courante (pour la projection 2D)."""
     pos = camera.GetPosition()

@@ -15,6 +15,7 @@ from pathlib import Path
 from OCP.TopoDS import TopoDS_Shape
 
 from . import geometry as geo
+from .bodies import hidden_faces
 from .component import ComponentDefinition, now_iso
 from .scmp import SCMP_EXT, ScmpError, read_manifest, read_shape, read_thumbnail, write_scmp
 
@@ -212,6 +213,9 @@ def make_thumbnail(shape: TopoDS_Shape, definition: ComponentDefinition, size: i
         b = geo.bounds(shape, False)
         diag = max(geo.bounds_size(b)) or 1.0
         mesh = geo.tessellate(shape, max(0.05, diag / 150.0), 0.6, with_edges=False)
+        hidden = hidden_faces(definition.bodies)
+        if hidden and len(hidden) < mesh.face_count:
+            mesh = mesh.without_faces(hidden, [])
         return render_mesh_png(mesh, definition.face_color, size)
     except Exception:
         return None

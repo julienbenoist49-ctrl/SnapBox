@@ -60,7 +60,7 @@ class PartActors:
     part_id: str
     surface: vtkActor
     edges: vtkActor
-    geom_key: str
+    key: tuple  # géométrie partagée : (clé B-Rep, faces masquées)
     color_sig: tuple
     body: tuple
     face_colors: dict
@@ -93,14 +93,14 @@ class SceneView:
         self.linear = 0.1
         self.angular = 0.5
         self.ghosted: set[str] = set()
+        self.focus: tuple[str, frozenset[int]] | None = None  # sous-corps mis en évidence : (pièce, faces)
 
     # ---------------------------------------------------------------- géométrie partagée
-    def _geometry(self, document, part: Part) -> _Geometry:
-        key = (part.geom_key(), self.linear, self.angular)
+    def _geometry(self, document, part: Part, key: tuple) -> _Geometry:
         g = self.geometries.get(key)
         if g is not None:
             return g
-        mesh = document.provider.mesh(part, self.linear, self.angular)
+        mesh = document.provider.visible_mesh(part, self.linear, self.angular)
         pd = mesh_polydata(mesh)
         sm = vtkPolyDataMapper()
         sm.SetInputData(pd)
@@ -143,13 +143,13 @@ class SceneView:
             alive.add(part.id)
             info = document.provider.info(part)
             body, face_colors = document.provider.display_colors(part, info)
-            key = part.geom_key()
-            sig = (key, tuple(body), tuple(sorted(face_colors.items())))
+            key = (part.geom_key(), document.provider.hidden_faces(part))
+            sig = (tuple(body), tuple(sorted(face_colors.items())))
             pa = self.parts.get(part.id)
-            if pa is None or pa.color_sig != sig or pa.geom_key != key:
+            if pa is None or pa.color_sig != sig or pa.key != key:
                 if pa is not None:
                     self._remove_actors(pa)
-                pa = self._create_actors(document, part, body, face_colors, sig)
+                pa = self._create_actors(document, part, key, body, face_colors, sig)
                 self.parts[part.id] = pa
             self._update_keepout(document, part, pa, info)
         for pid in [p for p in self.parts if p not in alive]:
@@ -159,12 +159,14 @@ class SceneView:
         self.hover &= alive
         self.offsets = {k: v for k, v in self.offsets.items() if k in alive}
         self.tints = {k: v for k, v in self.tints.items() if k in alive}
+        if self.focus is not None and self.focus[0] not in alive:
+            self.focus = None
         self.update_matrices(document)
         self.apply_styles()
         self._purge_geometries()
 
-    def _create_actors(self, document, part: Part, body, face_colors, sig) -> PartActors:
-        g = self._geometry(document, part)
+    def _create_actors(self, document, part: Part, key: tuple, body, face_colors, sig) -> PartActors:
+        g = self._geometry(document, part, key)
         surf = vtkActor()
         edges = vtkActor()
         edges.SetMapper(g.edges)
@@ -173,7 +175,7 @@ class SceneView:
         ep.SetColor(*EDGE_COLOR)
         ep.SetLineWidth(1.3)
         ep.LightingOff()
-        pa = PartActors(part.id, surf, edges, part.geom_key(), sig, tuple(body), dict(face_colors))
+        pa = PartActors(part.id, surf, edges, key, sig, tuple(body), dict(face_colors))
         self.renderer.AddActor(surf)
         self.renderer.AddActor(edges)
         self.actor_part[surf] = part.id
@@ -186,8 +188,8 @@ class SceneView:
         self.actor_part.pop(pa.surface, None)
 
     def _purge_geometries(self) -> None:
-        used = {pa.geom_key for pa in self.parts.values()}
-        for k in [k for k in self.geometries if k[0] not in used]:
+        used = {pa.key for pa in self.parts.values()}
+        for k in [k for k in self.geometries if k not in used]:
             del self.geometries[k]
 
     def _update_keepout(self, document, part: Part, pa: PartActors, info) -> None:
@@ -266,17 +268,17 @@ class SceneView:
     def apply_styles(self) -> None:
         xray = self.mode == "xray"
         for pid, pa in self.parts.items():
-            g = None
-            for k, geo_ in self.geometries.items():
-                if k[0] == pa.geom_key:
-                    g = geo_
-                    break
+            g = self.geometries.get(pa.key)
             if g is None:
                 continue
             tint = self.tints.get(pid)
             selected = pid in self.selection
             prop = pa.surface.GetProperty()
-            if selected or tint is not None:
+            if self.focus is not None and self.focus[0] == pid:  # seul le sous-corps inspecté prend la couleur de sélection
+                colors = {**pa.face_colors, **{f: (*SELECT_COLOR, 1.0) for f in self.focus[1]}}
+                pa.surface.SetMapper(self._colored_mapper(g, pa.body, colors))
+                opacity = pa.body[3] if len(pa.body) > 3 else 1.0
+            elif selected or tint is not None:
                 pa.surface.SetMapper(g.surface)
                 col = SELECT_COLOR if selected else tint[:3]
                 if selected and tint is not None:
@@ -316,6 +318,13 @@ class SceneView:
     def set_selection(self, ids) -> None:
         self.selection = set(ids) & set(self.parts)
         self.apply_styles()
+
+    def set_focus(self, part_id: str | None, faces=()) -> None:
+        """Met un sous-corps en évidence dans sa pièce (``None`` : retour à la surbrillance normale)."""
+        focus = (part_id, frozenset(faces)) if part_id in self.parts and faces else None
+        if focus != self.focus:
+            self.focus = focus
+            self.apply_styles()
 
     def set_hover(self, part_ids) -> bool:
         ids = set(part_ids or ())
@@ -386,10 +395,8 @@ class SceneView:
         pa = self.parts.get(part_id)
         if pa is None:
             return None
-        for k, g in self.geometries.items():
-            if k[0] == pa.geom_key:
-                return g.mesh
-        return None
+        g = self.geometries.get(pa.key)
+        return g.mesh if g is not None else None
 
     def surface_actors(self) -> list[vtkActor]:
         return [pa.surface for pa in self.parts.values() if pa.surface.GetVisibility()]

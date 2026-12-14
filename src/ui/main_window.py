@@ -1,11 +1,11 @@
-"""Fenêtre principale SnapBox : ruban métier, arborescence, viewport 3D, inspecteur."""
+"""Fenêtre principale SnapBox : barres d'outils modulaires, arborescence, viewport 3D, inspecteur."""
 from __future__ import annotations
 
 import inspect
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QPoint, QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
     QDockWidget,
     QFileDialog,
@@ -13,16 +13,16 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
-    QSizePolicy,
     QToolBar,
-    QToolButton,
     QWidget,
 )
 
 from ..core import commands as C
 from ..core import crashlog
+from ..core import geometry as geo
 from ..core.analysis import find_collisions, format_mass
 from ..core.assembly import Group, Part
+from ..core.constraints import SupportRelation
 from ..core.library import Library
 from ..core.materials import all_materials
 from ..core.paths import APP_VERSION
@@ -31,7 +31,7 @@ from ..core.step_io import CAD_EXTENSIONS
 from ..render.scene import DISPLAY_MODES
 from .dialogs import CollisionsDialog, DuplicateDialog, MeasureDialog, MirrorDialog, PartsDialog, PatternDialog
 from .export2d_dialog import Export2DDialog
-from .export_dialog import FORMATS_2D, ExportDialog
+from .export_dialog import FORMATS, FORMATS_2D, ExportDialog
 from .icons import app_icon, icon
 from .inspector import Inspector
 from .library_window import LibraryWindow
@@ -41,8 +41,22 @@ from .scene_tree import SceneTree
 from .settings_dialog import SettingsDialog
 from .viewport import Viewport
 
-#: outils modaux du viewport : action du ruban <-> outil
+#: outils modaux du viewport : action <-> outil
 TOOL_ACTIONS = ("move", "mate", "align_hole", "align_edge", "drill", "measure")
+
+#: barres d'outils indépendantes : (identifiant, titre, actions) ; ``None`` = séparateur. Une commande = un clic.
+TOOLBARS: tuple[tuple[str, str, tuple], ...] = (
+    ("project", "Fichier && Projet", ("new", "open", "save", "import_cad", "pack", None, "undo", "redo", None, "settings")),
+    ("library", "Bibliothèque && Générateurs", ("library", "fastener", "plate", "din")),
+    ("assembly", "Assemblage && Aimantation", ("exit_tool", "move", "mate", "dims", None, "duplicate", "pattern", "group", "ungroup", None,
+                                              "detach", "explode")),
+    ("align", "Alignement Direct", ("align_hole", "align_edge", "center_x", "center_y", "distribute", "mirror")),
+    ("machining", "Usinage && Mesure", ("drill", "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions")),
+    ("display", "Affichage, Coupe && Exports", ("mode_shaded_edges", "mode_wireframe", "mode_xray", "section", "fit", "color", None,
+                                               "export", "export2d")),
+)
+TOOLBAR_BREAK = "align"  # disposition d'origine sur deux rangées : celle-ci commence la seconde
+LAYOUT_VERSION = 2  # une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
 
 
 def _safe_slot(context: str, slot):
@@ -82,8 +96,8 @@ class MainWindow(QMainWindow):
         self.collisions_dialog.finished.connect(lambda _r: self.viewport.set_collision_tints([]))
         self.actions: dict[str, QAction] = {}
         self._create_actions()
-        self._create_ribbon()
         self._create_menus()
+        self._create_toolbars()
         self._create_status()
         self._connect()
         self._restore_state()
@@ -100,7 +114,8 @@ class MainWindow(QMainWindow):
         return d
 
     def _act(self, key: str, text: str, ic: str | None, slot, shortcut: str | None = None, tip: str | None = None,
-             checkable: bool = False) -> QAction:
+             checkable: bool = False, short: str | None = None) -> QAction:
+        """``short`` : libellé sous l'icône dans les barres d'outils (le texte complet reste dans les menus)."""
         a = QAction(icon(ic) if ic else None, text, self) if ic else QAction(text, self)
         if shortcut:
             a.setShortcut(QKeySequence(shortcut))
@@ -108,6 +123,7 @@ class MainWindow(QMainWindow):
         tip_text = tip or text
         a.setToolTip(f"{tip_text}  ({QKeySequence(shortcut).toString(QKeySequence.NativeText)})" if shortcut else tip_text)
         a.setStatusTip(tip_text)
+        a.setIconText(short or text.rstrip("…").replace("&&", "&"))
         a.setCheckable(checkable)
         if slot is not None:
             a.triggered.connect(_safe_slot(tip_text, slot))
@@ -122,49 +138,67 @@ class MainWindow(QMainWindow):
         A("open", "Ouvrir", "open", self.open_project, "Ctrl+O", "Ouvrir un projet (.sasm / .sasmz)")
         A("save", "Enregistrer", "save", self.save_project, "Ctrl+S")
         A("save_as", "Enregistrer sous…", "save", self.save_project_as, "Ctrl+Shift+S")
-        A("pack", "Pack && Go…", "pack", self.pack_and_go, None, "Archive autonome .sasmz (projet + composants)")
-        A("import_cad", "Importer une pièce CAO…", "import", self.import_cad, "Ctrl+I", "Importer un STEP / IGES / BREP dans l'assemblage")
+        A("pack", "Pack && Go…", "pack", self.pack_and_go, None, "Archive autonome .sasmz (projet + composants)", short="Pack")
+        A("import_cad", "Importer une pièce CAO…", "import", self.import_cad, "Ctrl+I", "Importer un STEP / IGES / BREP dans l'assemblage", short="Importer")
         A("library", "Bibliothèque", "library", self.show_library, "F3", "Ouvrir la bibliothèque de composants")
         A("fastener", "Visserie", "fastener", lambda: self.insert_parts(0), None, "Visserie ISO M2–M10, écrous, rondelles, entretoises")
         A("plate", "Platine…", "plate", lambda: self.insert_parts(1), None, "Platine / façade rectangulaire")
-        A("din", "Rail DIN…", "din", lambda: self.insert_parts(2), None, "Rail DIN symétrique 35 mm (EN 60715)")
+        A("din", "Rail DIN…", "din", lambda: self.insert_parts(2), None, "Rail DIN symétrique 35 mm (EN 60715) : TH 35-7,5 ou TH 35-15")
         A("exit_tool", "Retour", "back", self.viewport.exit_tool, None, "Quitter l'outil actif et revenir à la sélection (Échap)")
         A("move", "Déplacer", "move", lambda on: self.viewport.set_tool("move" if on else "select"), "T",
           "Déplacer / Transformer la pièce ou le groupe : flèches, rotations et saisie des valeurs", checkable=True)
         A("mate", "Aimant", "magnet", lambda on: self.viewport.set_tool("mate" if on else "select"), "M",
           "Aimant 2 clics : connecteur mobile puis connecteur cible", checkable=True)
         A("align_hole", "Trou sur trou (coaxialité)", "coaxial", lambda on: self.viewport.set_tool("align_hole" if on else "select"), "Shift+H",
-          "Aligner les axes de deux trous ou cylindres en 2 clics", checkable=True)
+          "Aligner Trou-Trou : axes de deux trous ou cylindres confondus, en 2 clics", checkable=True, short="Trou-Trou")
         A("align_edge", "Bord sur bord (affleurement)", "coplanar", lambda on: self.viewport.set_tool("align_edge" if on else "select"), "Shift+B",
-          "Mettre deux bords ou deux faces au même niveau en 2 clics", checkable=True)
+          "Aligner Bord-Bord : deux bords ou deux faces au même niveau, en 2 clics", checkable=True, short="Bord-Bord")
+        A("center_x", "Centrer en X", "center_x", lambda: self.center_selection("x"), None,
+          "Centrer X : la pièce au milieu de sa paroi (gauche/droite), ou les pièces sélectionnées sur la première", short="Centrer X")
+        A("center_y", "Centrer en Y", "center_y", lambda: self.center_selection("y"), None,
+          "Centrer Y : la pièce au milieu de sa paroi (haut/bas), ou les pièces sélectionnées sur la première", short="Centrer Y")
+        A("distribute", "Répartir", "distribute", self.distribute_selection, None,
+          "Répartir : écarts égaux entre les pièces sélectionnées (3 au minimum), dans leur direction d'étalement")
         A("dims", "Cotes", "ruler", self.edit_dims, "C", "Recoter aux bords de la paroi (valeur modifiable à tout moment)")
         A("mirror", "Miroir…", "mirror", self.mirror, None, "Symétrie / miroir de la sélection")
         A("duplicate", "Dupliquer", "duplicate", lambda: c.duplicate(), "Ctrl+D", "Dupliquer la sélection")
         A("duplicate_offset", "Dupliquer avec décalage…", "duplicate", self.duplicate_offset)
         A("pattern", "Réseau…", "pattern", self.pattern, None, "Répétition linéaire")
-        A("group", "Grouper", "group", c.group, "Ctrl+G", "Grouper en sous-assemblage rigide")
+        A("group", "Grouper", "group", lambda: c.group(), "Ctrl+G", "Grouper en sous-assemblage rigide")
         A("ungroup", "Dissocier", "ungroup", c.ungroup, "Ctrl+Shift+G", "Dissocier le sous-assemblage")
         A("detach", "Démonter", "detach", c.detach, None, "Libérer / détacher les contraintes de la sélection")
         A("explode", "Éclaté", "explode", self.toggle_explode, "E", "Vue éclatée temporaire", checkable=True)
         A("drill", "Usinage", "drill", lambda on: self.viewport.set_tool("drill" if on else "select"), "P",
           "Usinage / Perçage sur une face plane : trous, rectangles, oblongs, polygones, encoches", checkable=True)
+        A("shape_editor", "Créateur de formes…", "shape_editor", self.open_shape_creator, None,
+          "Créateur d'empreinte / forme spécifique : tracé, import DXF / SVG, découpes normalisées", short="Formes")
         A("footprint", "Empreinte", "footprint", c.drill_footprint, None, "Percer l'empreinte du composant dans sa paroi support")
-        A("fastener_holes", "Perçage vis", "op_hole", lambda: c.drill_fastener(), None, "Percer les trous de passage d'une vis aimantée")
+        A("fastener_holes", "Perçage vis", "op_hole", lambda: c.drill_fastener(), None, "Percer les trous de passage d'une vis aimantée", short="Trous vis")
         A("measure", "Mesurer", "measure", lambda on: self.viewport.set_tool("measure" if on else "select"), "Shift+M",
           "Pied à coulisse : distance, entraxe, diamètres", checkable=True)
-        A("mass", "Masse / CdG", "mass", self.show_mass, None, "Masse totale et centre de gravité")
+        A("mass", "Masse / CdG", "mass", self.show_mass, None, "Masse totale et centre de gravité", short="Masse")
         A("section", "Coupe", "section", lambda on: self.viewport.section_check.setChecked(on), None, "Plan de coupe dynamique", checkable=True)
-        A("xray", "Rayons X", "xray", lambda: self.viewport.set_mode("shaded_edges" if self.viewport.scene.mode == "xray" else "xray"), "X")
+        self.mode_actions = {}
+        modes = QActionGroup(self)
+        for mode, ic, short in (("shaded_edges", "display", "Ombré"), ("shaded", "display", "Sans arêtes"), ("wireframe", "wireframe", "Filaire"),
+                                ("xray", "xray", "Rayons X")):
+            a = A(f"mode_{mode}", DISPLAY_MODES[mode], ic, lambda m=mode: self.viewport.set_mode(m), None, f"Affichage : {DISPLAY_MODES[mode]}",
+                  checkable=True, short=short)
+            modes.addAction(a)
+            self.mode_actions[mode] = a
+        A("xray", "Basculer en rayons X", "xray", self.toggle_xray, "X")
+        A("keepout", "Zones Keep-Out", "keepout", lambda on: self.viewport.keepout_check.setChecked(on), None, "Afficher les zones d'encombrement",
+          checkable=True)
         A("collisions", "Collisions", "collision", self.check_collisions, "F7", "Contrôle des collisions et zones Keep-Out")
         A("export", "Exporter", "export", lambda: self.export(), "Ctrl+E", "Exporter (STEP, SVG, DXF, 3MF, STL, GLB, PNG, BOM)")
         A("export2d", "Export 2D (SVG / DXF)…", "export2d", lambda: self.show_export2d(), "Ctrl+Shift+E",
-          "Plan 2D à l'échelle 1:1 avec aperçu : pièces, orientation, cotes")
+          "Plan 2D à l'échelle 1:1 avec aperçu : pièces, orientation, cotes", short="Plan 2D")
         A("undo", "Annuler", "undo", c.undo, "Ctrl+Z")
         A("redo", "Rétablir", "redo", c.redo, "Ctrl+Y")
         A("settings", "Paramètres", "settings", self.show_settings, "Ctrl+,", "Paramètres généraux")
         A("delete", "Supprimer", "delete", c.delete_selection, "Del")
-        A("fit", "Centrer la vue", "fit", self.viewport.fit, None, "Cadrer la scène (F)")
-        A("color", "Couleur…", "colors", self.pick_color)
+        A("fit", "Centrer la vue", "fit", self.viewport.fit, None, "Cadrer la scène (F)", short="Cadrer")
+        A("color", "Couleur…", "colors", self.pick_color, None, "Couleur de la sélection (matières MatLib : menu Édition)")
         A("select_all", "Tout sélectionner", None, lambda: c.select(list(c.document.assembly.roots)), "Ctrl+A")
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
@@ -172,166 +206,130 @@ class MainWindow(QMainWindow):
             self.tool_group.addAction(self.actions[k])
         self.actions["exit_tool"].setEnabled(False)
 
-    def _tool_button(self, bar: QToolBar, key: str, menu: QMenu | None = None, popup=QToolButton.MenuButtonPopup,
-                     icon_only: bool = False, name: str = "") -> QToolButton:
-        b = QToolButton()
-        b.setObjectName(name)
-        b.setDefaultAction(self.actions[key])
-        b.setToolButtonStyle(Qt.ToolButtonIconOnly if icon_only else Qt.ToolButtonTextUnderIcon)
-        b.setIconSize(QSize(24, 24))
-        if menu is not None:
-            b.setMenu(menu)
-            b.setPopupMode(popup)
-        bar.addWidget(b)
-        # jamais de libellé tronqué : si la place manque, le bouton passe dans le menu d'extension du ruban
-        b.ensurePolished()
-        b.setMinimumWidth(b.sizeHint().width())
-        return b
+    # ---------------------------------------------------------------- barres d'outils
+    def _create_toolbars(self) -> None:
+        """Barres indépendantes : déplaçables, ancrables sur les quatre bords, flottantes ; disposition mémorisée."""
+        self.toolbars: dict[str, QToolBar] = {}
+        for key, title, content in TOOLBARS:
+            bar = QToolBar(title.replace("&&", "&"), self)
+            bar.setObjectName(f"toolbar_{key}")
+            bar.setIconSize(QSize(24, 24))
+            bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+            for name in content:
+                bar.addSeparator() if name is None else bar.addAction(self.actions[name])
+            if key == TOOLBAR_BREAK:
+                self.addToolBarBreak(Qt.TopToolBarArea)
+            self.addToolBar(Qt.TopToolBarArea, bar)
+            back = bar.widgetForAction(self.actions["exit_tool"])
+            if back is not None:
+                back.setObjectName("exitTool")
+            self.toolbars[key] = bar
+            self.bars_menu.addAction(bar.toggleViewAction())
+        # largeur qu'il faut aux deux rangées d'origine avec leurs libellés : en dessous, les icônes seules, toutes visibles
+        rows: list[int] = [0]
+        for key, bar in self.toolbars.items():
+            if key == TOOLBAR_BREAK:
+                rows.append(0)
+            bar.ensurePolished()
+            rows[-1] += bar.sizeHint().width() + 6
+        self._labels_width = max(rows)
+        self.bars_menu.addSeparator()
+        self.labels_action = self.bars_menu.addAction("Libellés sous les icônes")
+        self.labels_action.setCheckable(True)
+        self.labels_action.setChecked(True)
+        self.labels_action.toggled.connect(lambda _on: self._apply_labels())
+        self.bars_menu.addAction("Réinitialiser la disposition", self.reset_layout)
 
-    def _create_ribbon(self) -> None:
-        bar = QToolBar("Ruban")
-        bar.setObjectName("ribbon")
-        bar.setMovable(False)
-        bar.setIconSize(QSize(24, 24))
-        bar.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
-        self.addToolBar(Qt.TopToolBarArea, bar)
-        proj = QMenu(self)
-        for k in ("save_as", "pack", "import_cad"):
-            proj.addAction(self.actions[k])
-        self.recent_menu = QMenu("Projets récents", self)
-        proj.addMenu(self.recent_menu)
-        self._tool_button(bar, "new")
-        self._tool_button(bar, "open")
-        self._tool_button(bar, "save", proj)
-        self._tool_button(bar, "undo", icon_only=True)  # à gauche : toujours visibles, même sur un petit écran
-        self._tool_button(bar, "redo", icon_only=True)
-        bar.addSeparator()
-        self._tool_button(bar, "library")
-        parts = QMenu(self)
-        for k in ("fastener", "plate", "din"):
-            parts.addAction(self.actions[k])
-        self._tool_button(bar, "fastener", parts)
-        bar.addSeparator()
-        self._tool_button(bar, "exit_tool", name="exitTool")
-        self._tool_button(bar, "move")
-        self._tool_button(bar, "mate")
-        self._tool_button(bar, "dims")
-        align = QMenu(self)
-        align.addAction(self.actions["align_hole"])
-        align.addAction(self.actions["align_edge"])
-        align.addSeparator()
-        for axis in "xyz":
-            sub = align.addMenu(f"Aligner en {axis.upper()}")
-            for mode, label in (("min", "Bords min"), ("center", "Centres"), ("max", "Bords max")):
-                sub.addAction(label, lambda a=axis, m=mode: self.ctl.run(C.Align(list(self.ctl.selection), a, m)))
-        align.addSeparator()
-        for axis in "xyz":
-            align.addAction(icon("distribute"), f"Répartir en {axis.upper()}", lambda a=axis: self.ctl.run(C.Distribute(list(self.ctl.selection), a)))
-        align.addSeparator()
-        align.addAction(icon("center"), "Centrer sur la paroi support", self.center_on_support)
-        align.addAction(self.actions["mirror"])
-        self.actions["align"] = QAction(icon("align"), "Aligner", self)
-        self.actions["align"].setToolTip("Trou sur trou, bord sur bord, aligner, répartir, centrer (Maj+clic pour multi-sélection)")
-        self.actions["align"].triggered.connect(lambda: align.exec(QCursor.pos()))
-        self._tool_button(bar, "align", align, QToolButton.InstantPopup)
-        dup = QMenu(self)
-        dup.addAction(self.actions["duplicate_offset"])
-        dup.addAction(self.actions["pattern"])
-        self._tool_button(bar, "duplicate", dup)
-        bar.addSeparator()
-        grp = QMenu(self)
-        grp.addAction(self.actions["ungroup"])
-        self._tool_button(bar, "group", grp)
-        self._tool_button(bar, "detach")
-        self._tool_button(bar, "explode")
-        bar.addSeparator()
-        drill = QMenu(self)
-        drill.addAction(self.actions["footprint"])
-        drill.addAction(self.actions["fastener_holes"])
-        self._tool_button(bar, "drill", drill)
-        bar.addSeparator()
-        meas = QMenu(self)
-        meas.addAction(self.actions["mass"])
-        self._tool_button(bar, "measure", meas)
-        bar.addSeparator()
-        disp = QMenu(self)
-        self.mode_actions = {}
-        mg = QActionGroup(self)
-        for k, label in DISPLAY_MODES.items():
-            a = disp.addAction(label, lambda m=k: self.viewport.set_mode(m))
-            a.setCheckable(True)
-            mg.addAction(a)
-            self.mode_actions[k] = a
-        disp.addSeparator()
-        disp.addAction(self.actions["section"])
-        ko = disp.addAction("Zones Keep-Out", lambda: self.viewport.keepout_check.toggle())
-        disp.addSeparator()
-        views = disp.addMenu("Vues standards")
-        for key, label, k in (("front", "Face avant", "1"), ("back", "Arrière", "2"), ("left", "Gauche", "3"), ("right", "Droite", "4"),
-                              ("top", "Dessus", "5"), ("bottom", "Dessous", "6"), ("iso", "Isométrique", "0")):
-            views.addAction(f"{label}\t{k}", lambda v=key: self.viewport.view(v))
-        disp.addAction(self.actions["fit"])
-        self.actions["display"] = QAction(icon("display"), "Affichage", self)
-        self.actions["display"].triggered.connect(lambda: disp.exec(QCursor.pos()))
-        self._tool_button(bar, "section", disp)
-        colors = QMenu(self)
-        colors.addAction(self.actions["color"])
-        mats = colors.addMenu("Matière (MatLib)")
-        for m in all_materials():
-            mats.addAction(m.name, lambda n=m.name: self.ctl.selection and self.ctl.run(C.SetMaterial(list(self.ctl.selection), n)))
-        colors.addAction("Réinitialiser couleurs et matière", lambda: self.ctl.selection and self.ctl.run(C.ResetOverrides(list(self.ctl.selection))))
-        self.actions["colors"] = QAction(icon("colors"), "Couleurs", self)
-        self.actions["colors"].setToolTip("Couleurs / matières MatLib de la sélection")
-        self.actions["colors"].triggered.connect(lambda: colors.exec(QCursor.pos()))
-        self._tool_button(bar, "colors", colors, QToolButton.InstantPopup)
-        self._tool_button(bar, "collisions")
-        exp = QMenu(self)
-        from .export_dialog import FORMATS
+    def createPopupMenu(self) -> QMenu:
+        """Clic droit sur une barre d'outils : afficher, masquer, réinitialiser (et les deux panneaux)."""
+        menu = QMenu(self)
+        menu.addActions(self.bars_menu.actions())
+        menu.addSeparator()
+        menu.addAction(self.tree_dock.toggleViewAction())
+        menu.addAction(self.insp_dock.toggleViewAction())
+        return menu
 
-        for code, label, ic, _f, _e in FORMATS:
-            exp.addAction(icon(ic), label.replace("&", "&&"), lambda c=code: self.export(c))
-        self._tool_button(bar, "export", exp)
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        bar.addWidget(spacer)
-        self._tool_button(bar, "settings", icon_only=True)
+    def _apply_labels(self) -> None:
+        style = Qt.ToolButtonTextUnderIcon if self.labels_action.isChecked() and self.width() >= self._labels_width else Qt.ToolButtonIconOnly
+        for bar in self.toolbars.values():
+            if bar.toolButtonStyle() != style:
+                bar.setToolButtonStyle(style)
 
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        if hasattr(self, "labels_action"):
+            self._apply_labels()
+
+    def reset_layout(self) -> None:
+        self.labels_action.setChecked(True)
+        self.restoreState(self._default_layout, LAYOUT_VERSION)
+        self.resizeDocks([self.tree_dock, self.insp_dock], [290, 380], Qt.Horizontal)
+
+    # ---------------------------------------------------------------- menus
     def _create_menus(self) -> None:
         mb = self.menuBar()
         f = mb.addMenu("&Fichier")
         for k in ("new", "open", "save", "save_as", "pack", "import_cad"):
             f.addAction(self.actions[k])
-        f.addMenu(self.recent_menu)
+        self.recent_menu = f.addMenu("Projets récents")
         f.addSeparator()
         f.addAction(self.actions["export"])
+        formats = f.addMenu("Exporter au format")
+        for code, label, ic, _f, _e in FORMATS:
+            formats.addAction(icon(ic), label.replace("&", "&&"), lambda c=code: self.export(c))
         f.addAction(self.actions["export2d"])
         f.addSeparator()
         f.addAction(self.actions["settings"])
         f.addAction("Quitter", self.close)
         e = mb.addMenu("&Édition")
-        for k in ("undo", "redo", "delete", "select_all", "duplicate", "duplicate_offset", "pattern", "mirror", "group", "ungroup", "detach"):
-            e.addAction(self.actions[k])
+        for k in ("undo", "redo", "delete", "select_all", None, "duplicate", "duplicate_offset", "pattern", "mirror", None, "group", "ungroup",
+                  "detach", None, "color"):
+            e.addSeparator() if k is None else e.addAction(self.actions[k])
+        mats = e.addMenu(icon("palette"), "Matière (MatLib)")
+        for m in all_materials():
+            mats.addAction(m.name, lambda n=m.name: self.ctl.selection and self.ctl.run(C.SetMaterial(list(self.ctl.selection), n)))
+        e.addAction("Réinitialiser couleurs et matière", lambda: self.ctl.selection and self.ctl.run(C.ResetOverrides(list(self.ctl.selection))))
         o = mb.addMenu("&Outils")
-        for k in ("library", "fastener", "plate", "din", None, "move", "mate", "align_hole", "align_edge", "dims", None, "drill", "footprint",
-                  "fastener_holes", None, "measure", "mass", "collisions", None, "exit_tool"):
+        self.align_menu = self._build_align_menu()
+        for k in ("library", "fastener", "plate", "din", None, "move", "mate", "align_hole", "align_edge", "dims", "align", None, "drill",
+                  "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions", None, "exit_tool"):
             if k is None:
                 o.addSeparator()
+            elif k == "align":
+                o.addMenu(self.align_menu)
             else:
                 o.addAction(self.actions[k])
         v = mb.addMenu("&Affichage")
-        for k, label in DISPLAY_MODES.items():
-            v.addAction(label, lambda m=k: self.viewport.set_mode(m))
+        for a in self.mode_actions.values():
+            v.addAction(a)
         v.addSeparator()
-        v.addAction(self.actions["xray"])
-        v.addAction(self.actions["section"])
-        v.addAction(self.actions["explode"])
+        for k in ("xray", "section", "keepout", "explode"):
+            v.addAction(self.actions[k])
+        views = v.addMenu(icon("view_iso"), "Vues standards")
+        for key, label, k in (("front", "Face avant", "1"), ("back", "Arrière", "2"), ("left", "Gauche", "3"), ("right", "Droite", "4"),
+                              ("top", "Dessus", "5"), ("bottom", "Dessous", "6"), ("iso", "Isométrique", "0")):
+            views.addAction(icon(f"view_{key}"), f"{label}\t{k}", lambda v=key: self.viewport.view(v))
         v.addAction(self.actions["fit"])
         v.addSeparator()
+        self.bars_menu = v.addMenu("Barres d'outils")
         v.addAction(self.tree_dock.toggleViewAction())
         v.addAction(self.insp_dock.toggleViewAction())
         h = mb.addMenu("&Aide")
         h.addAction("Raccourcis clavier", self.show_shortcuts)
         h.addAction("À propos de SnapBox", self.about)
+
+    def _build_align_menu(self) -> QMenu:
+        """Alignements moins courants (bords, axe Z) : les principaux ont leur bouton dans la barre « Alignement Direct »."""
+        menu = QMenu("Aligner / Répartir", self)
+        menu.setIcon(icon("align"))
+        for axis in "xyz":
+            for mode, label, ic in (("min", "bords min", "align_min"), ("center", "centres", "align"), ("max", "bords max", "align_max")):
+                menu.addAction(icon(ic), f"Aligner en {axis.upper()} : {label}",
+                               lambda a=axis, m=mode: self._on_selection_of(2, lambda ids: C.Align(ids, a, m)))
+            menu.addAction(icon("distribute"), f"Répartir en {axis.upper()}", lambda a=axis: self._on_selection_of(3, lambda ids: C.Distribute(ids, a)))
+            menu.addSeparator()
+        menu.addAction(icon("center"), "Centrer sur la paroi support", self.center_on_support)
+        return menu
 
     def _create_status(self) -> None:
         sb = self.statusBar()
@@ -360,14 +358,17 @@ class MainWindow(QMainWindow):
         v.floatingMenuRequested.connect(self.floating_menu)
         v.measureDone.connect(self.measure_dialog.show_lines)
         v.toolChanged.connect(self._on_tool)
+        for signal in (v.mode_combo.currentIndexChanged, v.section_check.toggled, v.keepout_check.toggled, v.explode_slider.valueChanged):
+            signal.connect(lambda _v: self._sync_display_actions())
         self.tree.contextMenuRequested.connect(self.context_menu)
         self.tree.opContextMenuRequested.connect(self.op_menu)
+        self.tree.bodyContextMenuRequested.connect(self.body_menu)
         self.inspector.editMasterRequested.connect(self.edit_master)
         self.inspector.exportPartRequested.connect(lambda ids: self.export("step", ids))
         self.inspector.editOpRequested.connect(self.edit_op)
 
     def _post_show(self) -> None:
-        if not (self.ctl.settings.window_state or {}).get("state"):
+        if not self._layout_restored:
             self.resizeDocks([self.tree_dock, self.insp_dock], [290, 380], Qt.Horizontal)
         self.viewport.ensure_initialized()
         self.viewport.set_mode(self.viewport.scene.mode)
@@ -421,8 +422,15 @@ class MainWindow(QMainWindow):
         self.actions["redo"].setEnabled(st.can_redo)
         self.actions["undo"].setToolTip(f"Annuler : {st.undo_label} (Ctrl+Z)" if st.can_undo else "Annuler (Ctrl+Z)")
         self.actions["redo"].setToolTip(f"Rétablir : {st.redo_label} (Ctrl+Y)" if st.can_redo else "Rétablir (Ctrl+Y)")
-        if hasattr(self, "mode_actions") and self.viewport.scene.mode in self.mode_actions:
-            self.mode_actions[self.viewport.scene.mode].setChecked(True)
+        self._sync_display_actions()
+
+    def _sync_display_actions(self) -> None:
+        """Boutons d'affichage et réglages au pied de la vue 3D : deux accès au même état."""
+        v = self.viewport
+        for key, on in ((f"mode_{v.scene.mode}", True), ("section", v.section_check.isChecked()), ("keepout", v.keepout_check.isChecked()),
+                        ("explode", v.explode_slider.value() > 0)):
+            if key in self.actions:
+                self.actions[key].setChecked(on)
 
     @crashlog.guarded("Changement d'outil")
     def _on_tool(self, tool: str) -> None:
@@ -451,19 +459,24 @@ class MainWindow(QMainWindow):
         self.recent_menu.setEnabled(bool(self.ctl.settings.recent_projects))
 
     def _restore_state(self) -> None:
+        self._default_layout = self.saveState(LAYOUT_VERSION)
+        self._layout_restored = False
         ws = self.ctl.settings.window_state or {}
         try:
             if ws.get("geometry"):
                 self.restoreGeometry(QByteArray.fromHex(ws["geometry"].encode()))
             if ws.get("state"):
-                self.restoreState(QByteArray.fromHex(ws["state"].encode()))
-        except Exception:
-            pass
+                self._layout_restored = self.restoreState(QByteArray.fromHex(ws["state"].encode()), LAYOUT_VERSION)
+        except Exception as exc:  # réglages abîmés : disposition d'origine
+            crashlog.log_exception("Disposition de la fenêtre", exc)
+        self.labels_action.setChecked(bool(ws.get("labels", True)))
+        self._apply_labels()
 
     def _save_state(self) -> None:
         self.ctl.settings.window_state = {
             "geometry": bytes(self.saveGeometry().toHex()).decode(),
-            "state": bytes(self.saveState().toHex()).decode(),
+            "state": bytes(self.saveState(LAYOUT_VERSION).toHex()).decode(),
+            "labels": self.labels_action.isChecked(),
         }
         self.ctl._save_settings()
 
@@ -571,20 +584,50 @@ class MainWindow(QMainWindow):
         sel = self.ctl.selection
         if len(sel) == 1 and sel[0] in self.ctl.document.assembly.nodes:
             rel = self.ctl.document.assembly.node(sel[0]).constraint
-            from ..core.constraints import SupportRelation
-
             if isinstance(rel, SupportRelation) and self.viewport.dim_items:
                 self.viewport._open_dim_editor(self.viewport.dim_items[0])
                 self.ctl.status("Saisissez la cote puis Entrée — clic droit sur une cote : bord de référence / centre / bord extérieur", 8000)
                 return
         self.ctl.status("Sélectionnez une pièce posée sur une face (aimant) pour afficher et modifier ses cotes aux bords", 6000)
 
+    def _on_selection_of(self, count: int, command) -> bool:
+        """Lance ``command(ids)`` si assez d'éléments sont sélectionnés, sinon dit ce qu'il manque."""
+        ids = [i for i in self.ctl.selection if i in self.ctl.document.assembly.nodes]
+        if len(ids) < count:
+            self.ctl.status(f"Sélectionnez au moins {count} pièces (Maj+clic) ; la première sert de référence", 5000)
+            return False
+        return bool(self.ctl.run(command(ids)))
+
+    def center_selection(self, axis: str) -> None:
+        """Un clic : une pièce seule se centre sur sa paroi, plusieurs pièces alignent leur centre sur la première."""
+        asm = self.ctl.document.assembly
+        ids = [i for i in self.ctl.selection if i in asm.nodes]
+        if len(ids) == 1 and isinstance(asm.node(ids[0]).constraint, SupportRelation):
+            self.ctl.run(C.CenterOnSupport(ids[0], "u" if axis == "x" else "v"))
+        elif len(ids) == 1:
+            self.ctl.status("Centrer : posez d'abord la pièce sur une paroi (Aimant), ou sélectionnez plusieurs pièces (Maj+clic)", 6000)
+        else:
+            self._on_selection_of(2, lambda sel: C.Align(sel, axis, "center"))
+
+    def distribute_selection(self) -> None:
+        """Répartit dans la direction où les pièces sont le plus étalées : aucun choix d'axe à faire."""
+        asm, prov = self.ctl.document.assembly, self.ctl.document.provider
+
+        def command(ids):
+            centers = [geo.bounds_center(prov.node_world_bounds(asm, i)) for i in ids]
+            spread = [max(c[k] for c in centers) - min(c[k] for c in centers) for k in range(3)]
+            return C.Distribute(ids, "xyz"[spread.index(max(spread))])
+
+        self._on_selection_of(3, command)
+
     def center_on_support(self) -> None:
         for nid in self.ctl.selection:
-            from ..core.constraints import SupportRelation
-
             if isinstance(self.ctl.document.assembly.node(nid).constraint, SupportRelation):
                 self.ctl.run(C.CenterOnSupport(nid))
+
+    def open_shape_creator(self) -> None:
+        """Créateur d'empreinte / forme spécifique ; la forme validée s'ouvre dans l'atelier d'usinage."""
+        self.viewport.machining.open_creator()
 
     def mirror(self) -> None:
         if not self.ctl.selection:
@@ -604,6 +647,10 @@ class MainWindow(QMainWindow):
         dlg = DuplicateDialog(self)
         if dlg.exec():
             self.ctl.duplicate(dlg.offset())
+
+    def toggle_xray(self) -> None:
+        self.viewport.set_mode("shaded_edges" if self.viewport.scene.mode == "xray" else "xray")
+        self._sync_display_actions()
 
     def toggle_explode(self, on: bool) -> None:
         self.viewport.explode_slider.setValue(60 if on else 0)
@@ -735,12 +782,48 @@ class MainWindow(QMainWindow):
         menu.addAction("Tout afficher", lambda: c.run(C.SetVisible(list(asm.nodes), True)))
         menu.addSeparator()
         menu.addAction(self.actions["color"])
+        self._add_block_actions(menu, sel)
         if len(sel) == 1 and isinstance(asm.nodes[sel[0]], Part) and asm.nodes[sel[0]].source.kind == "library":
             menu.addAction(icon("library"), "Éditer le modèle maître…", lambda: self.edit_master(asm.part(sel[0]).source.component_uuid))
         menu.addAction(icon("export"), "Exporter cette pièce usinée (STEP / IGES / BREP / 3MF / STL)…", lambda: self.export("step", sel))
         menu.addAction(icon("export2d"), "Export 2D de la sélection (SVG / DXF)…", lambda: self.show_export2d(sel))
         menu.addSeparator()
         menu.addAction(self.actions["delete"])
+
+    def _add_block_actions(self, menu: QMenu, sel: list[str]) -> None:
+        """Composant STEP composé : figé en un bloc, ou déplié en sous-éléments dans l'arborescence."""
+        doc = self.ctl.document
+        parts = [p for s in sel for p in doc.assembly.parts_under(s) if doc.provider.bodies(p)]
+        if not parts:
+            return
+        ids = [p.id for p in parts]
+        if any(not p.block for p in parts):
+            menu.addAction(icon("body_part"), "Figer en bloc (masquer les sous-éléments)", lambda: self.ctl.run(C.SetBlock(ids, True)))
+        if any(p.block for p in parts):
+            menu.addAction(icon("body_assembly"), "Inspecter les sous-éléments", lambda: self.ctl.run(C.SetBlock(ids, False, label="Inspecter les sous-éléments")))
+
+    def body_menu(self, part_id: str, body_id: str, pos: QPoint) -> None:
+        """Clic droit sur un sous-élément : l'afficher, le masquer, l'isoler ; le modèle maître n'est pas modifié."""
+        doc = self.ctl.document
+        if part_id not in doc.assembly.nodes:
+            return
+        part = doc.assembly.part(part_id)
+        tops = [b.id for b in doc.provider.bodies(part) if not b.parent]
+        menu = QMenu(self)
+        if body_id:
+            menu.addAction(icon("eye"), "Afficher", lambda: self.ctl.run(C.SetBodiesVisible(part_id, [body_id], True)))
+            menu.addAction(icon("eye_off"), "Masquer", lambda: self.ctl.run(C.SetBodiesVisible(part_id, [body_id], False)))
+            menu.addAction("Isoler ce sous-élément", lambda: self._isolate_body(part_id, tops, body_id))
+        menu.addAction("Tout afficher", lambda: self.ctl.run(C.SetBodiesVisible(part_id, tops, True)))
+        menu.addSeparator()
+        self._add_block_actions(menu, [part_id])
+        if part.source.kind == "library":
+            menu.addAction(icon("library"), "Éditer le modèle maître…", lambda: self.edit_master(part.source.component_uuid))
+        menu.exec(pos)
+
+    def _isolate_body(self, part_id: str, tops: list[str], body_id: str) -> None:
+        self.ctl.run(C.SetBodiesVisible(part_id, tops, False), quiet=True)
+        self.ctl.run(C.SetBodiesVisible(part_id, [body_id], True, label="Isoler un sous-élément"))
 
     def _isolate(self, sel) -> None:
         asm = self.ctl.document.assembly
@@ -761,8 +844,9 @@ class MainWindow(QMainWindow):
         """Menu flottant sous le curseur (S / Espace)."""
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { font-size: 11pt; } QMenu::item { padding: 6px 24px 6px 12px; }")
-        for k in ("move", "mate", "align_hole", "align_edge", "dims", "align", "duplicate", "detach", "footprint", "drill", "measure"):
+        for k in ("move", "mate", "align_hole", "align_edge", "center_x", "center_y", "dims", "duplicate", "detach", "footprint", "drill", "measure"):
             menu.addAction(self.actions[k])
+        menu.addMenu(self.align_menu)
         menu.addSeparator()
         menu.addAction(self.actions["library"])
         menu.addAction(self.actions["fastener"])

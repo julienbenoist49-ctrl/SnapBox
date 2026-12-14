@@ -47,10 +47,12 @@ from ..core.alignment import Reference, axis_reference, plane_reference  # noqa:
 from ..core.connectors import Connector, anchor_connectors, face_connectors, nearest  # noqa: E402
 from ..core.constraints import SupportRelation  # noqa: E402
 from ..core.exploded import explosion_offsets  # noqa: E402
+from ..core.workshop import EDGE_NAMES  # noqa: E402
 from ..render.camera import (  # noqa: E402
     STANDARD_VIEWS,
     closest_on_axis,
     display_ray,
+    frame_depth,
     ray_plane,
     set_view,
     world_per_pixel,
@@ -58,11 +60,12 @@ from ..render.camera import (  # noqa: E402
 )
 from ..render import gl_support  # noqa: E402
 from ..render.scene import COLLISION_COLOR, DISPLAY_MODES, KEEPOUT_COLOR, SceneView, apply_background  # noqa: E402
-from ..render.vtk_utils import from_vtk_matrix, lines_polydata  # noqa: E402
+from ..render.vtk_utils import from_vtk_matrix, lines_polydata, text_hit  # noqa: E402
 from .gizmo import AXES, Gizmo  # noqa: E402
 from .icons import icon  # noqa: E402
 from .machining_mode import MachiningMode  # noqa: E402
-from .mouse_profiles import camera_action, is_drag  # noqa: E402
+from .mouse_profiles import is_drag  # noqa: E402
+from .navigation import CameraNavigator  # noqa: E402
 from .tool_hud import ToolHud  # noqa: E402
 from .viewcube import ViewCube, describe, rotated_view, view_for  # noqa: E402
 
@@ -153,6 +156,19 @@ class _VtkWidget(QVTKRenderWindowInteractor):
         if data:
             ev.acceptProposedAction()
             self.owner.on_drop(bytes(data).decode("utf-8"), ev.position())
+
+
+class _DimEdit(QLineEdit):
+    """Champ flottant de saisie d'une cote : Échap annule sans quitter l'outil actif."""
+
+    cancelled = Signal()
+
+    def keyPressEvent(self, ev):
+        if ev.key() == Qt.Key_Escape:
+            ev.accept()
+            self.cancelled.emit()
+            return
+        super().keyPressEvent(ev)
 
 
 class Viewport(QWidget):
@@ -250,7 +266,7 @@ class Viewport(QWidget):
         # états d'interaction
         self.press = None
         self.drag = None
-        self.cam_op = None
+        self.nav = CameraNavigator(self.renderer, self._ratio, lambda: self.ctl.settings.display.mouse_preset)
         self.mate_first = None
         self.measure_first = None
         self.align_first: dict | None = None
@@ -267,10 +283,13 @@ class Viewport(QWidget):
         self._build_hud()
         self._build_editors()
         self.machining = MachiningMode(self)
+        self._op_selected: tuple[str, str] | None = None  # usinage désigné dans l'arborescence
+        self._hand = False  # curseur « main » : cote ou arête de référence sous le pointeur
         self.machining.changed.connect(self._sync_machining_hud)
+        self.ctl.opSelected.connect(self._on_op_selected)
+        self.ctl.bodySelected.connect(self._on_body_selected)
         self._ready = True
 
-        cam.AddObserver("ModifiedEvent", self._on_camera_modified)
         self.ctl.documentChanged.connect(lambda _p: self.on_document_changed())
         self.ctl.documentReset.connect(lambda: self.on_document_changed(fit=True))
         self.ctl.selectionChanged.connect(self._on_selection)
@@ -364,8 +383,8 @@ class Viewport(QWidget):
         h.moveApplied.connect(self.apply_move)
         h.holeOptions.connect(self._replay_alignment)
         h.edgeOptions.connect(self._replay_alignment)
-        h.shapeChosen.connect(lambda s: self.machining.set_tool_values(shape=s))
-        h.anchorChosen.connect(lambda a: self.machining.set_anchor(a))
+        h.shapeChosen.connect(self._choose_shape)
+        h.measureFrom.connect(lambda border: self.machining.measure_from(border))
         h.machiningApply.connect(lambda: self.machining.apply())
         self.drag_label = QLabel(self)
         self.drag_label.setAttribute(Qt.WA_NativeWindow)
@@ -373,14 +392,16 @@ class Viewport(QWidget):
         self.drag_label.hide()
 
     def _build_editors(self) -> None:
-        self.dim_edit = QLineEdit(self)
+        self.dim_edit = _DimEdit(self)
         self.dim_edit.setAttribute(Qt.WA_NativeWindow)
         self.dim_edit.setFixedWidth(90)
         self.dim_edit.setAlignment(Qt.AlignCenter)
         self.dim_edit.setStyleSheet("border:2px solid #1a56db;border-radius:4px;font-weight:600;background:white;")
         self.dim_edit.hide()
         self.dim_edit.returnPressed.connect(self._commit_dim_edit)
-        self.dim_edit.editingFinished.connect(lambda: self.dim_edit.hide())
+        self.dim_edit.editingFinished.connect(self._cancel_dim_edit)  # après Entrée il n'y a plus rien à annuler
+        self.dim_edit.cancelled.connect(lambda: (self._cancel_dim_edit(), self.vtk.setFocus()))
+        self.dim_edit.textEdited.connect(self._preview_dim_edit)
         self._dim_edit_item: dict | None = None  # cote d'une pièce posée, ou {"edge": …} pour l'usinage en cours
 
     # ================================================================ outils
@@ -396,8 +417,8 @@ class Viewport(QWidget):
         if self.drag is not None:
             self._finish_drag(cancel=True)
         self.press = None
-        self.cam_op = None
-        self.dim_edit.hide()
+        self.nav.reset()
+        self._cancel_dim_edit()
         self._clear_first_click()
         self.align_last = None
         self.hud_node = None
@@ -407,7 +428,10 @@ class Viewport(QWidget):
             self.measure_actor.SetVisibility(False)
         self.tool_label.setText(TOOL_HINTS[tool] if tool == "select" else "")  # sinon la consigne est dans la mini-barre
         self.ctl.status("", 0)
+        self._hand = False
         self.vtk.setCursor(Qt.ArrowCursor if tool in GIZMO_TOOLS else Qt.CrossCursor)
+        if tool in GIZMO_TOOLS and self._op_selected is not None:  # fin d'une modification : les cotes restent affichées
+            self.machining.peek(*self._op_selected)
         if tool == "select":
             self.hud.hide()
         else:
@@ -453,7 +477,7 @@ class Viewport(QWidget):
         self._layout_overlays()
         self.gizmo.update_scale(self.renderer)
         self._update_dim_labels()
-        self.renderer.ResetCameraClippingRange()
+        frame_depth(self.renderer, self.overlay)
         self.renwin.Render()
 
     def _layout_overlays(self) -> None:
@@ -474,7 +498,6 @@ class Viewport(QWidget):
             self.gizmo.active = None
             self.drag_label.hide()
         self.press = None
-        self.cam_op = None
         pending = self.mate_first or self.align_first or self.measure_first
         self._clear_first_click()
         self.dim_edit.hide()
@@ -501,7 +524,7 @@ class Viewport(QWidget):
         self._highlight_selection()
         if self.explode_factor > 0:
             self.scene.set_offsets(self.doc, explosion_offsets(self.doc, self.explode_factor))
-        self._update_section()
+        self._apply_section()
         self._update_gizmo()
         self._update_dims()
         if self.hud_node and self._hud_rel() is None:
@@ -513,7 +536,7 @@ class Viewport(QWidget):
 
     def _highlight_selection(self) -> None:
         """Pendant l'usinage, la pièce garde sa couleur : l'empreinte et ses cotes restent lisibles."""
-        machining = self.tool == "drill" and self.machining.active
+        machining = (self.tool == "drill" and self.machining.active) or self.machining.peeked is not None
         self.scene.set_selection([] if machining else self._block_parts(self.ctl.selection))
 
     def _block_parts(self, ids) -> list[str]:
@@ -532,10 +555,44 @@ class Viewport(QWidget):
             self.scene.set_tessellation(d.linear_deflection, d.angular_deflection)
         self.refresh()
 
+    @crashlog.guarded("Cotes de l'usinage sélectionné")
+    def _on_op_selected(self, part_id: str, op_id: str) -> None:
+        """Usinage choisi dans l'arborescence : ses cotes X et Y s'affichent et restent modifiables."""
+        if self.closed:
+            return
+        self._op_selected = (part_id, op_id) if op_id else None
+        if self.tool in GIZMO_TOOLS:
+            self._cancel_dim_edit()
+            self.machining.peek(part_id, op_id)
+            self._update_gizmo()
+            self._update_dims()
+            self.render()
+
+    def _linked_component(self) -> str | None:
+        """Une empreinte associative suit son composant : ce sont les cotes de celui-ci qui la positionnent."""
+        if self._op_selected is None or self._op_selected[0] not in self.doc.assembly.nodes:
+            return None
+        op = next((o for o in self.doc.assembly.part(self._op_selected[0]).ops if o.id == self._op_selected[1]), None)
+        return op.linked_instance if op is not None and op.linked_instance in self.doc.assembly.nodes else None
+
+    @crashlog.guarded("Sous-élément sélectionné")
+    def _on_body_selected(self, part_id: str, body_id: str) -> None:
+        """Sous-corps choisi dans l'arborescence : lui seul est mis en évidence dans la pièce."""
+        if self.closed:
+            return
+        asm = self.doc.assembly
+        known = body_id and part_id in asm.nodes
+        self.scene.set_focus(part_id if known else None, self.doc.provider.body_faces(asm.part(part_id), body_id) if known else ())
+        self._update_gizmo()
+        self.render()
+
     @crashlog.guarded("Sélection")
     def _on_selection(self, ids: list) -> None:
         if self.closed:
             return
+        self._op_selected = None
+        self.scene.set_focus(None)
+        self.machining.unpeek()
         self._highlight_selection()
         self._update_gizmo()
         self._update_dims()
@@ -547,16 +604,6 @@ class Viewport(QWidget):
         self.render()
 
     @crashlog.guarded("Synchronisation de la caméra")
-    def _on_camera_modified(self, *_):
-        if not getattr(self, "_in_cam_update", False):
-            self._in_cam_update = True
-            try:
-                self.cube.sync(self.renderer.GetActiveCamera())
-                self.gizmo.update_scale(self.renderer)
-                self._update_dim_labels()
-            finally:
-                self._in_cam_update = False
-
     # ================================================================ caméra
     def view(self, name: str) -> None:
         d, up, label, _k = STANDARD_VIEWS[name]
@@ -605,40 +652,6 @@ class Viewport(QWidget):
         cam = self.renderer.GetActiveCamera()
         return {"position": cam.GetPosition(), "focal": cam.GetFocalPoint(), "up": cam.GetViewUp(),
                 "parallel": bool(cam.GetParallelProjection()), "scale": cam.GetParallelScale(), "angle": cam.GetViewAngle()}
-
-    def _orbit(self, dx: float, dy: float) -> None:
-        cam = self.renderer.GetActiveCamera()
-        cam.Azimuth(-dx * 0.35)
-        cam.Elevation(dy * 0.35)
-        cam.OrthogonalizeViewUp()
-
-    def _pan(self, dx: float, dy: float) -> None:
-        cam = self.renderer.GetActiveCamera()
-        wpp = world_per_pixel(self.renderer, cam.GetFocalPoint()) * self._ratio()
-        up = tf.normalize(cam.GetViewUp())
-        d = tf.normalize(cam.GetDirectionOfProjection())
-        right = tf.cross(d, up)
-        move = tf.add(tf.scale(right, -dx * wpp), tf.scale(up, dy * wpp))
-        cam.SetFocalPoint(*tf.add(cam.GetFocalPoint(), move))
-        cam.SetPosition(*tf.add(cam.GetPosition(), move))
-
-    def _zoom_at(self, x: float, y: float, factor: float) -> None:
-        cam = self.renderer.GetActiveCamera()
-        before = self._focal_plane_point(x, y)
-        if cam.GetParallelProjection():
-            cam.SetParallelScale(max(1e-3, cam.GetParallelScale() / factor))
-        else:
-            cam.Dolly(factor)
-        after = self._focal_plane_point(x, y)
-        if before is not None and after is not None:
-            shift = tf.sub(before, after)
-            cam.SetFocalPoint(*tf.add(cam.GetFocalPoint(), shift))
-            cam.SetPosition(*tf.add(cam.GetPosition(), shift))
-
-    def _focal_plane_point(self, x: float, y: float):
-        cam = self.renderer.GetActiveCamera()
-        o, d = display_ray(self.renderer, x, y)
-        return ray_plane(o, d, cam.GetFocalPoint(), tf.normalize(cam.GetDirectionOfProjection()))
 
     # ================================================================ conversions
     def _ratio(self) -> float:
@@ -718,65 +731,65 @@ class Viewport(QWidget):
 
     # ================================================================ événements souris
     def on_press(self, ev) -> None:
-        self.vtk.setFocus()
-        if self.drag is not None or (self.press is not None and self.press["moved"] and ev.buttons() != ev.button()):
-            return  # second bouton pendant un glissement : le geste en cours continue
-        pos = ev.position()
-        button, mods = ev.button(), ev.modifiers()
-        self.press = {"pos": pos, "last": pos, "button": button, "mods": mods, "moved": False}
-        self.cam_op = None
-        x, y = self._display(pos)
-        if button == Qt.LeftButton:
-            cube = self.cube.hit(x, y)
-            if cube is not None:
-                self.press["cube"] = cube
+        """Les gestes de caméra passent en premier : ni sélection 3D, ni minuteur, ni seuil avant le premier mouvement."""
+        if self.drag is not None:
+            return  # second bouton pendant un glissement du Gizmo : le geste en cours continue
+        pos, button, buttons, mods = ev.position(), ev.button(), ev.buttons() | ev.button(), ev.modifiers()
+        self._hover_timer.stop()
+        if button != Qt.LeftButton or self.nav.engaged or buttons != button:
+            if self.nav.press(buttons, pos, mods):
+                self.press = None if self.nav.chord else {"pos": pos, "button": button, "mods": mods, "moved": False}
+                self.vtk.setFocus()
                 return
-            if self.tool in GIZMO_TOOLS:
-                item = self._dim_item_at(x, y)
-                if item is not None:
-                    self.press["dim"] = item
-                    return
-                handle = self.gizmo.hit(self.overlay, x, y)
-                if handle is not None:
-                    self._start_drag(handle, x, y)
-                    return
-            elif self.tool == "drill" and self.machining.active:
-                edge = self.machining.label_at(x, y)
-                if edge is not None:
-                    self.press["edge"] = edge
-                    return
-                if self.machining.footprint_contains(x, y):
-                    self.press["footprint"] = True  # empreinte déjà posée : on peut la faire glisser
-                    return
-        elif button == Qt.RightButton and self.tool in GIZMO_TOOLS:
-            self.press["dim_menu"] = self._dim_item_at(x, y)
-        profile = self.ctl.settings.display.mouse_preset
-        background = profile == "classic" and button == Qt.LeftButton and self.pick(pos) is None
-        self.cam_op = camera_action(profile, button, mods, background)
+        if self.press is not None and buttons != button:
+            return  # un seul clic à la fois
+        self.vtk.setFocus()
+        self.press = {"pos": pos, "button": button, "mods": mods, "moved": False}
+        if button != Qt.LeftButton:
+            return
+        x, y = self._display(pos)
+        cube = self.cube.hit(x, y)
+        if cube is not None:
+            self.press["cube"] = cube
+            return
+        if self.machining.shown is not None:  # cotes et arêtes de l'usinage : au-dessus de tout le reste
+            edge = self.machining.label_at(x, y)
+            reference = None if edge is not None else self.machining.edge_at(x, y)
+            if edge is not None or reference is not None:
+                self.press["edge" if edge is not None else "reference"] = edge or reference
+                return
+        if self.tool in GIZMO_TOOLS:
+            item = self._dim_item_at(x, y)
+            if item is not None:
+                self.press["dim"] = item
+                return
+        if self.tool in GIZMO_TOOLS:
+            handle = self.gizmo.hit(self.overlay, x, y)
+            if handle is not None:
+                self._start_drag(handle, x, y)
+                return
+        elif self.tool == "drill" and self.machining.active:
+            if self.machining.footprint_contains(x, y):
+                self.press["footprint"] = True  # empreinte déjà posée : on peut la faire glisser
+                return
+        if self.ctl.settings.display.mouse_preset == "classic" and self.pick(pos) is None:
+            self.nav.press(buttons, pos, mods, background=True)
 
     def on_move(self, ev) -> None:
-        pos = ev.position()
-        if (self.drag is not None or self.press is not None) and ev.buttons() == Qt.NoButton:
+        pos, buttons = ev.position(), ev.buttons()
+        if buttons == Qt.NoButton and (self.drag is not None or self.press is not None or self.nav.engaged):
             self._release_lost()  # bouton relâché hors de la fenêtre (menu, boîte de dialogue)
         if self.drag is not None:
             self._update_drag(*self._display(pos))
             return
-        if self.press is not None:
-            if is_drag(self.press["pos"], pos):
-                self.press["moved"] = True
-            if not self.press["moved"]:
-                return
-            if self.press.get("footprint"):
-                self.machining.follow(*self._display(pos), free=bool(self._mods() & Qt.AltModifier))
-            elif self.cam_op:
-                last = self.press["last"]
-                dx, dy = pos.x() - last.x(), pos.y() - last.y()
-                if self.cam_op == "orbit":
-                    self._orbit(dx, dy)
-                else:
-                    self._pan(dx, dy)
-                self.press["last"] = pos
+        if self.nav.engaged:
+            if self.nav.move(buttons, pos):
                 self.render()
+            return
+        if self.press is not None:
+            self.press["moved"] = self.press["moved"] or is_drag(self.press["pos"], pos)
+            if self.press["moved"] and self.press.get("footprint"):
+                self.machining.follow(*self._display(pos), free=bool(self._mods() & Qt.AltModifier))
             return
         self._hover_pos = pos
         if not self._hover_timer.isActive():
@@ -786,7 +799,7 @@ class Viewport(QWidget):
         if self.drag is not None:
             self._finish_drag()
         self.press = None
-        self.cam_op = None
+        self.nav.reset()
 
     def on_release(self, ev) -> None:
         if self.drag is not None:
@@ -795,31 +808,46 @@ class Viewport(QWidget):
                 self._finish_drag()
             return
         press = self.press
-        if press is None or ev.button() != press["button"]:
+        if self.nav.engaged:
+            result = self.nav.release(ev.buttons(), ev.modifiers())
+            if result is None:
+                self.press = None
+                return
+            if result == "gesture" or press is None:  # orbite ou panoramique : jamais de clic ni de menu
+                self.press = None
+                return
+        elif press is None or ev.button() != press["button"]:
             return
         self.press = None
-        self.cam_op = None
-        if press["moved"]:  # orbite, panoramique ou glissement : jamais de clic ni de menu
+        if press["moved"]:
             return
+        self._click(press)
+
+    def _click(self, press: dict) -> None:
+        """Clic bref (≤ 4 px) : seul endroit où la sélection 3D est consultée."""
         pos = press["pos"]
         x, y = self._display(pos)
+        if press["button"] == Qt.RightButton:
+            item = self._dim_item_at(x, y) if self.tool in GIZMO_TOOLS else None
+            if item is not None and "item" in item:
+                self.dim_context_menu(item, self.vtk.mapToGlobal(pos.toPoint()))
+            else:
+                self._right_click(pos)
+            return
+        if press["button"] != Qt.LeftButton or press.get("footprint"):
+            return
         if press.get("cube") is not None:
             if self.cube.hit(x, y) == press["cube"]:
                 self.apply_cube_hit(press["cube"])
             return
         if press.get("dim") is not None:
-            self._open_dim_editor(press["dim"])
+            self._open_value_editor(press["dim"], pos)
             return
         if press.get("edge") is not None:
-            self._open_edge_editor(press["edge"])
+            self._open_edge_editor(press["edge"], pos)
             return
-        if press.get("dim_menu") is not None:
-            self.dim_context_menu(press["dim_menu"], self.vtk.mapToGlobal(pos.toPoint()))
-            return
-        if press["button"] == Qt.RightButton:
-            self._right_click(pos)
-            return
-        if press["button"] != Qt.LeftButton or press.get("footprint"):
+        if press.get("reference") is not None:
+            self.machining.choose_edge(press["reference"])
             return
         hit = self.pick(pos)
         if self.tool == "mate":
@@ -838,7 +866,8 @@ class Viewport(QWidget):
                 if not add:
                     self.ctl.select([])
                 return
-            self.ctl.select([self._target(hit["part_id"])], add=add)
+            detail = self._op_selected is not None or self.scene.focus is not None
+            self.ctl.select([self._target(hit["part_id"])], add=add, again=detail and not add)
             if hit["face"] >= 0:
                 self._pick_face(hit["part_id"], hit["face"])
 
@@ -887,7 +916,7 @@ class Viewport(QWidget):
         """Le pointeur quitte la vue : plus de survol ni de marqueur résiduel."""
         self._hover_timer.stop()
         self._hover_pos = None
-        if self.press is not None or self.drag is not None:
+        if self.press is not None or self.drag is not None or self.nav.engaged:
             return
         changed = self.cube.set_hover(None) | self.scene.set_hover(None) | self.gizmo.set_hover(None)
         if self.marker.GetVisibility():
@@ -901,13 +930,32 @@ class Viewport(QWidget):
         if self.ctl.settings.display.invert_zoom:
             steps = -steps
         x, y = self._display(ev.position())
-        self._zoom_at(x, y, 1.18 ** steps)
+        self.nav.zoom_at(x, y, 1.18 ** steps)
         self.render()
+
+    def _hover_machining(self, x: float, y: float) -> bool:
+        """Cotes et arêtes de référence cliquables : main sous le pointeur, arête mise en évidence. Vrai si l'une est visée."""
+        m = self.machining
+        if m.shown is None:
+            return False
+        label = m.label_at(x, y)
+        edge = None if label is not None else m.edge_at(x, y)
+        changed = m.set_hover(edge)
+        over = label is not None or edge is not None
+        if over != self._hand:
+            self._hand = over
+            self.vtk.setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor if self.tool in GIZMO_TOOLS else Qt.CrossCursor)
+        if over:
+            self.vtk.setToolTip("Cliquez pour saisir la cote (mm)" if label is not None
+                                else f"Mesurer depuis l'arête : {EDGE_NAMES[edge].lower()}")
+        elif changed:
+            self.render()
+        return over
 
     @crashlog.guarded("Survol de la vue 3D")
     def _do_hover(self) -> None:
         pos = self._hover_pos
-        if pos is None or self.press is not None or self.drag is not None or self.closed:
+        if pos is None or self.press is not None or self.drag is not None or self.nav.engaged or self.closed:
             return
         x, y = self._display(pos)
         cube = self.cube.hit(x, y)
@@ -917,6 +965,10 @@ class Viewport(QWidget):
             changed |= self.scene.set_hover(None)
             if changed:
                 self.render()
+            return
+        if self._hover_machining(x, y):
+            changed |= self.scene.set_hover(None)
+            self.render()
             return
         if self.tool == "drill" and self.machining.active:
             changed |= self.scene.set_hover(None)
@@ -1145,11 +1197,17 @@ class Viewport(QWidget):
             m.session.placed = True
             m.update()
 
+    def _choose_shape(self, shape: str) -> None:
+        m = self.machining
+        m.set_tool_values(shape=shape)
+        if shape == "profile" and not (m.session.spec if m.session is not None else m.spec).profile:
+            m.open_creator()
+
     def _sync_machining_hud(self) -> None:
         m = self.machining
         if self.tool != "drill":
             return
-        self.hud.sync_machining(m.spec.shape if m.session is None else m.session.spec.shape, m.anchor, m.ready)
+        self.hud.sync_machining(m.spec.shape if m.session is None else m.session.spec.shape, m.measured, m.ready)
         self.hud.machining_apply.setText("Appliquer" if m.session is not None and m.session.op_id else "Valider")
         errors = m.errors()
         if m.session is None:
@@ -1165,10 +1223,11 @@ class Viewport(QWidget):
             self.hud.show()
             self.hud.place()
 
-    def _open_edge_editor(self, edge: str) -> None:
+    def _open_edge_editor(self, edge: str, pos=None) -> None:
         p = self.machining._label_points.get(edge)
         if p is not None:
-            self._open_value_editor({"edge": edge, "mid": p, "value": self.machining.edge_value(edge)})
+            self._open_value_editor({"edge": edge, "mid": p, "value": self.machining.edge_value(edge),
+                                     "state": self.machining.position_state()}, pos)
 
     # ================================================================ aimant 2 clics
     def _mate_click(self, hit) -> None:
@@ -1285,7 +1344,7 @@ class Viewport(QWidget):
         return geo.bounds_center(b) if b else None
 
     def _update_gizmo(self) -> None:
-        center = self._selection_center() if self.tool in GIZMO_TOOLS else None
+        center = self._selection_center() if self.tool in GIZMO_TOOLS and self.machining.peeked is None else None
         self.gizmo.show(center)
         self.gizmo.update_scale(self.renderer)
 
@@ -1428,7 +1487,8 @@ class Viewport(QWidget):
             self.overlay.RemoveActor2D(it["actor"])
         self.dim_items = []
         self.dim_actor.SetVisibility(False)
-        sel = self.ctl.selection
+        linked = self._linked_component()
+        sel = [linked] if linked else self.ctl.selection
         if self.tool not in (*GIZMO_TOOLS, "mate") or len(sel) != 1 or sel[0] not in self.doc.assembly.nodes:
             return
         node = self.doc.assembly.node(sel[0])
@@ -1478,38 +1538,59 @@ class Viewport(QWidget):
         self.machining.update_labels()
 
     def _dim_item_at(self, x: float, y: float):
-        for it in self.dim_items:
-            bb = [0.0, 0.0, 0.0, 0.0]
-            it["actor"].GetBoundingBox(self.overlay, bb)
-            if bb[0] - 3 <= x <= bb[1] + 3 and bb[2] - 3 <= y <= bb[3] + 3:
-                return it
-        return None
+        return next((it for it in self.dim_items if text_hit(it["actor"], self.overlay, x, y)), None)
 
     def _open_dim_editor(self, item) -> None:
         self._open_value_editor(item)
 
-    def _open_value_editor(self, item) -> None:
+    def _open_value_editor(self, item, pos=None) -> None:
+        """Petit champ flottant sous le curseur (à défaut, sur la cote) : valeur en mm, Entrée pour valider."""
         self._dim_edit_item = item
-        d = world_to_display(self.renderer, item["mid"])
-        qp = self._qt_point((d[0], d[1]))
+        if pos is not None:
+            qp = self.mapFromGlobal(self.vtk.mapToGlobal(pos.toPoint()))
+        else:
+            d = world_to_display(self.renderer, item["mid"])
+            qp = self._qt_point((d[0], d[1]))
         self.dim_edit.setText(f"{item['value']:.2f}")
-        self.dim_edit.move(qp.x() - 45, qp.y() - 12)
+        self.dim_edit.move(max(2, min(qp.x() - 45, self.width() - 92)), max(2, qp.y() - 12))
         self.dim_edit.show()
         self.dim_edit.raise_()
         self.dim_edit.setFocus()
         self.dim_edit.selectAll()
 
-    def _commit_dim_edit(self) -> None:
-        item = self._dim_edit_item
-        self._dim_edit_item = None
-        self.dim_edit.hide()
-        if item is None:
-            return
+    def _dim_edit_value(self) -> float | None:
         try:
             value = float(self.dim_edit.text().replace(",", ".").replace("mm", "").strip())
         except ValueError:
+            return None
+        return value if abs(value) < 1e6 else None
+
+    @crashlog.guarded("Aperçu de la cote")
+    def _preview_dim_edit(self, _text: str) -> None:
+        """L'empreinte suit la valeur en cours de frappe ; rien n'est enregistré avant Entrée."""
+        item, value = self._dim_edit_item, self._dim_edit_value()
+        if item is not None and "edge" in item and value is not None:
+            self.machining.preview_edge_distance(item["edge"], value)
+
+    @crashlog.guarded("Annulation de la cote")
+    def _cancel_dim_edit(self) -> None:
+        """Échap ou clic ailleurs : la position d'avant la frappe est rétablie."""
+        item, self._dim_edit_item = self._dim_edit_item, None
+        self.dim_edit.hide()
+        if item is not None and "edge" in item:
+            self.machining.restore_position(item["state"])
+
+    @crashlog.guarded("Saisie de la cote")
+    def _commit_dim_edit(self) -> None:
+        item, value = self._dim_edit_item, self._dim_edit_value()
+        if item is None:
+            return
+        if value is None:
+            self._cancel_dim_edit()
             self.ctl.status("Valeur de cote invalide", 3000)
             return
+        self._dim_edit_item = None
+        self.dim_edit.hide()
         self.vtk.setFocus()
         if "edge" in item:
             self.machining.set_edge_distance(item["edge"], value)
@@ -1606,13 +1687,15 @@ class Viewport(QWidget):
 
     @crashlog.guarded("Plan de coupe")
     def _update_section(self, *_):
-        if self.closed:
-            return
+        if not self.closed:
+            self._apply_section()
+            self.render()
+
+    def _apply_section(self) -> None:
         on = self.section_check.isChecked()
         if not on:
             self.scene.set_section(False)
             self.section_value.setText("")
-            self.renwin.Render()
             return
         b = self.scene.visible_bounds() or (-50, 50, -50, 50, -50, 50)
         k = self.section_axis.currentIndex()
@@ -1624,7 +1707,6 @@ class Viewport(QWidget):
         normal[k] = 1.0 if self.section_flip.isChecked() else -1.0
         self.scene.set_section(True, tuple(origin), tuple(normal))
         self.section_value.setText(f"{'XYZ'[k]} = {v:.1f}")
-        self.renwin.Render()
 
     @crashlog.guarded("Vue éclatée")
     def _update_explode(self, value: int) -> None:
@@ -1649,7 +1731,7 @@ class Viewport(QWidget):
         from vtkmodules.vtkIOImage import vtkPNGWriter
         from vtkmodules.vtkRenderingCore import vtkWindowToImageFilter
 
-        self.renwin.Render()
+        self.render()
         w2i = vtkWindowToImageFilter()
         w2i.SetInput(self.renwin)
         w2i.ReadFrontBufferOff()

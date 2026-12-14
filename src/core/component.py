@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import transform as tf
+from .bodies import SubBody
 from .materials import DEFAULT_COLOR, RGBA, normalize_rgba
 
 SCHEMA_VERSION = 1
@@ -65,14 +66,14 @@ class Anchor:
 class CutoutFeature:
     """Élément 2D d'une empreinte dans le plan de découpe (coordonnées x, y en mm)."""
 
-    shape: str = "rect"  # "rect" | "circle" | "obround" | "polygon"
+    shape: str = "rect"  # "rect" | "circle" | "obround" | "polygon" | "path" (segments et arcs)
     x: float = 0.0
     y: float = 0.0
     width: float = 10.0
     height: float = 10.0
     diameter: float = 10.0
     corner_radius: float = 0.0
-    points: list[tuple[float, float]] = field(default_factory=list)
+    points: list[tuple[float, ...]] = field(default_factory=list)  # (x, y), ou (x, y, bombement) pour "path"
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"shape": self.shape, "x": self.x, "y": self.y}
@@ -80,7 +81,7 @@ class CutoutFeature:
             d.update(width=self.width, height=self.height, corner_radius=self.corner_radius)
         elif self.shape == "circle":
             d.update(diameter=self.diameter)
-        elif self.shape == "polygon":
+        elif self.shape in ("polygon", "path"):
             d.update(points=[list(p) for p in self.points])
         return d
 
@@ -102,6 +103,8 @@ class CutoutFeature:
             return f"Ø{self.diameter:g}"
         if self.shape in ("rect", "obround"):
             return f"{self.width:g}×{self.height:g}"
+        if self.shape == "path":
+            return f"contour {len(self.points)} segments"
         return f"polygone {len(self.points)} pts"
 
 
@@ -186,6 +189,7 @@ class ComponentDefinition:
     modified: str = field(default_factory=now_iso)
     source_file: str = ""
     tags: list[str] = field(default_factory=list)
+    bodies: list[SubBody] = field(default_factory=list)  # arborescence interne d'un STEP composé
 
     @property
     def dimensions(self) -> tf.Vec:
@@ -214,6 +218,7 @@ class ComponentDefinition:
                 "faces": {str(k): list(v) for k, v in sorted(self.face_colors.items())},
             },
             "anchors": [a.to_dict() for a in self.anchors],
+            "bodies": [b.to_dict() for b in self.bodies],
             "cutout": self.cutout.to_dict() if self.cutout else None,
             "keepout": self.keepout.to_dict() if self.keepout else None,
             "bbox_mm": list(self.bbox),
@@ -253,6 +258,7 @@ class ComponentDefinition:
             modified=data.get("modified", now_iso()),
             source_file=data.get("source_file", ""),
             tags=list(data.get("tags", [])),
+            bodies=[SubBody.from_dict(b) for b in data.get("bodies") or []],
         )
 
     def copy(self) -> "ComponentDefinition":

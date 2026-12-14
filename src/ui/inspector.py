@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import bodies as bd
 from ..core import commands as C
 from ..core import crashlog
 from ..core import geometry as geo
@@ -34,7 +35,7 @@ from ..core import transform as tf
 from ..core.analysis import format_mass
 from ..core.assembly import Group, Part
 from ..core.constraints import MateRelation, SupportRelation
-from ..core.fasteners import SIZES, fastener_types, lengths_for, type_family
+from ..core.fasteners import SIZES, din_rail_types, fastener_types, lengths_for, type_family
 from ..core.materials import all_materials, rgba_to_hex
 from .icons import icon
 from .numeric import NumberSpin
@@ -125,6 +126,7 @@ class Inspector(QWidget):
             self.scrolls[name] = sa
             self.stack.addWidget(sa)
         self.current_op: tuple[str, str] | None = None
+        self.current_body: tuple[str, str] | None = None  # sous-élément d'un composant STEP
         self.machining: QWidget | None = None  # panneau de l'atelier, affiché tant que l'outil est actif
         # Reconstruction différée : une page ne doit jamais être détruite pendant qu'un de ses propres champs est en
         # train d'émettre le signal qui a provoqué le changement (plantage natif de Qt).
@@ -136,6 +138,7 @@ class Inspector(QWidget):
         self.ctl.documentChanged.connect(lambda _p: self.schedule_refresh())
         self.ctl.documentReset.connect(self.schedule_refresh)
         self.ctl.opSelected.connect(self._on_op)
+        self.ctl.bodySelected.connect(self._on_body)
         self.ctl.libraryChanged.connect(lambda _c: self.schedule_refresh())
         self.refresh()
 
@@ -148,11 +151,15 @@ class Inspector(QWidget):
         self._timer.start()
 
     def _on_selection(self) -> None:
-        self.current_op = None
+        self.current_op = self.current_body = None
         self.schedule_refresh()
 
     def _on_op(self, part_id: str, op_id: str) -> None:
-        self.current_op = (part_id, op_id)
+        self.current_op = (part_id, op_id) if op_id else None
+        self.schedule_refresh()
+
+    def _on_body(self, part_id: str, body_id: str) -> None:
+        self.current_body = (part_id, body_id) if body_id else None
         self.schedule_refresh()
 
     def set_machining_panel(self, panel: QWidget) -> None:
@@ -184,6 +191,13 @@ class Inspector(QWidget):
                 self._show("op", self._build_op(part, op))
                 return
             self.current_op = None
+        if self.current_body and self.current_body[0] in asm.nodes and len(sel) <= 1:
+            part = asm.part(self.current_body[0])
+            body = next((b for b in self.doc.provider.bodies(part) if b.id == self.current_body[1]), None)
+            if body is not None:
+                self._show("op", self._build_body(part, body))
+                return
+            self.current_body = None
         if not sel:
             self._show("project", self._build_project())
         elif len(sel) > 1:
@@ -394,10 +408,16 @@ class Inspector(QWidget):
                 _on_commit(s, lambda val, k=key: change(**{k: val}))
                 f.addRow(label, s)
         elif gen == "din_rail":
+            kind = QComboBox()
+            for code, label in din_rail_types().items():
+                kind.addItem(label, code)
+            kind.setCurrentIndex(max(0, kind.findData(p.get("profile", "TH35-7.5"))))
+            kind.currentIndexChanged.connect(lambda _i: change(profile=kind.currentData()))
+            f.addRow("Profil", kind)
             s = _spin(float(p.get("length", 200.0)), 10, 3000)
             _on_commit(s, lambda val: change(length=val))
             f.addRow("Longueur", s)
-            sl = QCheckBox("Rail perforé (lumières 5,2 × 15)")
+            sl = QCheckBox("Rail perforé (lumières 6,2 × 18)")
             sl.setChecked(bool(p.get("slotted", True)))
             sl.toggled.connect(lambda on: change(slotted=on))
             f.addRow("", sl)
@@ -693,7 +713,61 @@ class Inspector(QWidget):
         v.addStretch(1)
         return w
 
+    # ---------------------------------------------------------------- sous-élément d'un composant STEP
+    def _build_body(self, part: Part, body: bd.SubBody) -> QWidget:
+        w, v = self._page()
+        v.addWidget(_label(body.name, "title"))
+        v.addWidget(_label(f"{bd.KINDS.get(body.kind, 'Corps')} de : {part.name}", "hint"))
+        bodies = self.doc.provider.bodies(part)
+        leaves = bd.leaves(bodies, body.id)
+        shape = self.doc.provider.body_shape(part, body.id)
+        size = geo.bounds_size(geo.precise_bounds(shape))
+        g = QGroupBox("Sous-élément")
+        f = QFormLayout(g)
+        f.addRow("Encombrement", QLabel(f"{size[0]:.2f} × {size[1]:.2f} × {size[2]:.2f} mm"))
+        if any(b.kind == "solid" for b in leaves):
+            f.addRow("Volume", QLabel(f"{geo.volume_and_centroid(shape)[0] / 1000.0:.3f} cm³"))
+        f.addRow("Contenu", QLabel(f"{len(leaves)} corps, {sum(len(b.faces) for b in leaves)} faces"))
+        on = QCheckBox("Affiché dans cet assemblage")
+        on.setChecked(all(part.body_visibility.get(b.id, b.visible) for b in leaves))
+        on.toggled.connect(lambda state: self._page_alive(part.id) and self.ctl.run(C.SetBodiesVisible(part.id, [body.id], state)))
+        f.addRow("", on)
+        v.addWidget(g)
+        if part.source.kind == "library":
+            b = QPushButton("Éditer le modèle maître dans la bibliothèque")
+            b.setIcon(icon("library"))
+            b.setToolTip("Supprimer, recolorer ou choisir les sous-pièces de l'empreinte, pour toutes les instances")
+            b.clicked.connect(lambda: self.editMasterRequested.emit(part.source.component_uuid))
+            v.addWidget(b)
+        v.addStretch(1)
+        return w
+
     # ---------------------------------------------------------------- opération d'usinage
+    def _reference_box(self, part: Part, op) -> QGroupBox:
+        """Point coté d'un usinage sélectionné ; les valeurs se modifient directement dans la vue 3D."""
+        g = QGroupBox("Cotes aux arêtes")
+        v = QVBoxLayout(g)
+        if op.linked_instance:
+            src = self.doc.assembly.nodes.get(op.linked_instance)
+            v.addWidget(_label(f"Cette empreinte suit « {src.name if src else '?'} » : modifiez les cotes de ce composant dans la vue 3D."))
+            return g
+        border = bool(op.params.get("from_border"))
+        anchor = tuple(op.params.get("anchor") or (0, 0))
+        for text, ic, value, on in (("Centre de la découpe", "ref_center", False, not border and anchor == (0, 0)),
+                                    ("Bord extérieur de la découpe", "ref_border", True, border)):
+            b = QToolButton()
+            b.setText(text)
+            b.setIcon(icon(ic))
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            b.setCheckable(True)
+            b.setChecked(on)
+            b.setObjectName("choice")
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.clicked.connect(lambda _c=False, val=value: self.machining is not None and self.machining.mode.measure_from(val))
+            v.addWidget(b)
+        v.addWidget(_label("Dans la vue 3D : cliquez une cote pour saisir sa valeur, ou une arête (Gauche, Droite, Haut, Bas) pour mesurer depuis elle.", "hint"))
+        return g
+
     def _build_op(self, part: Part, op) -> QWidget:
         w, v = self._page()
         v.addWidget(_label(op.describe(), "title"))
@@ -705,6 +779,7 @@ class Inspector(QWidget):
         b.setVisible(not op.linked_instance)
         b.clicked.connect(lambda: self.editOpRequested.emit(part.id, op.id))
         v.addWidget(b)
+        v.addWidget(self._reference_box(part, op))
         g = QGroupBox("Définition géométrique")
         g.setToolTip("Repère local de la pièce : l'usinage ne dépend d'aucun numéro de face")
         f = QFormLayout(g)

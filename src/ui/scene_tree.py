@@ -1,4 +1,5 @@
-"""Arborescence d'assemblage : groupes rigides, visibilité, visserie regroupée, historique d'usinage."""
+"""Arborescence d'assemblage : groupes rigides, visibilité, visserie regroupée, sous-éléments des composants STEP,
+historique d'usinage."""
 from __future__ import annotations
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import bodies as bd
 from ..core import commands as C
 from ..core import crashlog
 from ..core.assembly import Group, Part
@@ -21,7 +23,8 @@ from .icons import icon
 
 ROLE_ID = Qt.UserRole
 ROLE_KIND = Qt.UserRole + 1
-ROLE_OP = Qt.UserRole + 2
+ROLE_OP = Qt.UserRole + 2  # usinage, ou sous-corps d'un composant composé
+BODY_ICONS = {"assembly": "body_assembly", "part": "body_part", "solid": "body_solid", "surface": "body_surface"}
 FASTENER_FOLDER = "__fasteners__"
 
 
@@ -52,6 +55,7 @@ class _Tree(QTreeWidget):
 class SceneTree(QWidget):
     contextMenuRequested = Signal(QPoint)
     opContextMenuRequested = Signal(str, str, QPoint)
+    bodyContextMenuRequested = Signal(str, str, QPoint)  # pièce, sous-corps (vide : le dossier « Sous-éléments »)
 
     def __init__(self, controller, parent=None):
         super().__init__(parent)
@@ -93,9 +97,12 @@ class SceneTree(QWidget):
         self._updating = False
         self._selecting = False
         self._collapsed: set[str] = set()
+        self._opened: set[str] = set()  # dossiers « Sous-éléments » dépliés (repliés au départ)
+        self._sub: dict[tuple[str, str, str], QTreeWidgetItem] = {}
+        self._current: tuple[str, str, str] | None = None  # usinage ou sous-corps désigné : (genre, pièce, identifiant)
         self.ctl.documentChanged.connect(lambda _p: self.rebuild())
         self.ctl.documentReset.connect(self.rebuild)
-        self.ctl.selectionChanged.connect(self._sync_selection)
+        self.ctl.selectionChanged.connect(self._on_external_selection)
         self.ctl.libraryChanged.connect(lambda _c: self.rebuild())
         self.rebuild()
 
@@ -111,7 +118,7 @@ class SceneTree(QWidget):
         try:
             scroll = self.tree.verticalScrollBar().value()
             self.tree.clear()
-            self._items = {}
+            self._items, self._sub = {}, {}
             asm = self.ctl.document.assembly
             prov = self.ctl.document.provider
             folder = None
@@ -176,7 +183,7 @@ class SceneTree(QWidget):
         item.setFlags(flags)
         item.setCheckState(0, Qt.Checked if node.visible else Qt.Unchecked)
         if node.constraint is not None:
-            item.setIcon(1, icon("magnet", "#1a56db"))
+            item.setIcon(1, icon("magnet"))
             item.setToolTip(1, node.constraint.describe())
         parent_item.addChild(item)
         self._items[nid] = item
@@ -184,10 +191,11 @@ class SceneTree(QWidget):
             for cid in node.children:
                 self._add_node(cid, item)
             item.setExpanded(nid not in self._collapsed)
-        elif node.ops:
+        else:
+            self._add_bodies(node, item)
             for op in node.ops:
                 sub = QTreeWidgetItem([op.describe(), ""])
-                sub.setIcon(0, icon("op_hole" if op.kind == "hole" else "op_cutout", "#475569" if op.enabled else "#b0b7c3"))
+                sub.setIcon(0, icon("op_hole" if op.kind == "hole" else "op_cutout", None if op.enabled else "#b0b7c3"))
                 sub.setData(0, ROLE_KIND, "op")
                 sub.setData(0, ROLE_ID, nid)
                 sub.setData(0, ROLE_OP, op.id)
@@ -195,17 +203,77 @@ class SceneTree(QWidget):
                 if not op.enabled:
                     sub.setForeground(0, Qt.gray)
                 if op.linked_instance:
-                    sub.setIcon(1, icon("link", "#64748b"))
+                    sub.setIcon(1, icon("link"))
                     sub.setToolTip(1, "Empreinte associative : suit la position du composant")
                 item.addChild(sub)
+                self._sub[("op", nid, op.id)] = sub
             item.setExpanded(nid not in self._collapsed)
 
+    # ---------------------------------------------------------------- sous-éléments d'un composant composé
+    def _add_bodies(self, node: Part, item) -> None:
+        """Dossier « Sous-éléments », absent si la pièce est figée en bloc. Son contenu n'est créé qu'à l'ouverture : un
+        sous-ensemble fournisseur peut compter des centaines de corps."""
+        bodies = [] if node.block else self.ctl.document.provider.bodies(node)
+        if not bodies:
+            return
+        hidden = sum(1 for b in bd.leaves(bodies) if not node.body_visibility.get(b.id, b.visible))
+        folder = QTreeWidgetItem([f"Sous-éléments ({len(bd.leaves(bodies))})" + (f" — {hidden} masqué(s)" if hidden else ""), ""])
+        folder.setIcon(0, icon("body_assembly"))
+        folder.setData(0, ROLE_KIND, "bodies")
+        folder.setData(0, ROLE_ID, node.id)
+        folder.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        folder.setToolTip(0, "Pièces et solides du fichier STEP d'origine. Clic droit sur la pièce : « Figer en bloc »")
+        folder.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
+        item.addChild(folder)
+        if node.id in self._opened:
+            self._fill_bodies(folder)
+            folder.setExpanded(True)
+
+    def _fill_bodies(self, folder) -> None:
+        part = self.ctl.document.assembly.part(folder.data(0, ROLE_ID))
+        bodies = self.ctl.document.provider.bodies(part)
+
+        def add(body: bd.SubBody, parent) -> None:
+            sub = QTreeWidgetItem([body.name, ""])
+            sub.setIcon(0, icon(BODY_ICONS.get(body.kind, "body_solid")))
+            sub.setData(0, ROLE_KIND, "body")
+            sub.setData(0, ROLE_ID, part.id)
+            sub.setData(0, ROLE_OP, body.id)
+            sub.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
+            shown = [part.body_visibility.get(b.id, b.visible) for b in bd.leaves(bodies, body.id)]
+            sub.setCheckState(0, Qt.Checked if all(shown) else Qt.PartiallyChecked if any(shown) else Qt.Unchecked)
+            sub.setToolTip(0, f"{bd.KINDS.get(body.kind, 'Corps')} : {body.name}")
+            parent.addChild(sub)
+            self._sub[("body", part.id, body.id)] = sub
+            for child in bd.children(bodies, body.id):
+                add(child, sub)
+            if not body.is_leaf:
+                sub.setExpanded(f"{part.id}/{body.id}" not in self._collapsed)
+
+        updating, self._updating = self._updating, True
+        try:
+            for body in bd.children(bodies, None):
+                add(body, folder)
+        finally:
+            self._updating = updating
+
+    @crashlog.guarded("Dépliage de l'arborescence")
     def _expanded_state(self, item, expanded: bool) -> None:
         if self._updating:
             return
-        nid = item.data(0, ROLE_ID)
+        nid, kind = item.data(0, ROLE_ID), item.data(0, ROLE_KIND)
         if not nid:
             return
+        if kind == "bodies":
+            if expanded:
+                self._opened.add(nid)
+                if item.childCount() == 0:
+                    self._fill_bodies(item)
+            else:
+                self._opened.discard(nid)
+            return
+        if kind == "body":
+            nid = f"{nid}/{item.data(0, ROLE_OP)}"
         if expanded:
             self._collapsed.discard(nid)
         else:
@@ -218,13 +286,14 @@ class SceneTree(QWidget):
             return
         items = self.tree.selectedItems()
         ids = []
-        op = None
+        self._current = None
         for it in items:
             kind = it.data(0, ROLE_KIND)
             if kind in ("part", "group"):
                 ids.append(it.data(0, ROLE_ID))
-            elif kind == "op":
-                op = (it.data(0, ROLE_ID), it.data(0, ROLE_OP))
+            elif kind in ("op", "body", "bodies"):
+                if kind != "bodies" and len(items) == 1:
+                    self._current = (kind, it.data(0, ROLE_ID), it.data(0, ROLE_OP))
                 ids.append(it.data(0, ROLE_ID))
             elif kind == "folder":
                 for i in range(it.childCount()):
@@ -238,8 +307,15 @@ class SceneTree(QWidget):
             self.ctl.select([i for i in seen if i in self.ctl.document.assembly.nodes])
         finally:
             self._selecting = False
-        if op is not None and len(items) == 1:
-            self.ctl.opSelected.emit(*op)  # après la sélection de la pièce, qui affiche sinon ses propriétés
+        # après la sélection de la pièce, qui affiche sinon ses propriétés ; vide : plus aucun usinage désigné
+        kind, *target = self._current or ("", "", "")
+        self.ctl.opSelected.emit(*(target if kind == "op" else ("", "")))
+        self.ctl.bodySelected.emit(*(target if kind == "body" else ("", "")))
+
+    def _on_external_selection(self, ids) -> None:
+        if not self._selecting:
+            self._current = None
+        self._sync_selection(ids)
 
     @crashlog.guarded("Sélection dans l'arborescence")
     def _sync_selection(self, ids) -> None:
@@ -251,6 +327,8 @@ class SceneTree(QWidget):
             first = None
             for nid in ids:
                 it = self._items.get(nid)
+                if self._current is not None and self._current[1] == nid and list(ids) == [nid]:
+                    it = self._sub.get(self._current, it)  # l'usinage désigné le reste après la reconstruction de l'arbre
                 if it is not None:
                     it.setSelected(True)
                     first = first or it
@@ -269,7 +347,13 @@ class SceneTree(QWidget):
             return
         nid = item.data(0, ROLE_ID)
         kind = item.data(0, ROLE_KIND)
-        if kind not in ("part", "group") or nid not in self.ctl.document.assembly.nodes:
+        if nid not in self.ctl.document.assembly.nodes:
+            return
+        if kind == "body":
+            if item.checkState(0) != Qt.PartiallyChecked:
+                self._later(C.SetBodiesVisible(nid, [item.data(0, ROLE_OP)], item.checkState(0) == Qt.Checked), quiet=True)
+            return
+        if kind not in ("part", "group"):
             return
         node = self.ctl.document.assembly.node(nid)
         visible = item.checkState(0) == Qt.Checked
@@ -298,5 +382,8 @@ class SceneTree(QWidget):
         item = self.tree.itemAt(pos)
         if item is not None and item.data(0, ROLE_KIND) == "op":
             self.opContextMenuRequested.emit(item.data(0, ROLE_ID), item.data(0, ROLE_OP), self.tree.viewport().mapToGlobal(pos))
+            return
+        if item is not None and item.data(0, ROLE_KIND) in ("body", "bodies"):
+            self.bodyContextMenuRequested.emit(item.data(0, ROLE_ID), item.data(0, ROLE_OP) or "", self.tree.viewport().mapToGlobal(pos))
             return
         self.contextMenuRequested.emit(self.tree.viewport().mapToGlobal(pos))

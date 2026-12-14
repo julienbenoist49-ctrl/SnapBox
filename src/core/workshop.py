@@ -14,6 +14,7 @@ import math
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
+from . import profile2d as p2
 from . import transform as tf
 from .component import CutoutFeature
 from .fasteners import SIZES, size_data
@@ -27,6 +28,7 @@ SHAPES: dict[str, str] = {
     "slot": "Oblong",
     "polygon": "Polygone régulier",
     "notch": "Encoche",
+    "profile": "Forme spécifique",
 }
 
 HOLE_MODES: dict[str, str] = {
@@ -43,6 +45,10 @@ NOTCHES: dict[str, tuple[str, list[Vec2]]] = {
     "triangle": ("Triangle", [(-1, -1), (1, -1), (0, 1)]),
     "custom": ("Points personnalisés", []),
 }
+
+#: arête de la face -> (axe, référence)
+EDGES: dict[str, tuple[str, str]] = {"left": ("u", "min"), "right": ("u", "max"), "bottom": ("v", "min"), "top": ("v", "max")}
+EDGE_NAMES = {"left": "Gauche", "right": "Droite", "bottom": "Bas", "top": "Haut"}
 
 ANCHORS: dict[tuple[int, int], str] = {
     (0, 0): "Centre de la forme",
@@ -84,6 +90,9 @@ class ToolSpec:
     # encoche
     notch: str = "l"
     points: list[Vec2] = field(default_factory=lambda: [(-10.0, -6.0), (10.0, -6.0), (10.0, 6.0), (-10.0, 6.0)])
+    # forme spécifique : contours fermés (x, y, bombement), créateur de formes ou fichier DXF / SVG
+    profile: list[p2.Contour] = field(default_factory=list)
+    profile_name: str = ""
     # commun
     angle: float = 0.0
     through: bool = True
@@ -92,6 +101,9 @@ class ToolSpec:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["points"] = [list(p) for p in self.points]
+        d["profile"] = [[list(v) for v in c] for c in self.profile]
+        if not self.profile:  # la plupart des perçages : réglages inutiles dans le projet
+            del d["profile"], d["profile_name"]
         return d
 
     @classmethod
@@ -99,6 +111,7 @@ class ToolSpec:
         known = {f.name for f in fields(cls)}
         s = cls(**{k: v for k, v in d.items() if k in known})
         s.points = [(float(p[0]), float(p[1])) for p in s.points]
+        s.profile = [[(float(v[0]), float(v[1]), float(v[2])) for v in c] for c in s.profile]
         return s
 
     def apply_standard(self) -> None:
@@ -126,7 +139,7 @@ class ToolSpec:
         return [(radius * math.cos(start + 2 * math.pi * i / n), radius * math.sin(start + 2 * math.pi * i / n)) for i in range(n)]
 
     def contours(self) -> list[list[Vec2]]:
-        """Contours fermés à dessiner (le premier est la découpe débouchante), orientés selon ``angle``."""
+        """Contours fermés à dessiner, orientés selon ``angle``. Les :attr:`through_count` premiers débouchent."""
         if self.shape == "hole":
             out = [_circle(self.diameter / 2.0)]
             if self.counterbore:
@@ -134,6 +147,8 @@ class ToolSpec:
             if self.countersink:
                 out.append(_circle(self.countersink_diameter / 2.0))
             return out
+        if self.shape == "profile":
+            return [[_rotate(p, self.angle) for p in p2.outline(c)] for c in self.profile]
         if self.shape == "rect":
             pts = _rounded_rect(self.width, self.height, self.corner_radius)
         elif self.shape == "slot":
@@ -144,7 +159,15 @@ class ToolSpec:
             pts = self.notch_points()
         return [[_rotate(p, self.angle) for p in pts]]
 
+    @property
+    def through_count(self) -> int:
+        """Un lamage ou un fraisage n'est dessiné qu'en surface ; tous les contours d'une forme spécifique débouchent."""
+        return len(self.profile) if self.shape == "profile" else 1
+
     def describe(self) -> str:
+        if self.shape == "profile":
+            x0, x1, y0, y1 = p2.bounds(self.profile)
+            return f"{self.profile_name or 'Forme spécifique'} {x1 - x0:.4g}×{y1 - y0:.4g}"
         if self.shape == "hole":
             name = {"free": f"Ø{self.diameter:g}", "clearance": f"passage {self.size} Ø{self.diameter:g}",
                     "tap": f"taraudage {self.size}"}[self.hole_mode]
@@ -183,6 +206,8 @@ class ToolSpec:
                 out.append("la longueur et la largeur doivent être positives")
             elif self.slot_length < self.slot_width:
                 out.append("la longueur de l'oblong doit être au moins égale à sa largeur")
+        elif self.shape == "profile":
+            out += p2.errors(self.profile) if self.profile else ["aucune forme choisie : ouvrez le créateur de formes"]
         else:
             pts = self.contours()[0]
             if len(pts) < 3 or abs(polygon_area(pts)) < 1e-6:
@@ -298,6 +323,7 @@ class MachiningSession:
     u: float = 0.0  # position du point d'ancrage sur la face
     v: float = 0.0
     placed: bool = False  # l'empreinte ne suit plus le pointeur
+    from_border: bool = False  # coter le bord extérieur de la découpe le plus proche de l'arête, au lieu de son centre
     op_id: str | None = None  # opération en cours de modification
     count: int = 1
     pitch: float = 10.0
@@ -322,7 +348,7 @@ class MachiningSession:
         """Rouvre une opération existante ; ``None`` si elle n'est pas éditable ici (empreinte associative…)."""
         part = doc.assembly.part(part_id)
         op = next((o for o in part.ops if o.id == op_id), None)
-        if op is None or op.linked_instance or (op.kind == "cutout" and len(op.features) != 1):
+        if op is None or op.linked_instance or (op.kind == "cutout" and not op.features):
             return None
         normal = tf.scale(op.direction, -1.0)
         info = doc.provider.topology(part).find_coplanar_face(op.origin, normal) \
@@ -342,6 +368,7 @@ class MachiningSession:
             s.set_anchor(tuple(saved))
         s.ref_u = op.params.get("ref_u", "min")
         s.ref_v = op.params.get("ref_v", "min")
+        s.from_border = bool(op.params.get("from_border", False))
         return s
 
     def resync(self, doc) -> bool:
@@ -375,7 +402,9 @@ class MachiningSession:
         return (umin + umax) / 2.0, (vmin + vmax) / 2.0
 
     def extents(self) -> tuple[float, float, float, float]:
-        pts = self.spec.contours()[0]
+        pts = [p for c in self.spec.contours()[:self.spec.through_count] for p in c]
+        if not pts:  # forme spécifique pas encore choisie
+            return 0.0, 0.0, 0.0, 0.0
         us, vs = [p[0] for p in pts], [p[1] for p in pts]
         return min(us), max(us), min(vs), max(vs)
 
@@ -392,9 +421,28 @@ class MachiningSession:
     def set_anchor(self, anchor: tuple[int, int]) -> None:
         """Change le point de référence sans déplacer la forme : seules les cotes affichées changent."""
         c = self.center()
-        self.anchor = anchor
+        self.anchor = tuple(anchor)
         du, dv = self.anchor_offset()
         self.u, self.v = c[0] + du, c[1] + dv
+
+    def choose_anchor(self, anchor: tuple[int, int]) -> None:
+        """Point coté choisi à la main : le mode « bord extérieur » automatique s'arrête."""
+        self.from_border = False
+        self.set_anchor(anchor)
+
+    def measure_from(self, border: bool) -> None:
+        """Cote le **centre** de la découpe, ou son **bord extérieur** côté arête de référence. La forme ne bouge pas."""
+        self.from_border = bool(border)
+        self.set_anchor(self._border_anchor() if border else (0, 0))
+
+    def _border_anchor(self) -> tuple[int, int]:
+        return (-1 if self.ref_u == "min" else 1), (-1 if self.ref_v == "min" else 1)
+
+    def set_reference(self, axis: str, ref: str) -> None:
+        """Change l'arête d'où part la cote (``min`` : gauche ou bas ; ``max`` : droite ou haut) sans déplacer la forme."""
+        setattr(self, f"ref_{axis}", ref)
+        if self.from_border:
+            self.set_anchor(self._border_anchor())
 
     def edit(self, **changes) -> None:
         """Modifie l'outil : le point d'ancrage reste fixe, la forme grandit à partir de lui."""
@@ -427,15 +475,9 @@ class MachiningSession:
 
     def set_distance(self, edge: str, value: float) -> None:
         """Impose la distance du point d'ancrage à un bord (``left``/``right``/``bottom``/``top``)."""
-        umin, umax, vmin, vmax = self.frame.bounds
-        if edge == "left":
-            self.ref_u, self.u = "min", umin + value
-        elif edge == "right":
-            self.ref_u, self.u = "max", umax - value
-        elif edge == "bottom":
-            self.ref_v, self.v = "min", vmin + value
-        else:
-            self.ref_v, self.v = "max", vmax - value
+        axis, ref = EDGES[edge]
+        self.set_reference(axis, ref)
+        setattr(self, "x" if axis == "u" else "y", value)
 
     def follow(self, point: tf.Vec, step: float = 0.0, magnet: float = 0.0) -> None:
         """Amène le point d'ancrage sous le pointeur : axes de la face et usinages existants d'abord, sinon pas de grille."""
@@ -470,16 +512,17 @@ class MachiningSession:
         contours = self.spec.contours()
         depth = self.depth_mm()
         fills, outlines, bottom, sides = [], [], [], []
+        through = self.spec.through_count
         for cu, cv in self.centers():
             for k, contour in enumerate(contours):
                 pts = [(cu + a, cv + b) for a, b in contour]
                 outlines.append([self.frame.to_local(a, b, lift) for a, b in pts])
-                if k == 0:
+                if k < through:
                     bottom.append([self.frame.to_local(a, b, -depth) for a, b in pts])
                     for i in range(0, len(pts), max(1, len(pts) // 8)):
                         sides.append((self.frame.to_local(*pts[i], lift), self.frame.to_local(*pts[i], -depth)))
-            widest = max(contours, key=lambda c: abs(polygon_area(c)) if len(c) > 2 else 0.0)
-            fills.append([self.frame.to_local(cu + a, cv + b, lift) for a, b in widest])
+            shown = contours if self.spec.shape == "profile" else [max(contours, key=lambda c: abs(polygon_area(c)) if len(c) > 2 else 0.0)]
+            fills += [[self.frame.to_local(cu + a, cv + b, lift) for a, b in c] for c in shown]
         return {"fills": fills, "outlines": outlines, "bottom": bottom, "sides": sides,
                 "anchor": self.frame.to_local(self.u, self.v, lift), "center": self.frame.to_local(*self.center(), lift)}
 
@@ -488,11 +531,16 @@ class MachiningSession:
         umin, umax, vmin, vmax = self.frame.bounds
         L = self.frame.to_local
         out = []
+        if self.from_border:  # chaque cote va d'une arête au bord de la découpe qui lui fait face
+            (cu, cv), (a0, a1, b0, b1) = self.center(), self.extents()
+            sides = {"left": (cu + a0, cv), "right": (cu + a1, cv), "bottom": (cu, cv + b0), "top": (cu, cv + b1)}
+        else:
+            sides = dict.fromkeys(EDGES, (self.u, self.v))
         for edge, value, start, end, primary in (
-            ("left", self.u - umin, (umin, self.v), (self.u, self.v), self.ref_u == "min"),
-            ("right", umax - self.u, (umax, self.v), (self.u, self.v), self.ref_u == "max"),
-            ("bottom", self.v - vmin, (self.u, vmin), (self.u, self.v), self.ref_v == "min"),
-            ("top", vmax - self.v, (self.u, vmax), (self.u, self.v), self.ref_v == "max"),
+            ("left", sides["left"][0] - umin, (umin, sides["left"][1]), sides["left"], self.ref_u == "min"),
+            ("right", umax - sides["right"][0], (umax, sides["right"][1]), sides["right"], self.ref_u == "max"),
+            ("bottom", sides["bottom"][1] - vmin, (sides["bottom"][0], vmin), sides["bottom"], self.ref_v == "min"),
+            ("top", vmax - sides["top"][1], (sides["top"][0], vmax), sides["top"], self.ref_v == "max"),
         ):
             edge_pts = ((start[0], vmin), (start[0], vmax)) if edge in ("left", "right") else ((umin, start[1]), (umax, start[1]))
             out.append({"edge": edge, "value": value, "primary": primary, "start": L(*start, lift), "end": L(*end, lift),
@@ -526,6 +574,8 @@ class MachiningSession:
             a = math.radians(sp.angle)
             xdir = tf.add(tf.scale(fr.xdir, math.cos(a)), tf.scale(fr.ydir, math.sin(a)))
         params = {"tool": sp.to_dict(), "anchor": list(self.anchor), "ref_u": self.ref_u, "ref_v": self.ref_v}
+        if self.from_border:
+            params["from_border"] = True
         ops = []
         for cu, cv in self.centers():
             origin = fr.to_local(cu, cv)
@@ -539,11 +589,15 @@ class MachiningSession:
                     kw.update(thread=sp.size)
                 op = hole_op(origin, direction, xdir, sp.diameter, depth, **kw)
             else:
-                op = cutout_op(origin, direction, xdir, [self._feature()], depth=depth)
+                op = cutout_op(origin, direction, xdir, self._features(), depth=depth)
             op.label = sp.describe() + (" débouchant" if sp.through else f" prof. {sp.depth:g}")
             op.params = dict(params)
             ops.append(op)
         return ops
+
+    def _features(self) -> list[CutoutFeature]:
+        # l'opération regarde vers l'intérieur de la matière : son axe y est opposé à celui de la face
+        return p2.to_features(self.spec.profile, mirror_y=True) if self.spec.shape == "profile" else [self._feature()]
 
     def _feature(self) -> CutoutFeature:
         sp = self.spec
@@ -551,7 +605,6 @@ class MachiningSession:
             return CutoutFeature("rect", width=sp.width, height=sp.height, corner_radius=sp.corner_radius)
         if sp.shape == "slot":
             return CutoutFeature("obround", width=sp.slot_length, height=sp.slot_width)
-        # l'opération regarde vers l'intérieur de la matière : son axe y est opposé à celui de la face
         pts = sp.polygon_points() if sp.shape == "polygon" else sp.notch_points()
         return CutoutFeature("polygon", points=[(float(x), -float(y)) for x, y in pts])
 
@@ -582,11 +635,21 @@ def _spec_from_op(op: MachiningOp, frame: FaceFrame) -> tuple[ToolSpec | None, V
         if op.thread in SIZES:
             spec.hole_mode, spec.size = "tap", op.thread
         return spec, center
+    spec.angle = round(math.degrees(math.atan2(tf.dot(op.xdir, frame.ydir), tf.dot(op.xdir, frame.xdir))), 6)
     f = op.features[0]
+    if len(op.features) > 1 or f.shape == "path":
+        if op.clearance > 0 and any(g.shape in ("polygon", "path") for g in op.features):
+            return None, center  # jeu appliqué par le moteur géométrique : se règle dans l'inspecteur
+        if spec.shape != "profile" or not spec.profile:
+            spec.shape = "profile"
+            spec.profile = [p2.transformed(p2.from_feature(g, op.clearance), mirror_y=True) for g in op.features]
+            spec.profile_name = spec.profile_name or "Empreinte"
+        return spec, center
+    if spec.shape == "profile" and spec.profile:  # forme spécifique réduite à un seul contour rond
+        return spec, center
     if f.x or f.y:  # élément décalé dans l'opération : ramené sur son propre centre
         y_op = tf.cross(op.direction, op.xdir)
         center = frame.to_uv(tf.add(op.origin, tf.add(tf.scale(op.xdir, f.x), tf.scale(y_op, f.y))))
-    spec.angle = round(math.degrees(math.atan2(tf.dot(op.xdir, frame.ydir), tf.dot(op.xdir, frame.xdir))), 6)
     if f.shape == "circle":
         spec.shape, spec.diameter = "hole", f.diameter + 2 * op.clearance
     elif f.shape == "rect":

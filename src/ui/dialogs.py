@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from ..core import commands as C
 from ..core import geometry as geo
 from ..core import transform as tf
-from ..core.fasteners import SIZES, fastener_types, generate, lengths_for, type_family
+from ..core.fasteners import din_rail_types, SIZES, fastener_types, generate, lengths_for, type_family
 from ..core.materials import all_materials
 from ..core.thumbnail import render_mesh_png
 from .icons import icon
@@ -168,13 +168,18 @@ class PartsDialog(QDialog):
         w = QWidget()
         f = QFormLayout(w)
         self.r_len = _spin(200.0, 10, 3000)
-        self.r_slot = QCheckBox("Perforé (lumières 5,2 × 15 mm, pas 25)")
+        self.r_type = QComboBox()
+        for code, label in din_rail_types().items():
+            self.r_type.addItem(label, code)
+        self.r_slot = QCheckBox("Perforé (lumières 6,2 × 18 mm, pas 25)")
         self.r_slot.setChecked(True)
         self.r_mat = _material_combo("Acier zingué")
+        f.addRow("Profil", self.r_type)
         f.addRow("Longueur", self.r_len)
         f.addRow("", self.r_slot)
         f.addRow("Matière", self.r_mat)
-        f.addRow(QLabel("Profil symétrique EN 60715 — 35 × 7,5 mm"))
+        f.addRow(QLabel("Profil symétrique EN 60715 : 35 mm hors tout, canal intérieur 27 mm, retours 4 mm"))
+        self.r_type.currentIndexChanged.connect(lambda _i: self._schedule())
         self.r_len.valueChanged.connect(lambda _v: self._schedule())
         self.r_slot.toggled.connect(lambda _v: self._schedule())
         self.r_mat.currentIndexChanged.connect(lambda _i: self._schedule())
@@ -197,7 +202,7 @@ class PartsDialog(QDialog):
             if self.p_mat.currentData():
                 p["material"] = self.p_mat.currentData()
             return "plate", p
-        p = {"length": self.r_len.value(), "slotted": self.r_slot.isChecked()}
+        p = {"profile": self.r_type.currentData(), "length": self.r_len.value(), "slotted": self.r_slot.isChecked()}
         if self.r_mat.currentData():
             p["material"] = self.r_mat.currentData()
         return "din_rail", p

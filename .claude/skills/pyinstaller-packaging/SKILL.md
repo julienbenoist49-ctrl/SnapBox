@@ -19,6 +19,7 @@ description: Contraintes d'architecture Python portable sous Windows pour SnapBo
 
 3. **Configuration PyInstaller (`--onedir` -> `SnapBox.exe`)** :
    - Maintiens un fichier `build/snapbox.spec` et un script `build/build_portable.py` produisant le dossier portable `dist/SnapBox/SnapBox.exe` (incluant la copie automatique de `assets/` et `lib/` dans `dist/SnapBox/` et la création de `SnapBox-win64-portable.zip`).
+   - `dist/SnapBox` est aussi le dossier de travail de l'utilisateur : compiler, tester et archiver dans `dist/nouveau`, puis `install()` remplace seulement le programme. SnapBox ouvert = rien n'est modifié, `--install-only` termine plus tard. Détecter l'application ouverte en ouvrant `SnapBox.exe` en écriture (`is_running`) : Windows laisse renommer un `.exe` lancé et un dossier de DLL chargées, un renommage réussi ne prouve donc rien. Couvert par `tests/test_build_portable.py`.
    - Utilise `collect_dynamic_libs("OCP")` et `collect_submodules("vtkmodules")` dans `build/snapbox.spec` pour embarquer proprement les bibliothèques natives OpenCASCADE et VTK dans le dossier de distribution sans nécessiter d'installation ni de droits administrateur sur le poste cible.
    - Configure `console=False` pour l'application finale tout en redirigeant les exceptions non gérées vers un fichier `crash.log` à côté de `SnapBox.exe` pour faciliter le diagnostic terrain.
 

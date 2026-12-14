@@ -5,6 +5,8 @@ frappe met à jour l'aperçu dans la vue 3D.
 """
 from __future__ import annotations
 
+from html import escape
+
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -28,14 +30,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import profile2d as p2
 from ..core.fasteners import SIZES
-from ..core.workshop import ANCHORS, HOLE_MODES, NOTCHES, SHAPES
+from ..core.workshop import ANCHORS, EDGE_NAMES, EDGES, HOLE_MODES, NOTCHES, SHAPES
 from .icons import icon
 from .numeric import NumberSpin
 from .tool_hud import SHAPE_ICONS
 
 #: libellés courts des boutons : lisibles en entier dans un panneau étroit (libellé complet en infobulle)
-SHORT_SHAPES = {"hole": "Trou", "rect": "Rectangle", "slot": "Oblong", "polygon": "Polygone", "notch": "Encoche"}
+SHORT_SHAPES = {"hole": "Trou", "rect": "Rectangle", "slot": "Oblong", "polygon": "Polygone", "notch": "Encoche",
+                "profile": "Spécifique"}
 FITS = {"fine": "Fin (H12)", "medium": "Moyen (H13)", "coarse": "Large (H14)"}
 
 
@@ -152,11 +156,16 @@ class MachiningPanel(QWidget):
             b.setCheckable(True)
             b.setObjectName("choice")
             _shrinkable(b, 100)
-            b.clicked.connect(lambda _c=False, s=code: self._edit("shape", s))
+            b.clicked.connect(lambda _c=False, s=code: self._choose_shape(s))
             self.shape_group.addButton(b)
             self.shape_buttons[code] = b
             grid.addWidget(b, i // 2, i % 2)
         return g
+
+    def _choose_shape(self, shape: str) -> None:
+        self._edit("shape", shape)
+        if shape == "profile" and not self._spec().profile:  # rien à découper : on propose aussitôt d'en créer une
+            self.mode.open_creator()
 
     def _section(self, *shapes: str) -> _Form:
         w = QWidget()
@@ -220,7 +229,21 @@ class MachiningPanel(QWidget):
         self._points_section = points
         self._size_layout.addWidget(points)
 
-        f = self._section("rect", "slot", "polygon", "notch")
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(0, 0, 0, 0)
+        self.profile_label = QLabel()
+        self.profile_label.setWordWrap(True)
+        v.addWidget(self.profile_label)
+        self.creator_button = QPushButton("Créateur de formes…")
+        self.creator_button.setIcon(icon("shape_editor"))
+        self.creator_button.setToolTip("Dessiner un contour, importer un DXF / SVG ou choisir une découpe normalisée (Sub-D, RJ45, USB, ventilateur…)")
+        self.creator_button.clicked.connect(lambda: self.mode.open_creator())
+        v.addWidget(_shrinkable(self.creator_button))
+        self._sections.append((("profile",), w))
+        self._size_layout.addWidget(w)
+
+        f = self._section("rect", "slot", "polygon", "notch", "profile")
         f.row("Orientation", self._spin("angle", -360.0, 360.0, " °", 15.0))
         f = self._section(*SHAPES)
         f.row(self._check("through", "Débouchant"), self._spin("depth", 0.05, 2000.0))
@@ -231,30 +254,34 @@ class MachiningPanel(QWidget):
         g = QGroupBox("Position")
         v = QVBoxLayout(g)
         v.setSpacing(6)
-        top = QHBoxLayout()
-        grid = QGridLayout()
-        grid.setSpacing(2)
-        self.anchor_group = QButtonGroup(self)
-        self.anchor_buttons = {}
-        for (ax, ay), label in ANCHORS.items():
+        self.measure_group = QButtonGroup(self)
+        self.measure_group.setExclusive(False)  # aucun des deux quand un coin précis est choisi dans la grille
+        self.measure_buttons = {}
+        for key, text, ic, tip in (
+            ("center", "Centre de la découpe", "ref_center", "Les cotes vont des arêtes de référence au centre de la découpe"),
+            ("border", "Bord extérieur de la découpe", "ref_border", "Les cotes s'arrêtent au bord de la découpe le plus proche de chaque arête"),
+        ):
             b = QToolButton()
+            b.setIcon(icon(ic))
+            b.setIconSize(QSize(20, 20))
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
             b.setCheckable(True)
-            b.setFixedSize(22, 22)
-            b.setObjectName("anchor")
-            b.setToolTip(f"Coter depuis : {label.lower()}")
-            b.clicked.connect(lambda _c=False, a=(ax, ay): self.mode.set_anchor(a))
-            self.anchor_group.addButton(b)
-            self.anchor_buttons[(ax, ay)] = b
-            grid.addWidget(b, 1 - ay, ax + 1)
-        top.addLayout(grid)
-        self.anchor_label = QLabel()
-        self.anchor_label.setWordWrap(True)
-        top.addWidget(self.anchor_label, 1)
-        v.addLayout(top)
+            b.setObjectName("choice")
+            b.clicked.connect(lambda _c=False, k=key: self.mode.measure_from(k == "border"))
+            self.measure_group.addButton(b)
+            self.measure_buttons[key] = b
+            v.addWidget(_shrinkable(b, 170))
+        v.addWidget(self._edge_selector())
+        self.origin_label = QLabel()
+        self.origin_label.setObjectName("hint")
+        self.origin_label.setWordWrap(True)
+        v.addWidget(self.origin_label)
         w = QWidget()
         f = _Form(w)
-        self.pos, self.refs = {}, {}
-        for axis, key, label, names in (("u", "x", "Horizontale", ("Gauche", "Droite")), ("v", "y", "Verticale", ("Bas", "Haut"))):
+        self.pos, self.pos_labels = {}, {}
+        for key in ("x", "y"):
             s = NumberSpin()
             s.setRange(-1e5, 1e5)
             s.setDecimals(2)
@@ -262,15 +289,8 @@ class MachiningPanel(QWidget):
             s.setSingleStep(0.5)
             s.setAlignment(Qt.AlignRight)
             s.valueChanged.connect(lambda val, k=key: None if self._syncing else self.mode.set_position(k, val))
-            c = QComboBox()
-            c.addItem(names[0], "min")
-            c.addItem(names[1], "max")
-            c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            c.setMinimumContentsLength(5)
-            c.setToolTip("Bord depuis lequel la cote est mesurée")
-            c.currentIndexChanged.connect(lambda _i, a=axis, w=c: None if self._syncing else self.mode.set_reference(a, w.currentData()))
-            self.pos[key], self.refs[axis] = s, c
-            f.row(label, _shrinkable(c, 70), _shrinkable(s, 80))
+            self.pos[key], self.pos_labels[key] = s, QLabel("Depuis la gauche")
+            f.row(self.pos_labels[key], _shrinkable(s, 80))
         v.addWidget(w)
         row = QHBoxLayout()
         for text, axis, tip in (("Centrer", None, "Centrer la forme sur la face"), ("↔ Axe H", "u", "Centrer horizontalement"), ("↕ Axe V", "v", "Centrer verticalement")):
@@ -281,6 +301,47 @@ class MachiningPanel(QWidget):
         v.addLayout(row)
         self.position_box = g
         return g
+
+    def _edge_selector(self) -> QWidget:
+        """La face en miniature : ses quatre arêtes de référence, et au centre les neuf points cotables de la découpe."""
+        w = QWidget()
+        grid = QGridLayout(w)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(3)
+        self.edge_buttons = {}
+        for edge, (r, c) in {"top": (0, 1), "left": (1, 0), "right": (1, 2), "bottom": (2, 1)}.items():
+            b = QToolButton()
+            b.setText(EDGE_NAMES[edge])
+            b.setCheckable(True)
+            b.setObjectName("edge")
+            b.setToolTip(f"Mesurer depuis l'arête : {EDGE_NAMES[edge].lower()} (elle se clique aussi dans la vue 3D)")
+            b.clicked.connect(lambda _c=False, e=edge: self.mode.choose_edge(e))
+            self.edge_buttons[edge] = b
+            if c == 1:
+                b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+                grid.addWidget(b, r, c)
+            else:
+                grid.addWidget(b, r, c, Qt.AlignCenter)
+        face = QFrame()
+        face.setObjectName("miniFace")
+        cells = QGridLayout(face)
+        cells.setContentsMargins(6, 5, 6, 5)
+        cells.setSpacing(2)
+        self.anchor_group = QButtonGroup(self)
+        self.anchor_buttons = {}
+        for (ax, ay), label in ANCHORS.items():
+            b = QToolButton()
+            b.setCheckable(True)
+            b.setFixedSize(20, 20)
+            b.setObjectName("anchor")
+            b.setToolTip(f"Coter ce point de la découpe : {label.lower()}")
+            b.clicked.connect(lambda _c=False, a=(ax, ay): self.mode.set_anchor(a))
+            self.anchor_group.addButton(b)
+            self.anchor_buttons[(ax, ay)] = b
+            cells.addWidget(b, 1 - ay, ax + 1, Qt.AlignCenter)
+        grid.addWidget(face, 1, 1)
+        grid.setColumnStretch(1, 1)
+        return w
 
     def _repeat_box(self) -> QGroupBox:
         g = QGroupBox("Répétition")
@@ -392,15 +453,25 @@ class MachiningPanel(QWidget):
             self._fields["depth"].setEnabled(not spec.through)
             anchor = s.anchor if s is not None else self.mode.anchor
             self.anchor_buttons[anchor].setChecked(True)
-            self.anchor_label.setText(f"Point coté :\n{ANCHORS[anchor].lower()}")
+            for key, b in self.measure_buttons.items():
+                b.setChecked(key == self.mode.measured)
+            x0, x1, y0, y1 = p2.bounds(spec.profile)
+            self.profile_label.setText(f"<b>{escape(spec.profile_name or 'Forme spécifique')}</b><br>{x1 - x0:.2f} × {y1 - y0:.2f} mm, "
+                                       f"{len(spec.profile)} contour(s)" if spec.profile else "Aucune forme choisie.")
             self.position_box.setEnabled(s is not None)
             self.repeat_box.setVisible(s is None or s.op_id is None)
             self.repeat_box.setEnabled(s is not None)
             if s is not None:
                 self._set(self.pos["x"], s.x)
                 self._set(self.pos["y"], s.y)
-                self.refs["u"].setCurrentIndex(self.refs["u"].findData(s.ref_u))
-                self.refs["v"].setCurrentIndex(self.refs["v"].findData(s.ref_v))
+                refs = {"u": s.ref_u, "v": s.ref_v}
+                names = [EDGE_NAMES[e].lower() for e, (axis, ref) in EDGES.items() if refs[axis] == ref]
+                for edge, (axis, ref) in EDGES.items():
+                    self.edge_buttons[edge].setChecked(refs[axis] == ref)
+                self.origin_label.setText(f"Cotes depuis les arêtes {names[0]} et {names[1]} jusqu'au point : "
+                                          f"{'bord extérieur' if s.from_border else ANCHORS[anchor].lower()}.")
+                self.pos_labels["x"].setText(f"X ({names[0]})")
+                self.pos_labels["y"].setText(f"Y ({names[1]})")
                 self._set(self.count, s.count)
                 self._set(self.pitch, s.pitch)
                 self.repeat_axis.setCurrentIndex(self.repeat_axis.findData(s.repeat_axis))

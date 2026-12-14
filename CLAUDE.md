@@ -8,14 +8,14 @@ Répondre en français. Shell : PowerShell sous Windows.
 - Installer les dépendances : `uv pip install --python .venv\Scripts\python.exe -r requirements.txt`.
 - Lancer l'application : `.venv\Scripts\python.exe -m src.main` (ou `run_snapbox.py`).
 - Tests : `.venv\Scripts\python.exe -m pytest -q`.
-- Build portable : `.venv\Scripts\python.exe build\build_portable.py` → `dist\SnapBox\SnapBox.exe` + `dist\SnapBox-win64-portable.zip`.
+- Build portable : `.venv\Scripts\python.exe build\build_portable.py` → `dist\SnapBox\SnapBox.exe` + `dist\SnapBox-win64-portable.zip`. `dist\SnapBox` sert aussi au quotidien : la compilation se fait dans `dist\nouveau`, puis seuls les fichiers du programme sont remplacés ; `lib/`, `settings.json`, `autosave/` et les fichiers libres ne sont ni touchés ni archivés. Si SnapBox est ouvert, ne pas le fermer d'autorité : la version attend dans `dist\nouveau`, à mettre en place avec `--install-only`.
 - Skills du projet : `.claude/skills/opencascade-geometry`, `.claude/skills/pyinstaller-packaging`, `.claude/skills/cad-ui-ux`.
 
 ## Rôle, Philosophie et Périmètre Strict de SnapBox
 Tu es un architecte logiciel senior spécialisé en CAO 3D, génie mécanique, Python et développement d'applications Windows autonomes.
 
 **Périmètre strict (Ce que SnapBox EST et ce qu'il N'EST PAS) :**
-- **SnapBox n'est PAS un modeleur 3D généraliste** comme FreeCAD, SolidWorks ou Fusion 360 : n'implémente pas d'éditeur d'esquisses 2D, d'extrusions libres, de balayages ou de solveur d'esquisses complexe.
+- **SnapBox n'est PAS un modeleur 3D généraliste** comme FreeCAD, SolidWorks ou Fusion 360 : n'implémente pas d'extrusions libres, de balayages ni de solveur d'esquisses. Seule exception : le **créateur d'empreinte** (contour 2D fermé d'une *découpe*, import DXF/SVG, formes normalisées), qui ne produit jamais de solide.
 - **SnapBox est dédié exclusivement à trois piliers métiers** :
   1. **La Bibliothèque de Composants Intelligents (`.scmp`) Partageable en Réseau** : import STEP normalisé en millimètres, recalage d'axes, couleurs MatLib, points d'aimantation, empreintes de découpe, zones d'encombrement, héritage dynamique vers les projets et stockage configurable sur un répertoire local ou un partage réseau commun entre collègues.
   2. **L'Assemblage Ultra-Fluide, le Positionnement et le Démontage** : positionnement sans friction par connecteurs magnétiques en 2 clics, cotes aux bords persistantes et modifiables à tout moment, alignement sur une ligne, symétrie/miroir, Gizmo 3D planaire, démontage/libération de contraintes et vue éclatée.
@@ -39,17 +39,23 @@ Tu es un architecte logiciel senior spécialisé en CAO 3D, génie mécanique, P
    - Toute correction de plantage s'accompagne d'un scénario dans `tests/test_ui_stability.py` (vrais événements Qt, sous-processus, socle `tests/gui_harness.py`).
 
 ## Ergonomie et Organisation de l'IHM de SnapBox (4 Zones)
-1. **Barre d'outils supérieure (Ruban court orienté métier)** :
+1. **Barres d'outils modulaires** (`TOOLBARS` dans `src/ui/main_window.py`) :
+   - Six `QToolBar` indépendantes, déplaçables, ancrables sur les quatre bords, flottantes et masquables : *Fichier & Projet*, *Bibliothèque & Générateurs*, *Assemblage & Aimantation*, *Alignement Direct*, *Usinage & Mesure*, *Affichage, Coupe & Exports*. Une commande = un clic : ni ruban, ni menu déroulant imbriqué.
+   - Disposition mémorisée dans `settings.json` (`saveState` / `restoreState`, `LAYOUT_VERSION` à augmenter si les barres changent). Libellés masqués automatiquement quand la fenêtre est trop étroite : aucune icône ne doit disparaître à 1100 px.
+   - Icônes SVG en couleur (`src/ui/icons.py`, une famille par métier) : bleu acier = pièces, or = aimants et connecteurs, vert = groupes, cuivre = visserie, rouge = usinage, cyan = cotes et mesures. Même code couleur dans l'arborescence.
    - Accès direct aux modes principaux : *Projet (Nouveau / Ouvrir / Sauvegarder / Pack & Go)*, *Ouvrir Bibliothèque*, *Visserie & Platines/Rails DIN*, *Retour / Quitter l'outil*, *Déplacer / Transformer (`T`)*, *Aimant (2 clics)*, *Trou sur trou (`Maj+H`)*, *Bord sur bord (`Maj+B`)*, *Règle & Cotes aux bords*, *Aligner / Centrer / Miroir*, *Dupliquer / Réseau linéaire*, *Démontage / Vue éclatée*, *Perçage / Empreinte*, *Mesurer (Pied à coulisse)*, *Coupe dynamique & Modes d'affichage*, *Couleurs / MatLib*, *Vérifier Collisions*, *Exporter (STEP / 3MF-STL / PNG / BOM)*, *Export 2D SVG / DXF (`Ctrl+Maj+E`)*, *Annuler / Rétablir*, et *Paramètres Généraux (`Ctrl+,`)*.
 2. **Panneau Gauche : Arborescence d'Assemblage (Scene Tree)** :
    - Liste hiérarchique de toutes les pièces présentes dans la scène, avec support des **Sous-assemblages / Groupes rigides** (ex. regrouper une carte PCB + ses entretoises + ses vis pour les déplacer, dupliquer ou masquer d'un bloc) et regroupement optionnel de la visserie.
    - Cases à cocher / icône œil pour masquer/afficher rapidement un composant ou un sous-assemblage.
+   - **STEP composés** : dossier « Sous-éléments » dépliable (pièces et solides du fichier d'origine, noms et couleurs compris), créé à l'ouverture seulement ; masquer un sous-corps dans une instance (`SetBodiesVisible`) ou figer le composant en un bloc (`SetBlock`).
    - Sous-éléments dépliables sous chaque pièce usinée affichant l'historique non destructif de ses opérations (perçages, découpes d'empreintes) afin de pouvoir les éditer ou les supprimer.
    - Menu contextuel (clic droit) incluant *"Grouper en sous-assemblage (`Ctrl+G`)"*, *"Dissocier (`Ctrl+Shift+G`)"*, *"Libérer / Détacher les contraintes (Démontage)"*, *"Dupliquer (`Ctrl+D`)"*, *"Symétrie / Miroir..."*, *"Répétition linéaire..."* et *"Exporter cette pièce usinée (STEP / IGES / BREP / 3MF / STL)..."*.
    - Indicateur visuel distinguant les pièces importées localement, les instances héritées de la bibliothèque, les pièces générées et la visserie paramétrique.
 3. **Zone Centrale : Viewport 3D Interactif** :
    - Navigation fluide à la souris (orbite, pan, zoom centré sur le curseur) selon le **profil de navigation** choisi, et raccourcis clavier standards (`1` Face, `2` Arrière, `3` Gauche, `4` Droite, `5` Dessus, `6` Dessous, `0` Isométrique, `F` Centrer).
    - **ViewCube façon FreeCAD** en haut à droite : faces nommées (AVANT, ARRIÈRE, GAUCHE, DROITE, DESSUS, DESSOUS), arêtes et coins cliquables, flèches de rotation à 90° et maison (isométrique). Petit trièdre X/Y/Z en bas à gauche.
+   - **Gestes combinés** (`src/ui/navigation.py`, commun à la vue et à l'éditeur de composants) : molette enfoncée = panoramique dès le premier pixel, molette + clic droit (dans n'importe quel ordre) = orbite immédiate, sans seuil, sans sélection 3D ni survol pendant le geste, sans menu au relâchement.
+   - **Profondeur de la caméra** : `frame_depth` avant chaque rendu. En projection parallèle, une caméra restée dans la matière tronque le modèle en diagonale.
    - **Clic droit bref** (≤ 4 px) : menu contextuel, ou sortie de l'outil actif. **Glissement droit** : navigation seulement, jamais de menu ni de sortie d'outil.
    - **Mini-barre de l'outil actif** (HUD) : nom, étape en cours, options de l'outil et flèche « Retour / Quitter l'outil » toujours visible. `Échap` fait la même chose.
    - **Gizmo 3D interactif** sur la sélection (3 flèches d'axes, 3 poignées carrées de glissement planaire sur une paroi et 3 arcs de rotation avec saisie clavier directe à la volée).
@@ -96,6 +102,8 @@ Chaque fichier JSON embarqué doit inclure un champ `"schema_version": 1` et une
 - **Fenêtre / Vue dédiée "Bibliothèque de Composants"** (séparée de l'assemblage principal) :
   - **Indicateur de source & Actualisation réseau** : Affiche le chemin de la bibliothèque active (local ou réseau) avec un bouton **Actualiser (`F5`)** pour recharger instantanément les composants créés ou modifiés par d'autres collègues.
   - **Import STEP avec normalisation forcée en millimètres** : À chaque import d'un `.step` / `.stp`, forcer l'unité cible OpenCASCADE en millimètres (`MM`) afin de convertir automatiquement les fichiers fournisseurs encodés en mètres ou en pouces.
+  - **Sous-pièces d'un STEP composé** (`src/core/bodies.py`, onglet « Sous-pièces ») : arborescence XCAF complète (noms, couleurs, positions hiérarchiques). Choisir un corps dans la liste ou en cliquant une de ses faces pour le masquer, l'isoler, le recolorer, le renommer, le supprimer (avant la première compilation seulement : la géométrie d'un modèle maître est immuable) ou le cocher « Empreinte » : le contour de découpe est alors calculé sur ces corps (`src/core/footprint.py`). Le tout est enregistré dans `manifest.json` (`bodies`).
+  - **Maillage** : normales lues sur la surface exacte, sens vérifié solide par solide, surfaces isolées harmonisées par `vtkPolyDataNormals` ; une position en miroir ne doit jamais retourner les faces.
   - **Recalage d'origine et d'axes** : Outil visuel dans l'éditeur isolé permettant de redéfinir le repère local `(0, 0, 0)` et l'orientation des axes (ex. *"Aligner l'axe Z sur la normale de cette face et centrer l'origine sur la base"*) avant de compiler le composant.
   - **Édition complète et compilation** : Renseignement des métadonnées, recoloration des faces/pièces (outil style FreeCAD / MatLib avec palette rapide Aluminium, Inox, Laiton, Plastique noir mat, PCB vert, LED, etc. + sélecteur RVB/opacité/densité), placement visuel des points d'aimantation, définition de l'empreinte de découpe et de la zone Keep-Out optionnelle, puis compilation atomique en `.scmp` dans le répertoire de bibliothèque actif.
   - **Recherche et Insertion** : Filtrage instantané par nom, catégorie, vendeur ou fournisseur, aperçu 3D et miniature. Un **double-clic** ou un glisser-déposer insère immédiatement le composant dans la scène 3D et l'arborescence d'assemblage.
@@ -104,7 +112,7 @@ Chaque fichier JSON embarqué doit inclure un champ `"schema_version": 1` et une
 ### 4. Module Visserie & Pièces Simples Paramétriques (Fasteners, Platines, Rails DIN)
 - **Générateur B-Rep à la volée** piloté par des tables de normes JSON embarquées (`assets/standards/fasteners_iso.json`) :
   - **Visserie métrique (`M2`, `M2.5`, `M3`, `M4`, `M5`, `M6`, `M8`, `M10`)** : Vis CHC (ISO 4762), FHC (ISO 10642), tête bombée (ISO 7380), tête hexagonale (ISO 4017), écrous hexagonaux (ISO 4032), écrous freins Nylstop (ISO 7040), rondelles plates (ISO 7089), rondelles grower, et entretoises hexagonales/cylindriques (mâle-femelle ou femelle-femelle).
-  - **Pièces mécaniques rapides** : Générateur instantané de **platines / façades rectangulaires** (largeur, hauteur, épaisseur, congés aux coins, matériau) et de **rails DIN symétriques 35 mm (EN 60715)** coupés à la longueur paramétrée, directement utilisables comme supports d'assemblage et d'usinage.
+  - **Pièces mécaniques rapides** : Générateur instantané de **platines / façades rectangulaires** (largeur, hauteur, épaisseur, congés aux coins, matériau) et de **rails DIN symétriques 35 mm (EN 60715)** (TH35-7,5 et TH35-15 : 35 mm hors tout, 27 mm entre les ailes, épaisseur 1,0 / 1,5 mm, rayons de pliage 0,8 / 1,0 mm, oblongs 6,2 × 18 au pas de 25 mm) coupés à la longueur paramétrée, directement utilisables comme supports d'assemblage et d'usinage.
 - **Intégration intelligente** :
   - Chaque élément généré possède automatiquement ses points d'aimantation (axe central, plan d'appui).
   - Option de **perçage automatique associé** pour la visserie : trou de passage (jeu standard ISO 273) ou pré-trou de taraudage dans les pièces traversées, avec lamage/fraisage optionnel.
@@ -123,7 +131,7 @@ Chaque fichier JSON embarqué doit inclure un champ `"schema_version": 1` et une
   - **À tout moment** (immédiatement lors de la pose ou plus tard en re-sélectionnant la pièce, même après réouverture du projet `.sasm`), les lignes de cote en mm entre la pièce et les bords de la paroi s'affichent dans le viewport et dans l'inspecteur droit.
   - Il suffit de cliquer sur la cote affichée à l'écran (ou dans l'inspecteur) pour saisir une nouvelle valeur (ex. `15.5` + `Entrée`), inverser le bord de référence (Gauche/Droite, Haut/Bas) ou basculer la mesure entre le **centre** et le **bord extérieur** du composant.
 - **3. Boîte à Outils Complète de Positionnement et Manipulation** :
-  - **Déplacer / Transformer (`T`)** : outil explicite (ruban, menu contextuel), avec Gizmo et saisie numérique ΔX/ΔY/ΔZ et rotation. Un sous-assemblage ou une multi-sélection se déplace toujours d'un seul bloc rigide (`MoveBy`), sans modifier ses relations internes.
+  - **Déplacer / Transformer (`T`)** : outil explicite (barre d'outils, menu contextuel), avec Gizmo et saisie numérique ΔX/ΔY/ΔZ et rotation. Un sous-assemblage ou une multi-sélection se déplace toujours d'un seul bloc rigide (`MoveBy`), sans modifier ses relations internes.
   - **Trou sur trou (`Maj+H`)** : clic sur un trou de la pièce mobile, puis sur un trou cible -> axes confondus (`AlignAxes`), avec *Inverser*, *Face contre face* et *Décalage*.
   - **Bord sur bord (`Maj+B`)** : clic sur un bord ou une face de la pièce mobile, puis sur la référence -> affleurement exact (`AlignPlanes`), avec décalage en mm.
   - **Gizmo 3D Planaire & Saisie Clavier Directe** : 3 flèches d'axes (`X`, `Y`, `Z`), 3 poignées carrées de glissement planaire (`XY`, `XZ`, `YZ` pour glisser sur une façade sans la décoller) et 3 arcs de rotation avec pas magnétique réglable et saisie numérique directe au clavier pendant le glissement.
@@ -143,9 +151,13 @@ Chaque fichier JSON embarqué doit inclure un champ `"schema_version": 1` et une
 - **Résilience Topologique (Anti-TNP)** : Chaque opération d'usinage (perçage cylindrique, trou normalisé M2..M10 avec lamage/fraisage, ou découpe d'empreinte) est enregistrée dans l'historique de la pièce par sa **définition géométrique intrinsèque** (repère plan local + origine 2D + profil/diamètre + profondeur), pas par un index de face volatil. Modifier ou supprimer une opération recalcule proprement le solide depuis la géométrie de base.
 - **Atelier d'usinage visuel (`P`)** : jamais de dialogue bloquant. Clic sur une face plane -> caméra perpendiculaire à la paroi, autres pièces estompées, empreinte en aperçu direct sous le pointeur avec ses cotes aux bords.
   - Formes : trou (libre, passage, taraudage, lamage/fraisage), rectangle (congés), oblong, polygone régulier ou points libres, encoche de bord ou de coin. Profondeur débouchante ou borgne, répétition linéaire.
+  - Les quatre arêtes de référence (Gauche, Droite, Haut, Bas) sont nommées et cliquables dans la vue et dans le panneau ; bascule **Centre de la découpe** / **Bord extérieur de la découpe**.
+  - Cotes X et Y visibles pendant la pose **et** quand un usinage est sélectionné dans l'arborescence (`MachiningMode.peek`). Clic sur une cote : petit champ sous le curseur, l'empreinte suit la frappe, `Entrée` valide, `Échap` rétablit. Tester le clic avec `text_hit` : `vtkTextActor.GetBoundingBox` est relatif à la position du texte.
   - Point coté au choix (centre, bords ou coins de l'empreinte) et bord de référence au choix sur chaque axe. Le clic pose l'empreinte, les champs X/Y la recalent, *Valider* ou `Entrée` enregistre ; l'atelier reste ouvert pour la suivante.
   - Le panneau droit (`MachiningPanel`) reste entièrement lisible à 300 px de large : contenu défilant, boutons *Valider* / *Quitter* fixes en bas. Une opération existante se rouvre dans le même atelier.
   - La logique (repère, cotes, formes) est dans `src/core/workshop.py`, sans Qt.
+- **Créateur d'empreinte / forme spécifique** (`src/ui/shape_creator.py`, géométrie dans `src/core/profile2d.py`, `contour_import.py`, `standard_shapes.py`) : ouvert depuis l'atelier et depuis l'éditeur de composants. Tracé sur grille (segments, arcs, congés, chanfreins, liste de coordonnées, fermeture automatique, aire), import DXF ou SVG 1:1, formes normalisées (Sub-D 9/15/25, RJ45, USB-B, USB-C, trou en D, ventilateurs 40/60/80).
+  - Contour = liste de sommets `(x, y, bombement)`, toujours fermé ; enregistré dans l'opération (`shape = "path"`) ou dans l'empreinte du `.scmp`. L'axe y d'une opération est opposé à celui de la face : `to_features(..., mirror_y=True)`.
 - **Découpe d'empreinte par composant** : Sélection d'un composant aimanté sur une paroi -> clic sur *"Percer l'empreinte"* -> soustraction booléenne automatique du profil de découpe du composant (avec jeu/tolérance paramétrable en mm) dans la paroi support.
 
 ### 8. Exports Complets du Projet et de Fabrication

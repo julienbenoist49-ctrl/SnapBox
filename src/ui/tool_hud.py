@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.workshop import ANCHORS, SHAPES
+from ..core.workshop import SHAPES
 from .icons import icon
 from .numeric import NumberSpin
 
@@ -33,7 +33,8 @@ TITLES = {
     "measure": "Pied à coulisse",
 }
 
-SHAPE_ICONS = {"hole": "shape_hole", "rect": "shape_rect", "slot": "shape_slot", "polygon": "shape_polygon", "notch": "shape_notch"}
+SHAPE_ICONS = {"hole": "shape_hole", "rect": "shape_rect", "slot": "shape_slot", "polygon": "shape_polygon", "notch": "shape_notch",
+               "profile": "shape_profile"}
 
 
 def _button(text: str, ic: str, tip: str, slot=None, checkable: bool = False) -> QToolButton:
@@ -70,7 +71,7 @@ class ToolHud(QFrame):
     holeOptions = Signal()
     edgeOptions = Signal()
     shapeChosen = Signal(str)
-    anchorChosen = Signal(tuple)
+    measureFrom = Signal(bool)  # coter le centre (faux) ou le bord extérieur (vrai) de la découpe
     machiningApply = Signal()
 
     def __init__(self, parent: QWidget):
@@ -198,13 +199,12 @@ class ToolHud(QFrame):
             self.shape_group.addButton(b)
             self.shape_buttons[code] = b
             h.addWidget(b)
-        self.anchor_combo = QComboBox()
-        self.anchor_combo.setToolTip("Point de référence des cotes sur la forme")
-        for key, label in ANCHORS.items():
-            self.anchor_combo.addItem(label, key)
-        self.anchor_combo.activated.connect(lambda _i: self.anchorChosen.emit(tuple(self.anchor_combo.currentData())))
-        h.addWidget(QLabel("Réf."))
-        h.addWidget(self.anchor_combo)
+        h.addWidget(QLabel("Cotes :"))
+        self.ref_center = _button("Centre", "ref_center", "Coter le centre de la découpe", lambda: self.measureFrom.emit(False), checkable=True)
+        self.ref_border = _button("Bord ext.", "ref_border", "Coter le bord extérieur de la découpe, côté arête de référence",
+                                  lambda: self.measureFrom.emit(True), checkable=True)
+        h.addWidget(self.ref_center)
+        h.addWidget(self.ref_border)
         self.machining_apply = QPushButton("Valider")
         self.machining_apply.setObjectName("primary")
         self.machining_apply.setToolTip("Enregistrer l'usinage (Entrée)")
@@ -261,7 +261,9 @@ class ToolHud(QFrame):
         self.mate_offset.setValue(value)
         self.mate_offset.blockSignals(False)
 
-    def sync_machining(self, shape: str, anchor: tuple[int, int], ready: bool) -> None:
+    def sync_machining(self, shape: str, measured: str, ready: bool) -> None:
+        """``measured`` : ``center``, ``border``, ou autre chose (coin choisi dans le panneau)."""
         self.shape_buttons[shape].setChecked(True)
-        self.anchor_combo.setCurrentIndex(list(ANCHORS).index(tuple(anchor)))
+        self.ref_center.setChecked(measured == "center")
+        self.ref_border.setChecked(measured == "border")
         self.machining_apply.setEnabled(ready)

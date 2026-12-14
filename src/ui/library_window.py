@@ -106,7 +106,7 @@ class LibraryWindow(QWidget):
             ("insert", "Insérer dans l'assemblage", "check", self.insert_selected),
         ):
             b = QPushButton(text)
-            b.setIcon(icon(ic, "#ffffff" if key == "insert" else "#2d3748"))
+            b.setIcon(icon(ic, "#ffffff" if key == "insert" else None))
             if key == "insert":
                 b.setObjectName("primary")
             b.clicked.connect(fn)
@@ -269,6 +269,7 @@ class LibraryWindow(QWidget):
             return
         d = ComponentDefinition(name=res.name or Path(path).stem, source_file=Path(path).name)
         d.face_colors = dict(res.face_colors)
+        d.bodies = list(res.bodies)
         if res.face_colors:
             from collections import Counter
 

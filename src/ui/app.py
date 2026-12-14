@@ -124,6 +124,60 @@ def _machine(win, plate: str) -> str:
     return f"{added} opérations"
 
 
+def _shape_creator(win, plate: str, out: Path) -> str:
+    """Forme normalisée du créateur posée dans l'atelier, puis recotée depuis l'usinage sélectionné."""
+    from ..core.standard_shapes import SHAPES
+
+    v, m = win.viewport, win.viewport.machining
+    m.open_creator()
+    m.creator.tabs.setCurrentIndex(2)
+    for key in SHAPES:
+        m.creator._pick_standard(key)
+        if not m.creator.use.isEnabled():
+            raise RuntimeError(f"{key} : {m.creator.summary.text()}")
+    m.creator._pick_standard("db9_front")
+    m.creator.grab().save(str(out / "shape_creator.png"))
+    m.creator.use.click()
+    part = v.doc.assembly.part(plate)
+    top = max((f for f in v.doc.provider.topology(part).face_infos() if f.kind == "plane"), key=lambda f: (round(f.normal[2], 6), f.area))
+    if not m.start(plate, top.index):
+        raise RuntimeError("face refusée par l'atelier d'usinage")
+    m.set_position("x", 120.0)
+    m.set_position("y", 45.0)
+    m.apply()
+    v.exit_tool()
+    op = v.doc.assembly.part(plate).ops[-1]
+    win.ctl.select([plate])
+    win.ctl.opSelected.emit(plate, op.id)
+    v.render()
+    if m.peeked is None or not m.set_edge_distance("left", 118.0) or abs(m.edge_value("left") - 118.0) > 1e-6:
+        raise RuntimeError("cotes de l'usinage sélectionné indisponibles")
+    v.grab_image(out / "dimensions.png")
+    win.ctl.select([])
+    return op.describe()
+
+
+def _composed_step(win, lib, out: Path) -> str:
+    """Le STEP exporté, relu comme un modèle fournisseur composé : arborescence, éditeur, empreinte par sous-pièce."""
+    from ..core import bodies as bd
+    from ..core.component import ComponentDefinition
+    from ..core.step_io import import_cad
+    from .component_editor import ComponentEditor
+
+    res = import_cad(out / "selftest.step")
+    if not bd.is_composed(res.bodies):
+        raise RuntimeError("arborescence du STEP perdue")
+    d = ComponentDefinition(name=res.name, face_colors=dict(res.face_colors), bodies=list(res.bodies))
+    ed = ComponentEditor(lib, res.shape, d, True, win.ctl, win)
+    ed.show()
+    first = bd.leaves(ed.d.bodies)[0]
+    ed.bodies_tab.items[first.id].setSelected(True)
+    ed.bodies_tab.toggle_visible()
+    ed.grab().save(str(out / "editor_bodies.png"))
+    ed.reject()
+    return f"{len(bd.leaves(res.bodies))} corps"
+
+
 def _export2d(win, out: Path) -> str:
     d = win.show_export2d(view="top")
     d.update_preview()
@@ -209,6 +263,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
         step("ViewCube", lambda: [win.viewport.apply_cube_hit(h) for h in (("cube", (1, -1, 1)), ("control", "left"), ("control", "home"))] and None)
         step("déplacer / transformer", lambda: (ctl.select([fid]), win.viewport.set_tool("move"), win.viewport.apply_move((5.0, 0.0, 0.0), 2, 90.0)) and None)
         step("usinage visuel", lambda: _machine(win, plate))
+        step("créateur de formes", lambda: _shape_creator(win, plate, out))
         mass, _cog = doc.total_mass()
         lines.append(f"    masse totale : {mass:.1f} g")
         if rj:
@@ -243,6 +298,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
                 ed.grab().save(str(out / "editor.png"))
                 ed.reject()
             step("éditeur de composant", _editor)
+        step("STEP composé", lambda: _composed_step(win, lib, out))
         missing = [f.name for f in (out / n for n in ("selftest.step", "selftest.svg", "selftest.dxf", "selftest.3mf", "selftest.stl",
                                                      "selftest.glb", "selftest.csv", "selftest.sasm", "selftest.sasmz", "export2d.svg", "export2d.dxf"))
                    if not f.exists() or f.stat().st_size == 0]

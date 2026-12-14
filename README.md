@@ -25,7 +25,7 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 
 ## Prise en main rapide
 
-1. **Support** : *Visserie ▸ Platine…* crée une façade, par exemple 160 × 100 × 3 mm en aluminium.
+1. **Support** : le bouton *Platine* crée une façade, par exemple 160 × 100 × 3 mm en aluminium.
 2. **Composant** : ouvrir la **Bibliothèque** (`F3`), puis double-cliquer un composant ou le glisser sur une face. S'il est déposé sur une face plane, il s'y aimante directement.
 3. **Aimant 2 clics** (`M`) :
    1. cliquer un connecteur de la pièce mobile (ancre, centre de trou, milieu d'arête…) ;
@@ -41,15 +41,19 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
    - *Déplacer* (`T`) affiche le Gizmo et des champs numériques. Un groupe se déplace d'un seul bloc.
    - *Trou sur trou* (`Maj+H`) : cliquer un trou de la pièce à déplacer, puis le trou cible. Options *Inverser*, *Face contre face* et *Décalage*.
    - *Bord sur bord* (`Maj+B`) : cliquer un bord de la pièce à déplacer, puis le bord de référence, avec un décalage en mm si besoin.
-   - Pour quitter un outil : flèche *Retour* du ruban ou de la mini-barre, `Échap`, ou clic droit bref.
+   - Pour quitter un outil : flèche *Retour* de la barre d'outils ou de la mini-barre, `Échap`, ou clic droit bref.
 6. **Usinage** :
    - *Percer l'empreinte* découpe le profil du composant dans sa paroi, avec le jeu réglable.
    - *Usinage* (`P`) puis clic sur une face plane : la vue se place face à la paroi et l'empreinte suit le pointeur avec ses cotes. Formes disponibles : trou, rectangle, oblong, polygone, encoche.
    - Un clic pose l'empreinte, les champs du panneau droit l'ajustent (distances aux bords, point coté, répétition), `Entrée` valide.
+   - Cliquer une arête (*Gauche*, *Droite*, *Haut*, *Bas*) pour mesurer depuis elle, et choisir *Centre de la découpe* ou *Bord extérieur de la découpe*.
+   - Cliquer une cote dans la vue pour saisir sa valeur. C'est aussi possible plus tard : sélectionner l'usinage dans l'arborescence suffit à réafficher ses cotes.
+   - *Formes* ouvre le **créateur d'empreinte** : tracé sur grille millimétrée, import d'un contour DXF ou SVG à l'échelle 1:1, ou forme normalisée (Sub-D 9/15/25, RJ45, USB-B, USB-C, trou en D, ventilateurs 40, 60 et 80 mm).
    - Chaque opération reste éditable dans l'arborescence, sous la pièce.
 7. **Contrôle** : *Collisions* (`F7`) surligne les collisions solides en rouge et les intrusions dans les zones Keep-Out en orange.
-8. **Exports** (`Ctrl+E`) : une seule fenêtre pour les formats 3D, l'image et la nomenclature, sur tout le projet ou sur la sélection.
-9. **Plans SVG et DXF** (`Ctrl+Maj+E`) : cocher les pièces, choisir l'orientation, vérifier l'aperçu et ses dimensions, puis enregistrer à l'échelle 1:1.
+8. **Barres d'outils** : les six barres se déplacent, s'ancrent sur les quatre bords ou flottent. Clic droit sur une barre pour en masquer une ou réinitialiser la disposition, qui est mémorisée.
+9. **Exports** (`Ctrl+E`) : une seule fenêtre pour les formats 3D, l'image et la nomenclature, sur tout le projet ou sur la sélection.
+10. **Plans SVG et DXF** (`Ctrl+Maj+E`) : cocher les pièces, choisir l'orientation, vérifier l'aperçu et ses dimensions, puis enregistrer à l'échelle 1:1.
 
 ### Bibliothèque partagée sur le réseau
 
@@ -66,9 +70,10 @@ Les écritures sont atomiques (fichier temporaire puis remplacement). Si le part
 *Bibliothèque ▸ Nouveau depuis STEP…* convertit le modèle en millimètres, qu'il soit en mètres ou en pouces. L'éditeur isolé permet ensuite de :
 
 - **Recaler** l'origine et l'orientation : base, centre, face d'appui ou rotations de 90°.
+- Trier les **sous-pièces** d'un STEP composé : masquer ou supprimer celles qui ne servent pas, les recolorer, cocher celles qui percent la paroi.
 - **Colorer** les faces avec la palette MatLib, ou une couleur RVB avec opacité.
 - Placer les **ancres** d'aimantation.
-- Définir l'**empreinte** de découpe et la **zone Keep-Out**.
+- Définir l'**empreinte** de découpe (automatique, tableau ou créateur de formes) et la **zone Keep-Out**.
 
 Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maître met à jour toutes ses instances : couleurs, métadonnées, ancres, Keep-Out.
 
@@ -116,6 +121,7 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 | SnapBox Classique | glisser bouton gauche dans le vide, ou bouton droit | glisser bouton milieu |
 
 - Le clic gauche sélectionne, la molette zoome vers le curseur.
+- Dans tous les profils, molette enfoncée + clic droit : orbite immédiate.
 - Un clic droit bref ouvre le menu ; un glissement droit ne l'ouvre jamais.
 - Le ViewCube, en haut à droite, oriente la vue : faces, arêtes et coins cliquables, flèches pour tourner de 90°, maison pour la vue isométrique.
 
@@ -161,7 +167,7 @@ uv pip install --python .venv\Scripts\python.exe -r requirements-dev.txt
 .venv\Scripts\python.exe build\build_portable.py
 ```
 
-La dernière commande produit `dist\SnapBox\SnapBox.exe` et `dist\SnapBox-win64-portable.zip`, puis lance l'auto-test de l'exécutable.
+La dernière commande produit `dist\SnapBox\SnapBox.exe` et `dist\SnapBox-win64-portable.zip`, puis lance l'auto-test de l'exécutable. Vos fichiers déjà présents dans `dist\SnapBox` (bibliothèque, réglages, sauvegardes, modèles) ne sont ni modifiés ni mis dans l'archive. Si SnapBox est ouvert pendant la compilation, la nouvelle version attend dans `dist\nouveau` : fermez l'application, puis relancez le script avec `--install-only`.
 
 `python -m src.main --selftest` construit l'interface et assemble une démo. Il usine, contrôle les collisions et produit tous les exports, puis quitte avec le code 0 si tout est correct.
 

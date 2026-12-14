@@ -8,7 +8,7 @@ from vtkmodules.vtkRenderingCore import vtkRenderer, vtkRenderWindow, vtkWindowT
 from vtkmodules.vtkRenderingOpenGL2 import vtkOpenGLRenderer  # noqa: F401
 
 from . import gl_support
-from .camera import STANDARD_VIEWS, set_view
+from .camera import STANDARD_VIEWS, frame_depth, set_view
 from .scene import SceneView, apply_background
 
 RESOLUTIONS = {"Full HD (1920×1080)": (1920, 1080), "4K (3840×2160)": (3840, 2160), "HD (1280×720)": (1280, 720)}
@@ -65,7 +65,6 @@ def render_png(document, path: Path | str, width: int = 1920, height: int = 1080
             cam.SetParallelScale(camera_state["scale"])
         if camera_state.get("angle"):
             cam.SetViewAngle(camera_state["angle"])
-        ren.ResetCameraClippingRange()
     else:
         cam.SetParallelProjection(True)
         direction, up, _label, _key = STANDARD_VIEWS.get(view, STANDARD_VIEWS["iso"])
@@ -76,7 +75,7 @@ def render_png(document, path: Path | str, width: int = 1920, height: int = 1080
             ren.ResetCamera(bounds)
             cam.SetParallelProjection(True)
             set_view(cam, direction, up, bounds, margin=0.9 if width >= height else 1.1)
-        ren.ResetCameraClippingRange()
+    frame_depth(ren)
     win.Render()
     w2i = vtkWindowToImageFilter()
     w2i.SetInput(win)

@@ -318,3 +318,237 @@ def test_random_events_do_not_crash(tmp_path):
             g.pump()
         v.exit_tool()
     """, 600)
+
+
+def test_wheel_button_pans_then_orbits_with_the_right_button(tmp_path):
+    """Molette enfoncée : panoramique dès le premier pixel ; clic droit ajouté : orbite aussitôt. Ni sélection 3D, ni menu."""
+    run(tmp_path, """
+        a = g.plate(120, 80, 4, (0, 0, 0)); v.view("iso"); v.fit()
+        L, M, R = Qt.LeftButton, Qt.MiddleButton, Qt.RightButton
+        cam = v.renderer.GetActiveCamera(); picks = []; original = v.pick
+        v.pick = lambda *args, **k: picks.append(1) or original(*args, **k)
+        state = lambda: (cam.GetFocalPoint(), cam.GetDirectionOfProjection())
+        far = lambda p, q: max(abs(i - j) for i, j in zip(p, q)) > 1e-6
+        c = QPoint(500, 400); picks.clear()
+        f0, d0 = state(); g.mouse("press", c, M); g.mouse("move", c + QPoint(1, 0), held=M)
+        f1, d1 = state(); assert far(f0, f1) and not far(d0, d1), "panoramique au premier pixel"
+        g.mouse("press", c + QPoint(1, 0), R, held=M | R); g.mouse("move", c + QPoint(2, 1), held=M | R)
+        f2, d2 = state(); assert far(d1, d2), "orbite dès que le clic droit s'ajoute"
+        g.mouse("release", c + QPoint(2, 1), R, held=M); g.mouse("move", c + QPoint(9, 1), held=M)
+        f3, d3 = state(); assert not far(d2, d3) and far(f2, f3), "retour au panoramique"
+        g.mouse("release", c + QPoint(9, 1), M)
+        # ordre inverse : droit d'abord, puis la molette, sans bouger : jamais de menu
+        g.mouse("press", c, R); g.mouse("press", c, M, held=M | R); g.mouse("move", c + QPoint(1, 1), held=M | R)
+        assert far(state()[1], d3)
+        g.mouse("release", c, R, held=M); g.mouse("release", c, M)
+        assert not g.menus and not picks, (g.menus, picks)
+        g.click(g.at((-500, 0, 0)) if False else QPoint(40, 600), R); assert len(g.menus) == 1, "le clic droit bref garde son menu"
+        # une petite pièce cadrée, puis une très grande : la caméra ne doit pas rester dans la matière
+        big = g.plate(900, 700, 300, (-400, -300, -100)); v.render()
+        near, far_plane = cam.GetClippingRange(); d = cam.GetDirectionOfProjection(); b = g.bounds(big)
+        depths = [tf.dot(tf.sub((x, y, z), cam.GetPosition()), d) for x in (b[0], b[3]) for y in (b[1], b[4]) for z in (b[2], b[5])]
+        assert 0 < near <= min(depths) + 1e-6 and max(depths) <= far_plane + 1e-6
+    """)
+
+
+def test_toolbars_move_hide_and_come_back(tmp_path):
+    run(tmp_path, """
+        from PySide6.QtWidgets import QToolBar
+        from src.ui.main_window import TOOLBARS
+        bars = win.toolbars; assert [k for k, _t, _a in TOOLBARS] == list(bars) and len(bars) == 6
+        assert all(b.isMovable() and b.isFloatable() and b.allowedAreas() == Qt.AllToolBarAreas for b in bars.values())
+        def check():
+            for key, _t, names in TOOLBARS:
+                for n in names:
+                    w = bars[key].widgetForAction(win.actions[n]) if n else None
+                    assert n is None or (w is not None and w.isVisible() and w.popupMode() != w.ToolButtonPopupMode.InstantPopup), (key, n)
+        check()
+        win.resize(1100, 700); g.pump(50); assert win.width() == 1100, win.width(); check()
+        assert bars["align"].toolButtonStyle() == Qt.ToolButtonIconOnly, "petite fenêtre : toutes les icônes restent visibles"
+        win.resize(1280, 800); g.pump(50)
+        # une barre ancrée à gauche, une flottante, une masquée : tout revient au lancement suivant
+        win.addToolBar(Qt.LeftToolBarArea, bars["align"]); bars["display"].hide(); win.labels_action.setChecked(False); g.pump(50)
+        win._save_state(); assert ctl.settings.window_state["state"]
+        again = MainWindow(Controller(Settings.load() if hasattr(Settings, "load") else ctl.settings, g.lib)); again.show(); g.pump(50)
+        assert again.toolBarArea(again.toolbars["align"]) == Qt.LeftToolBarArea
+        assert not again.toolbars["display"].isVisible() and not again.labels_action.isChecked()
+        again.reset_layout(); g.pump(50)
+        assert again.toolBarArea(again.toolbars["align"]) == Qt.TopToolBarArea and again.toolbars["display"].isVisible()
+        assert len(again.createPopupMenu().actions()) >= 9
+        again.ctl.document.modified = False; again.close(); g.pump()
+        # une disposition abîmée ou d'une autre version ne gêne pas le démarrage
+        ctl.settings.window_state = {"state": "00ff", "geometry": "zz"}
+        broken = MainWindow(Controller(ctl.settings, g.lib)); broken.show(); g.pump(50)
+        assert all(b.isVisible() for b in broken.toolbars.values())
+        broken.ctl.document.modified = False; broken.close(); g.pump(); g.clear_crash_log()
+        # alignement direct : un clic, sans menu
+        a, b = g.plate(40, 30, 4, (0, 0, 0)), g.plate(20, 20, 4, (100, 50, 0)); ctl.select([a]); ctl.select([b], add=True)
+        win.actions["center_x"].trigger(); g.pump(); ba, bb = g.bounds(a), g.bounds(b)
+        assert abs((ba[0] + ba[3]) - (bb[0] + bb[3])) < 1e-6 and abs((ba[1] + ba[4]) - (bb[1] + bb[4])) > 1
+        win.actions["center_y"].trigger(); g.pump(); ba, bb = g.bounds(a), g.bounds(b); assert abs((ba[1] + ba[4]) - (bb[1] + bb[4])) < 1e-6
+    """)
+
+
+def test_selected_machining_keeps_live_dimensions(tmp_path):
+    """Usinage choisi dans l'arborescence : cotes X et Y dans la vue, saisie sous le curseur, arête de référence cliquable."""
+    run(tmp_path, """
+        m = v.machining
+        a = g.plate(120, 80, 4, (0, 0, 0)); v.view("top"); v.fit(); b = g.bounds(a)
+        v.set_tool("drill"); g.click(g.at((b[0] + 30, b[1] + 40, b[5]))); m.set_tool_values(shape="rect", width=20.0, height=10.0, corner_radius=0.0)
+        m.set_position("x", 40.0); m.set_position("y", 30.0); m.apply(); v.exit_tool(); g.pump()
+        op = g.doc.assembly.part(a).ops[0]
+        win.tree.tree.setCurrentItem(win.tree._sub[("op", a, op.id)]); g.pump()
+        assert m.peeked is not None and not v.scene.selection, "cotes affichées, pièce dans sa couleur"
+        start = {e: m.edge_value(e) for e in ("left", "bottom")}
+        def center(actor):
+            (x, y), r = actor.GetPosition(), v._ratio()  # texte centré sur sa position
+            return QPoint(int(x / r), int(v.vtk.height() - 1 - y / r))
+        def typed(text, key=Qt.Key_Return):
+            assert v.dim_edit.isVisible(); v.dim_edit.setText(text); v.dim_edit.textEdited.emit(text); g.pump()
+            QApplication.sendEvent(v.dim_edit, QKeyEvent(QEvent.KeyPress, key, Qt.NoModifier)); g.pump()
+        # Échap : la position d'avant revient
+        g.click(center(m.labels["left"])); v.dim_edit.setText("55"); v.dim_edit.textEdited.emit("55"); g.pump()
+        assert abs(m.edge_value("left") - 55) < 1e-6, "l'empreinte suit la frappe"
+        typed("60", Qt.Key_Escape); assert abs(m.edge_value("left") - start["left"]) < 1e-6 and not v.dim_edit.isVisible()
+        g.click(center(m.labels["left"])); typed("22,5")
+        assert abs(m.edge_value("left") - 22.5) < 1e-6 and abs(m.edge_value("bottom") - start["bottom"]) < 1e-6
+        assert len(g.doc.assembly.part(a).ops) == 1, "la même opération est recotée"
+        ctl.undo(); g.pump(); assert abs(m.edge_value("left") - start["left"]) < 1e-6; ctl.redo(); g.pump()
+        # clic sur le nom d'une arête : elle devient l'origine
+        g.click(center(m.tags["right"])); assert m.shown.ref_u == "max"
+        right = m.edge_value("right"); assert abs(right - (120 - 22.5)) < 1e-6, right
+        m.measure_from(True); g.pump(); assert abs(m.edge_value("right") - (right - 10)) < 1e-6, "bord extérieur : moins la demi-largeur"
+        g.click(center(m.labels["right"])); typed("pas un nombre"); assert abs(m.edge_value("right") - (right - 10)) < 1e-6
+        g.click(center(m.labels["right"])); typed("5"); assert abs(m.edge_value("right") - 5) < 1e-6
+        g.click(g.at((b[0] + 8, b[4] - 8, b[5]))); assert m.peeked is None and v.scene.selection == {a}, "un clic sur la pièce revient à elle"
+        assert [i.text(0)[:7] for i in win.tree.tree.selectedItems()] == ["Platine"], (win.tree.tree.selectedItems(), win.tree._items)
+        win.tree.tree.setCurrentItem(win.tree._sub[("op", a, op.id)]); g.pump(); ctl.run(C.RemoveOp(a, op.id)); g.pump(); assert m.peeked is None
+        # même saisie au clic pour les cotes d'un composant posé sur la paroi
+        rid = ctl.insert_library(next(e.uuid for e in g.lib.search("RJ45"))); part = g.doc.assembly.part
+        top = max((f for f in g.doc.provider.topology(part(a)).face_infos() if f.kind == "plane"), key=lambda f: (round(f.normal[2], 6), f.area))
+        anchor = next(i for i in g.doc.provider.info(part(rid)).anchors if i.kind == "mount")
+        ctl.run(C.MateNodes(rid, (anchor.origin, anchor.normal, anchor.xdir), a, (top.center, top.normal, top.xdir), support=(top.center, top.normal, top.xdir, top.uv_bounds)))
+        ctl.select([rid]); v.view("top"); v.fit(); g.pump(); item = next(i for i in v.dim_items if i.get("axis") == "u")
+        g.click(center(item["actor"])); typed("31"); assert abs(part(rid).constraint.du - 31) < 1e-6, part(rid).constraint
+    """)
+
+
+def test_supplier_assembly_unfolds_in_the_tree(tmp_path):
+    run(tmp_path, """
+        from step_factory import write_nested_step
+        from src.core import bodies as bd
+        a = ctl.import_cad_file(write_nested_step(r"%s")); g.pump()
+        folder = lambda: next(it for it in (win.tree._items[a].child(i) for i in range(win.tree._items[a].childCount())) if it.data(0, Qt.UserRole + 1) == "bodies" or "Sous" in it.text(0))
+        assert "(3)" in folder().text(0) and folder().childCount() == 0, "contenu créé à l'ouverture seulement"
+        folder().setExpanded(True); g.pump()
+        part = g.doc.assembly.part(a); bodies = g.doc.provider.bodies(part); board = next(b for b in bodies if b.name == "Carte")
+        item = win.tree._sub[("body", a, board.id)]; assert item.childCount() == 2
+        win.tree.tree.setCurrentItem(item); g.pump(); assert v.scene.focus and v.scene.focus[0] == a and ctl.selection == [a]
+        full = g.doc.provider.visible_mesh(part).n_triangles
+        item.setCheckState(0, Qt.Unchecked); g.pump(50)
+        assert g.doc.provider.visible_mesh(g.doc.assembly.part(a)).n_triangles < full and "2 masqu" in folder().text(0)
+        ctl.undo(); g.pump(50); assert g.doc.provider.visible_mesh(g.doc.assembly.part(a)).n_triangles == full
+        ctl.run(C.SetBlock([a], True)); g.pump(50); assert not any("Sous" in win.tree._items[a].child(i).text(0) for i in range(win.tree._items[a].childCount()))
+        ctl.run(C.SetBlock([a], False)); g.pump(50); assert folder()
+        win.tree.tree.setCurrentItem(win.tree._sub[("body", a, board.id)]); g.pump(); ctl.select([a]); ctl.delete_selection(); g.pump(50)
+        for _ in range(3): ctl.undo(); g.pump(); ctl.redo(); g.pump()
+    """ % str(tmp_path / "coffret.step").replace("\\", "/"))
+
+
+def test_shape_creator_draws_imports_and_machines(tmp_path):
+    run(tmp_path, """
+        from src.core import profile2d as p2
+        import os
+        m = v.machining; a = g.plate(160, 90, 3, (0, 0, 0)); v.view("top"); v.fit(); b = g.bounds(a)
+        m.open_creator(); c = m.creator; cv = c.canvas; g.pump(50); assert c.isVisible() and not c.use.isEnabled()
+        def ev(kind, x, y, button=Qt.LeftButton, mods=Qt.NoModifier):
+            p = cv.to_px(x, y); held = button if kind != "release" else Qt.NoButton
+            QApplication.sendEvent(cv, QMouseEvent(KINDS[kind], p, cv.mapToGlobal(p), Qt.NoButton if kind == "move" else button, held, mods)); g.pump()
+        def click(x, y): ev("press", x, y); ev("release", x, y)
+        def key(k, mods=Qt.NoModifier): QApplication.sendEvent(cv, QKeyEvent(QEvent.KeyPress, k, mods)); g.pump()
+        c._choose_tool("line")
+        for x, y in ((0, 0), (12.2, 0.1), (12, 8), (0, 8)): click(x, y)
+        assert c.use.isEnabled(), "un tracé ouvert se referme tout seul"
+        click(0, 0); s = cv.sketch; assert len(s.contours) == 1 and abs(p2.area(s.contours[0]) - 96) < 1e-6, s.contours
+        c.corner.setValue(2.0); c._choose_tool("fillet"); click(12, 8); c._choose_tool("chamfer"); click(0, 8)
+        import math
+        assert abs(p2.area(s.contours[0]) - (96 - (4 - math.pi) - 2)) < 1e-6
+        c.corner.setValue(50.0); click(0, 0); assert "grand" in c.summary.text() and len(s.contours[0]) == 6
+        c._choose_tool("edit"); ev("press", 0, 0); ev("move", -3, 0); ev("release", -3, 0); assert s.contours[0][0][:2] == (-3.0, 0.0)
+        key(Qt.Key_Z, Qt.ControlModifier); assert s.contours[0][0][:2] == (0.0, 0.0)
+        c.table.item(1, 0).setText("14"); g.pump(); assert s.contours[0][1][0] == 14.0
+        c.table.item(1, 0).setText("abc"); g.pump(); assert s.contours[0][1][0] == 14.0
+        key(Qt.Key_Delete); c._choose_tool("arc"); click(30, 0); click(40, 0); click(35, -5); key(Qt.Key_Escape)
+        # import d'un contour
+        svg = os.path.join(os.environ["SNAPBOX_APP_ROOT"], "forme.svg")
+        open(svg, "w").write('<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" viewBox="0 0 40 20"><path d="M0 0H30V10H0Z"/><circle cx="15" cy="5" r="2"/></svg>')
+        c.tabs.setCurrentIndex(1); assert c.load_file(svg); g.pump()
+        assert c.found.count() == 2 and len(s.contours) == 1 and p2.bounds(s.contours)[1] - p2.bounds(s.contours)[0] == 30.0
+        c.factor.setValue(2.0); g.pump(); assert abs(abs(p2.area(s.contours[0])) - 1200) < 1e-6
+        open(svg, "w").write("<svg"); assert not c.load_file(svg) and "forme.svg" in c.summary.text()
+        # forme normalisée, puis pose dans l'atelier
+        c.tabs.setCurrentIndex(2)
+        from src.core.standard_shapes import SHAPES
+        for k in SHAPES: c._pick_standard(k); assert c.use.isEnabled(), k
+        c._pick_standard("fan40"); g.pump(); assert len(s.contours) == 5
+        c.use.click(); g.pump(); assert not c.isVisible() and v.tool == "drill"
+        g.click(g.at((b[0] + 60, b[1] + 45, b[5]))); g.pump(); assert m.active and m.session.spec.shape == "profile"
+        before = g.doc.provider.volume(g.doc.assembly.part(a))[0]; m.set_position("x", 60.0); m.apply(); g.pump()
+        part = g.doc.assembly.part(a); assert len(part.ops) == 1 and not g.doc.provider.machining_errors(part)
+        assert g.doc.provider.volume(part)[0] < before - 3000
+        v.exit_tool(); win.edit_op(a, part.ops[0].id); g.pump(); assert m.session.spec.shape == "profile" and len(m.session.spec.profile) == 5
+        m.open_creator(); g.pump(); assert len(cv.sketch.contours) == 5; c.close(); v.exit_tool()
+    """)
+
+
+def test_component_editor_sub_parts(tmp_path):
+    """STEP composé dans l'éditeur : corps choisi dans l'aperçu, masqué, supprimé, rétabli, recoloré, empreinte, compilation."""
+    run(tmp_path, """
+        from step_factory import write_nested_step
+        from src.core import bodies as bd, geometry as geo, profile2d as p2
+        from src.core.component import ComponentDefinition
+        from src.core.step_io import import_cad
+        from src.ui.component_editor import ComponentEditor
+        res = import_cad(write_nested_step(r"%s"))
+        d = ComponentDefinition(name=res.name, face_colors=dict(res.face_colors), bodies=list(res.bodies))
+        ed = ComponentEditor(g.lib, res.shape, d, True, ctl, win); ed.show(); g.pump(50); tab = ed.bodies_tab
+        assert ed.tabs.currentWidget() is tab and ed.width() >= 1200
+        def mouse(kind, pos, button=Qt.LeftButton, held=None, mods=Qt.NoModifier):
+            held = (button if kind == "press" else Qt.NoButton) if held is None else held
+            QApplication.sendEvent(ed.vtk, QMouseEvent(KINDS[kind], QPointF(pos), ed.vtk.mapToGlobal(QPointF(pos)), Qt.NoButton if kind == "move" else button, held, mods)); g.pump()
+        ed._view("top"); g.pump()
+        x, y = world_to_display(ed.renderer, (35, 25, 2))[:2]; r = ed._ratio(); at = QPoint(int(x / r), int(ed.vtk.height() - 1 - y / r))
+        mouse("press", at); mouse("release", at)
+        cover = next(b for b in ed.d.bodies if b.is_leaf and b.name.startswith("Capot")); board = next(b for b in ed.d.bodies if b.name == "Carte")
+        assert tab.selected() == [cover.id] and ed.selected_faces == set(cover.faces), tab.selected()
+        # mêmes gestes que la vue principale
+        cam = ed.renderer.GetActiveCamera(); f0, d0 = cam.GetFocalPoint(), cam.GetDirectionOfProjection(); M, R = Qt.MiddleButton, Qt.RightButton
+        mouse("press", at, M); mouse("move", at + QPoint(1, 0), held=M); assert cam.GetFocalPoint() != f0 and cam.GetDirectionOfProjection() == d0
+        mouse("press", at, R, held=M | R); mouse("move", at + QPoint(3, 3), held=M | R); assert cam.GetDirectionOfProjection() != d0
+        mouse("release", at, R, held=M); mouse("release", at, M); assert tab.selected() == [cover.id]
+        tab.paint((0.0, 1.0, 0.0, 1.0)); assert all(ed.d.face_colors[f] == (0.0, 1.0, 0.0, 1.0) for f in cover.faces)
+        triangles = ed.polydata.GetNumberOfCells()
+        tab.items[board.id].setCheckState(0, Qt.Unchecked); g.pump(); assert ed.polydata.GetNumberOfCells() < triangles and not any(b.visible for b in bd.leaves(ed.d.bodies, board.id))
+        tab.items[board.id].setCheckState(0, Qt.Checked); g.pump(); assert ed.polydata.GetNumberOfCells() == triangles
+        # suppression, recalage, rétablissement : couleurs et positions suivent
+        ed._origin_base(); g.pump(); tab.select_face(cover.faces[0]); tab.delete(); g.pump()
+        assert len(bd.leaves(ed.d.bodies)) == 2 and len(ed.topo.faces) == 6 and all(c[2] > 0.5 for c in ed.d.face_colors.values()), ed.d.face_colors
+        tab.restore(); g.pump(); assert len(ed.topo.faces) == 12 and ed.d.face_colors[cover.faces[0]] == (0.0, 1.0, 0.0, 1.0)
+        assert abs(geo.bounds(ed.shape, False)[2]) < 1e-3, "le recalage est conservé"
+        # empreinte : seules les broches percent, l'appui étant sous elles
+        ed.d.anchors = []; ed._origin_base(); from src.core.component import Anchor
+        ed.d.anchors = [Anchor("Appui", (0, 0, 20.0), (0, 0, 1.0), (1, 0, 0), "mount")]
+        tab.items[board.id].setCheckState(2, Qt.Checked); g.pump(); ed._auto_cutout(); g.pump()
+        cut = ed._cutout_from_table(); assert [(f.shape, round(f.diameter, 3)) for f in cut.features] == [("circle", 3.0)] * 2, cut.features
+        # créateur de formes : contour libre conservé par le tableau
+        ed.open_creator(); g.pump(); assert len(ed.creator.canvas.sketch.contours) == 2
+        ed.creator._replace([p2.polygon([(0, 0), (20, 0), (10, 15)])]); ed.creator.recenter.setChecked(False); ed.creator.use.click(); g.pump()
+        (f,) = ed._cutout_from_table().features; assert f.shape == "path" and [p[:2] for p in f.points] == [(0, 0), (20, 0), (10, -15)], f.points
+        ed.f_name.setText("Coffret"); ed.compile(); g.pump()
+        back = Library(g.lib.directory); back.refresh(); saved = back.definition(ed.d.uuid)
+        assert saved.cutout.features[0].shape == "path" and len(saved.bodies) == len(ed.d.bodies) and sum(b.cutout for b in saved.bodies) == 2
+        # modèle maître existant : géométrie immuable, mais corps masquables
+        again = ComponentEditor(g.lib, g.lib.shape(ed.d.uuid), g.lib.definition(ed.d.uuid), False, ctl, win); again.show(); g.pump()
+        again.bodies_tab.items[cover.id].setSelected(True); g.pump(); assert not again.bodies_tab.buttons["delete"].isEnabled() and again.bodies_tab.buttons["hide"].isEnabled()
+        again.reject(); g.pump()
+    """ % str(tmp_path / "coffret.step").replace("\\", "/"))

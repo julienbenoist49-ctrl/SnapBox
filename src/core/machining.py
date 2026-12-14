@@ -153,7 +153,9 @@ def build_tools(op: MachiningOp, through_length: float) -> list[TopoDS_Shape]:
             elif f.shape == "obround":
                 face = geo.obround_face(f.width + 2 * c, f.height + 2 * c, local)
             elif f.shape == "polygon" and len(f.points) >= 3:
-                face = geo.polygon_face(f.points, local)
+                face = geo.path_face(f.points, local, c) if c > 0 else geo.polygon_face(f.points, local)
+            elif f.shape == "path" and len(f.points) >= 2:
+                face = geo.path_face(f.points, local, c)
             else:
                 face = geo.rect_face(f.width + 2 * c, f.height + 2 * c, f.corner_radius + (c if f.corner_radius > 0 else 0.0), local)
             tools.append(geo.prism(face, tf.scale(direction, length)))
