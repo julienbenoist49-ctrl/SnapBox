@@ -86,6 +86,45 @@ def test_offscreen_png_fullhd_and_alpha(tmp_path, backend):
     assert 0 in alphas and 255 in alphas
 
 
+def test_image_of_current_view_is_never_cut(tmp_path):
+    """« Vue actuelle » : une image plus étroite que la vue 3D gardait la hauteur de la vue et perdait ses bords (image coupée).
+    Tout ce que montrait la vue reste dans l'image ; « Cadrer l'ensemble » recentre sur toutes les pièces avec 8 % de marge."""
+    code = textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {str(ROOT)!r})
+        from src.core.document import Document
+        from src.core.settings import Settings
+        from src.core import commands as C
+        from src.render.offscreen import render_png
+        doc = Document(None, Settings())
+        doc.execute(C.InsertGenerated("plate", {{"width": 300, "height": 200, "thickness": 3}}))
+        # vue 3D large (1600 x 600 px) en vue de dessus, la platine entière visible
+        wide = {{"parallel": True, "position": (0, 0, 800), "focal": (0, 0, 0), "up": (0, 1, 0), "scale": 110.0, "angle": 30.0,
+                 "aspect": 1600 / 600}}
+        render_png(doc, {str(tmp_path / 'view.png')!r}, 400, 400, transparent=True, camera_state=wide)
+        zoomed = dict(wide, scale=40.0, focal=(120, 0, 0), position=(120, 0, 800))
+        render_png(doc, {str(tmp_path / 'fit.png')!r}, 400, 400, transparent=True, camera_state=zoomed, fit=True)
+        print("RENDER_OK")
+    """)
+    proc = _run(code, {"SNAPBOX_APP_ROOT": str(tmp_path)}, 300)
+    if proc.returncode != 0 or "RENDER_OK" not in proc.stdout:
+        if _gl_unavailable(proc) or os.environ.get("SNAPBOX_NO_GL"):
+            pytest.skip("contexte OpenGL indisponible sur cette machine")
+        pytest.fail(f"rendu hors écran en échec :\n{proc.stdout}\n{proc.stderr}")
+
+    def margins(name):
+        rows = _decode_rgba((tmp_path / name).read_bytes(), 400, 400)
+        xs = [x for y in range(400) for x in range(400) if rows[y][4 * x + 3] > 10]
+        ys = [y for y in range(400) if any(rows[y][4 * x + 3] > 10 for x in range(0, 400, 2))]
+        return min(xs), 399 - max(xs), min(ys), 399 - max(ys)
+
+    left, right, bottom, top = margins("view.png")
+    assert min(left, right, bottom, top) > 0, ("platine coupée", left, right, bottom, top)
+    left, right, bottom, top = margins("fit.png")
+    assert min(left, right, bottom, top) > 0 and abs(left - right) <= 2, ("cadrer l'ensemble : centré, rien de coupé", left, right)
+    assert 8 <= left <= 30, ("marge d'environ 8 %", left)
+
+
 def _decode_rgba(data: bytes, w: int, h: int) -> list[bytearray]:
     """Décodage PNG 8 bits RGBA minimal (dé-filtrage None/Sub/Up/Average/Paeth)."""
     raw = zlib.decompress(b"".join(_chunks(data, b"IDAT")))

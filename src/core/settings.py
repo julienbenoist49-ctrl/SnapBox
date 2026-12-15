@@ -24,6 +24,8 @@ class AssemblySettings:
     snap_slide: bool = True  # Snap & Slide (G) : glissement guidé sur paroi, rail DIN ou baie
     slide_gap: float = 0.0  # jeu entre deux modules juxtaposés, mm
     rack_u_snap: bool = True  # crans de 1U (44,45 mm) dans une baie 19"
+    snap_edges_first: bool = False  # Snap & Slide : arêtes avant trous (comme Alt maintenue)
+    live_dims: bool = True  # bouton Cotes : cotes X / Y / Z et écart au voisin pendant le glissement
 
 
 @dataclass
@@ -58,6 +60,7 @@ class Settings:
     library_read_only: bool = False
     projects_dir: str = ""
     exports_dir: str = ""
+    check_file_associations: bool = True  # SnapBox.exe portable : .sasm / .sasmz / .scmp repris au démarrage si besoin
     assembly: AssemblySettings = field(default_factory=AssemblySettings)
     display: DisplaySettings = field(default_factory=DisplaySettings)
     fabrication: FabricationSettings = field(default_factory=FabricationSettings)

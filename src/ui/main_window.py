@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QToolBar,
+    QToolButton,
     QWidget,
 )
 
@@ -27,6 +28,7 @@ from ..core.library import Library
 from ..core.materials import all_materials
 from ..core.paths import APP_VERSION
 from ..core.project import SASM_EXT, SASMZ_EXT
+from ..core.scmp import SCMP_EXT
 from ..core.step_io import CAD_EXTENSIONS
 from ..render.scene import DISPLAY_MODES
 from .dialogs import CollisionsDialog, DuplicateDialog, MeasureDialog, MirrorDialog, PartsDialog, PatternDialog
@@ -151,8 +153,17 @@ class MainWindow(QMainWindow):
           "Aimant 2 clics : connecteur mobile puis connecteur cible", checkable=True)
         A("snap_slide", "Snap && Slide", "snap_slide", c.set_snap_slide, "G",
           "Snap & Slide (glissement guidé) : une pièce glissée se colle à sa paroi, se clipse sur un rail DIN ou entre dans une "
-          "baie 19\" par crans de 1U, et se juxtapose à ses voisines. Coupé : placement libre", checkable=True, short="Snap&&Slide")
+          "baie 19\" par crans de 1U, et se juxtapose à ses voisines.\nSur une face : ses trous se centrent sur ceux de la face, "
+          "puis ses bords s'alignent (priorité trou > arête > face ; Alt ou la flèche du bouton : arêtes d'abord).\n"
+          "Coupé : placement libre", checkable=True, short="Snap&&Slide")
         self.actions["snap_slide"].setChecked(bool(c.settings.assembly.snap_slide))
+        slide_menu = QMenu(self)
+        self.edges_first_action = slide_menu.addAction("Arêtes d'abord (comme Alt maintenue)")
+        self.edges_first_action.setCheckable(True)
+        self.edges_first_action.setChecked(bool(c.settings.assembly.snap_edges_first))
+        self.edges_first_action.setToolTip("Priorité aux arêtes : bords de la face et des voisines avant les trous, portée de 12 mm")
+        self.edges_first_action.toggled.connect(_safe_slot("Arêtes d'abord", c.set_edges_first))
+        self.actions["snap_slide"].setMenu(slide_menu)
         A("align_hole", "Trou sur trou (coaxialité)", "coaxial", lambda on: self.viewport.set_tool("align_hole" if on else "select"), "Shift+H",
           "Aligner Trou-Trou : axes de deux trous ou cylindres confondus, en 2 clics", checkable=True, short="Trou-Trou")
         A("align_edge", "Bord sur bord (affleurement)", "coplanar", lambda on: self.viewport.set_tool("align_edge" if on else "select"), "Shift+B",
@@ -163,7 +174,13 @@ class MainWindow(QMainWindow):
           "Centrer Y : la pièce au milieu de sa paroi (haut/bas), ou les pièces sélectionnées sur la première", short="Centrer Y")
         A("distribute", "Répartir", "distribute", self.distribute_selection, None,
           "Répartir : écarts égaux entre les pièces sélectionnées (3 au minimum), dans leur direction d'étalement")
-        A("dims", "Cotes", "ruler", self.edit_dims, "C", "Recoter aux bords de la paroi (valeur modifiable à tout moment)")
+        A("dims", "Cotes", "ruler", c.set_live_dims, "C",
+          "Cotes en direct (C) : pendant un glissement Snap & Slide ou un dépôt depuis la bibliothèque, affiche les distances "
+          "X / Y aux bords de la face support, le décollement Z et l'écart à la voisine la plus proche.\n"
+          "Une pièce posée et sélectionnée garde ses cotes aux bords : cliquez une valeur pour la modifier "
+          "(ou « Recoter aux bords » dans le menu flottant).", checkable=True)
+        self.actions["dims"].setChecked(bool(c.settings.assembly.live_dims))
+        A("redim", "Recoter aux bords", "ruler", self.edit_dims, None, "Modifier la cote aux bords de la pièce posée sélectionnée")
         A("mirror", "Miroir…", "mirror", self.mirror, None, "Symétrie / miroir de la sélection")
         A("duplicate", "Dupliquer", "duplicate", lambda: c.duplicate(), "Ctrl+D", "Dupliquer la sélection")
         A("duplicate_offset", "Dupliquer avec décalage…", "duplicate", self.duplicate_offset)
@@ -227,6 +244,9 @@ class MainWindow(QMainWindow):
             back = bar.widgetForAction(self.actions["exit_tool"])
             if back is not None:
                 back.setObjectName("exitTool")
+            slide = bar.widgetForAction(self.actions["snap_slide"])
+            if isinstance(slide, QToolButton):  # sous-option « arêtes d'abord » : flèche à côté du bouton, le clic reste une bascule
+                slide.setPopupMode(QToolButton.MenuButtonPopup)
             self.toolbars[key] = bar
             self.bars_menu.addAction(bar.toggleViewAction())
         # largeur qu'il faut aux deux rangées d'origine avec leurs libellés : en dessous, les icônes seules, toutes visibles
@@ -295,7 +315,7 @@ class MainWindow(QMainWindow):
         e.addAction("Réinitialiser couleurs et matière", lambda: self.ctl.selection and self.ctl.run(C.ResetOverrides(list(self.ctl.selection))))
         o = mb.addMenu("&Outils")
         self.align_menu = self._build_align_menu()
-        for k in ("library", "fastener", "plate", "din", None, "move", "mate", "snap_slide", "align_hole", "align_edge", "dims", "align", None, "drill",
+        for k in ("library", "fastener", "plate", "din", None, "move", "mate", "snap_slide", "align_hole", "align_edge", "dims", "redim", "align", None, "drill",
                   "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions", None, "exit_tool"):
             if k is None:
                 o.addSeparator()
@@ -357,7 +377,7 @@ class MainWindow(QMainWindow):
         c.documentReset.connect(self._update_status)
         c.selectionChanged.connect(lambda _s: self._update_status())
         c.libraryChanged.connect(lambda _s: self._update_status())
-        c.settingsChanged.connect(lambda: self.actions["snap_slide"].setChecked(bool(c.settings.assembly.snap_slide)))
+        c.settingsChanged.connect(self._sync_assembly_actions)
         v = self.viewport
         v.contextMenuRequested.connect(self.context_menu)
         v.floatingMenuRequested.connect(self.floating_menu)
@@ -516,11 +536,54 @@ class MainWindow(QMainWindow):
             self._open_path(Path(path))
 
     def _open_path(self, path: Path) -> None:
+        if path.suffix.lower() == SCMP_EXT:
+            self.open_component_file(path)
+            return
         if path.suffix.lower() in CAD_EXTENSIONS:
             self.ctl.import_cad_file(path)
             return
         if self.ctl.open_project(path):
             self._update_recent()
+
+    def open_component_file(self, path: Path, ask=None) -> str | None:
+        """Double-clic sur un ``.scmp`` : ouvert dans l'éditeur s'il est dans la bibliothèque active ; sinon copié dedans, sur
+        accord, puis ouvert. Retourne l'UUID du composant ouvert."""
+        import os
+        import shutil
+
+        from ..core.scmp import read_manifest
+
+        ask = ask or (lambda text: QMessageBox.question(self, "Composant SnapBox", text) == QMessageBox.Yes)
+        lib = self.ctl.library
+        try:
+            d = read_manifest(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "Composant SnapBox", f"{path.name} est illisible : {crashlog.summary(exc)}")
+            return None
+        if lib.get(d.uuid) is None:
+            if lib.read_only:
+                QMessageBox.information(self, "Composant SnapBox", f"« {d.name} » n'est pas dans la bibliothèque active, ouverte en "
+                                        "lecture seule : impossible de l'y ajouter.")
+                return None
+            if not ask(f"« {d.name} » n'est pas dans la bibliothèque active :\n{lib.directory}\n\nL'y copier pour l'utiliser ?"):
+                return None
+            target = lib.directory / path.name
+            n = 1
+            while target.exists():
+                target = lib.directory / f"{path.stem}_{n}{SCMP_EXT}"
+                n += 1
+            try:
+                tmp = target.with_name(target.name + ".tmp")
+                shutil.copy2(path, tmp)
+                os.replace(tmp, target)  # écriture atomique : bibliothèque réseau partagée
+            except OSError as exc:
+                QMessageBox.warning(self, "Composant SnapBox", f"Copie impossible dans la bibliothèque : {exc}")
+                return None
+            self.ctl.refresh_library()
+        w = self.show_library()
+        w.populate(keep_categories=False)
+        w.open_editor_for(d.uuid)
+        return d.uuid
 
     def save_project(self) -> bool:
         if self.ctl.document.path is None:
@@ -584,6 +647,15 @@ class MainWindow(QMainWindow):
                 self.ctl.select(created)
                 if gen == "fastener":
                     self.viewport.set_tool("mate")
+
+    def _sync_assembly_actions(self) -> None:
+        a = self.ctl.settings.assembly
+        for action, on in ((self.actions["snap_slide"], a.snap_slide), (self.actions["dims"], a.live_dims),
+                           (self.edges_first_action, a.snap_edges_first)):
+            if action.isChecked() != bool(on):
+                action.blockSignals(True)
+                action.setChecked(bool(on))
+                action.blockSignals(False)
 
     def edit_dims(self) -> None:
         sel = self.ctl.selection
@@ -864,7 +936,7 @@ class MainWindow(QMainWindow):
         """Menu flottant sous le curseur (S / Espace)."""
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { font-size: 11pt; } QMenu::item { padding: 6px 24px 6px 12px; }")
-        for k in ("move", "mate", "align_hole", "align_edge", "center_x", "center_y", "dims", "duplicate", "detach", "footprint", "drill", "measure"):
+        for k in ("move", "mate", "align_hole", "align_edge", "center_x", "center_y", "redim", "duplicate", "detach", "footprint", "drill", "measure"):
             menu.addAction(self.actions[k])
         menu.addMenu(self.align_menu)
         menu.addSeparator()
@@ -888,7 +960,7 @@ class MainWindow(QMainWindow):
     def show_shortcuts(self) -> None:
         QMessageBox.information(self, "Raccourcis clavier", (
             "1 Face · 2 Arrière · 3 Gauche · 4 Droite · 5 Dessus · 6 Dessous · 0 Isométrique · F Centrer\n"
-            "T Déplacer / Transformer · M Aimant 2 clics · R Pivoter 90° (aimant) · C Cotes aux bords\n"
+            "T Déplacer / Transformer · M Aimant 2 clics · R Pivoter 90° (aimant) · G Snap & Slide (Alt : arêtes d'abord) · C Cotes en direct\n"
             "Maj+H Trou sur trou · Maj+B Bord sur bord · P Usinage / Perçage (Entrée : valider) · Maj+M Mesurer\n"
             "X Rayons X · E Vue éclatée · S / Espace Menu flottant · Échap Quitter l'outil\n"
             "Flèches : déplacer la sélection d'un pas (Maj : pas fin)\n"

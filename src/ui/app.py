@@ -13,7 +13,7 @@ from ..core.paths import APP_NAME, APP_VERSION, get_app_root
 
 def _parse(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog=APP_NAME, add_help=True)
-    p.add_argument("project", nargs="?", help="Projet .sasm / .sasmz ou modèle STEP à ouvrir")
+    p.add_argument("project", nargs="?", help="Projet .sasm / .sasmz, composant .scmp ou modèle STEP à ouvrir")
     p.add_argument("--selftest", action="store_true", help="Construit l'interface, assemble une démo, exporte, puis quitte")
     p.add_argument("--selftest-out", default="", help="Dossier de sortie de l'auto-test")
     p.add_argument("--version", action="store_true")
@@ -56,15 +56,45 @@ def run(argv: list[str] | None = None) -> int:
     app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName(APP_NAME)
 
-    from ..core.library import Library
-    from ..core.samples import ensure_samples
-    from .controller import Controller
     from .icons import app_icon
-    from .main_window import MainWindow
     from .style import apply_style
 
     apply_style(app)
     app.setWindowIcon(app_icon())
+    splash = None
+    if not args.selftest:  # écran de chargement : affiché avant OpenCascade, VTK et la bibliothèque
+        try:
+            from .splash import Splash
+
+            splash = Splash(APP_VERSION)
+            splash.show()
+            splash.advance("engine")
+        except Exception:
+            traceback.print_exc()
+            splash = None
+
+    def stage(key: str, fraction: float | None = None) -> None:
+        if splash is not None:
+            splash.advance(key, fraction)
+
+    from ..core import geometry  # noqa: F401  OpenCascade (OCP)
+
+    stage("engine", 0.30)
+    from ..render import scene  # noqa: F401  VTK
+
+    stage("engine", 0.45)
+    from ..core.library import Library
+    from ..core.samples import ensure_samples
+    from .controller import Controller
+    from .main_window import MainWindow
+
+    stage("assoc")
+    assoc_message = None
+    if not args.selftest:  # l'auto-test du build ne touche jamais au registre
+        from ..core.file_assoc import check_at_startup
+
+        assoc_message = check_at_startup(settings, APP_VERSION)
+    stage("library")
     library = Library.from_settings(settings)
     if len(library) == 0 and not library.read_only:
         try:
@@ -72,11 +102,17 @@ def run(argv: list[str] | None = None) -> int:
             library.refresh()
         except Exception:
             traceback.print_exc()
+    stage("ui")
     controller = Controller(settings, library)
     win = MainWindow(controller)
     if args.selftest:
         return _selftest(app, win, controller, Path(args.selftest_out) if args.selftest_out else get_app_root() / "selftest")
     win.show()
+    if splash is not None:
+        splash.advance("ready")
+        splash.finish(win)
+    if assoc_message:
+        controller.status(assoc_message, 10000)
     if args.project:
         path = Path(args.project)
         if path.exists():
@@ -186,8 +222,8 @@ def _snap_slide(win, ctl, uid: str) -> str:
 
     v, doc = win.viewport, ctl.document
     definition = ctl.library.definition(uid)
-    old = definition.mount_behavior
-    definition.mount_behavior = "rail_1d"  # en mémoire seulement : la bibliothèque n'est pas modifiée
+    old = list(definition.mount_rules)
+    definition.mount_rules = ["rail"]  # en mémoire seulement : la bibliothèque n'est pas modifiée
     try:
         rail = ctl.insert_generated("din_rail", {"profile": "TH35-7.5", "length": 200}, tf.translation(0.0, -150.0, 0.0))
         v.view("top")
@@ -217,7 +253,7 @@ def _snap_slide(win, ctl, uid: str) -> str:
             raise RuntimeError(f"juxtaposition manquée : {a[3]:.2f} / {b[0]:.2f}")
         return f"2 modules juxtaposés sur le rail, {worst:.2f} ms par image au plus"
     finally:
-        definition.mount_behavior = old
+        definition.mount_rules = old
 
 
 def _composed_step(win, lib, out: Path) -> str:

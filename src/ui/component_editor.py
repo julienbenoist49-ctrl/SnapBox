@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -48,7 +49,7 @@ from ..core import crashlog  # noqa: E402
 from ..core import geometry as geo  # noqa: E402
 from ..core import profile2d as p2  # noqa: E402
 from ..core import transform as tf  # noqa: E402
-from ..core.component import DEFAULT_MOUNT, MOUNT_BEHAVIORS, Anchor, ComponentDefinition, CutoutFeature, CutoutProfile, KeepOutZone  # noqa: E402
+from ..core.component import ANCHOR_KINDS, MOUNT_RULES, Anchor, ComponentDefinition, CutoutFeature, CutoutProfile, KeepOutZone  # noqa: E402
 from ..core.connectors import face_connectors, nearest  # noqa: E402
 from ..core.footprint import footprint  # noqa: E402
 from ..core.library import ReadOnlyLibraryError  # noqa: E402
@@ -112,7 +113,7 @@ class _Preview(QVTKRenderWindowInteractor):
         if ev.button() == Qt.LeftButton and down is not None:
             self._down = None
             if not is_drag(down, ev.position()):
-                self.editor.click_face(down, bool(ev.modifiers() & Qt.ShiftModifier))
+                self.editor.click_face(down, bool(ev.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier)))  # Ctrl ou Maj : ajouter / retirer
 
     def mouseDoubleClickEvent(self, ev):
         self.mousePressEvent(ev)
@@ -148,6 +149,19 @@ class _Preview(QVTKRenderWindowInteractor):
         ev.ignore()
 
 
+ANCHOR_GREEN = (0.10, 0.68, 0.25)
+ANCHOR_BLUE = (0.10, 0.42, 0.95)
+RULE_TIPS = {
+    "face": "Plaquée sur une face plane, elle y glisse en 2D sans s'en décoller (cartes, voyants, alimentations).",
+    "holes": "Ses trous (ancres « trou » ou « axe » sur l'appui) se centrent sur les trous de la face.\n"
+             "Seule cochée : vis, entretoise ou bouton, posé de trou en trou.",
+    "edges": "Ses bords affleurent ceux de la face ou s'alignent sur ceux des voisines.\n"
+             "Pendant le glissement, Alt donne la priorité aux arêtes (sinon : trou > arête > face).",
+    "rail": "Clipsée sur un rail DIN 35 mm, elle ne glisse que le long du rail\n(ancre « Clip rail DIN » si l'encoche est détectée, sinon le dos du module).",
+    "rack": "Centrée dans une baie 19\", par crans de 1U (façade vers −Y, dessus vers +Z).",
+}
+
+
 def _spin(value=0.0, lo=-1e5, hi=1e5, dec=3, suffix=" mm") -> QDoubleSpinBox:
     s = NumberSpin()
     s.setRange(lo, hi)
@@ -171,6 +185,7 @@ class ComponentEditor(QDialog):
         self.creator = None
         self.is_new = is_new
         self.selected_faces: set[int] = set()
+        self._crease_cache: dict = {}  # angles aux arêtes, pour « Étendre par continuité »
         self.last_pick: tuple | None = None
         self.saved_path: Path | None = None
         self.setWindowTitle(("Nouveau composant" if is_new else "Éditer le modèle maître") + f" — {self.d.name}")
@@ -220,9 +235,15 @@ class ComponentEditor(QDialog):
         self.overlay_mapper = vtkPolyDataMapper()
         self.overlay.SetMapper(self.overlay_mapper)
         self.overlay.GetProperty().SetLineWidth(3.0)
-        self.overlay.GetProperty().SetColor(0.85, 0.1, 0.75)
+        self.overlay.GetProperty().SetColor(*ANCHOR_GREEN)  # appui, clip DIN, ancres personnalisées
         self.overlay.GetProperty().LightingOff()
         self.overlay.PickableOff()
+        self.overlay_holes = vtkActor()  # trous et axes : bleu
+        self.overlay_holes.SetMapper(vtkPolyDataMapper())
+        self.overlay_holes.GetProperty().SetLineWidth(3.0)
+        self.overlay_holes.GetProperty().SetColor(*ANCHOR_BLUE)
+        self.overlay_holes.GetProperty().LightingOff()
+        self.overlay_holes.PickableOff()
         self.cutout_actor = vtkActor()
         self.cutout_mapper = vtkPolyDataMapper()
         self.cutout_actor.SetMapper(self.cutout_mapper)
@@ -240,7 +261,7 @@ class ComponentEditor(QDialog):
         self.ko_actor.GetProperty().EdgeVisibilityOn()
         self.ko_actor.GetProperty().SetEdgeColor(1.0, 0.55, 0.0)
         self.ko_actor.PickableOff()
-        for a in (self.actor, self.edges, self.overlay, self.cutout_actor, self.ko_actor):
+        for a in (self.actor, self.edges, self.overlay, self.overlay_holes, self.cutout_actor, self.ko_actor):
             self.renderer.AddActor(a)
         self.picker = vtkCellPicker()
         self.picker.SetTolerance(0.0005)
@@ -283,6 +304,8 @@ class ComponentEditor(QDialog):
         self.compile_btn.setEnabled(not ro)
         self._rebuild_mesh()
         self._load_fields()
+        if is_new and not self.d.anchors:  # import : trous, appui et encoche DIN proposés d'emblée
+            self._detect()
         self.bodies_tab.populate()
         if is_new and bd.is_composed(self.d.bodies):
             self.tabs.setCurrentWidget(self.bodies_tab)
@@ -335,14 +358,26 @@ class ComponentEditor(QDialog):
         self.f_density = _spin(1.0, 0.01, 30.0, 3, " g/cm³")
         self.f_tags = QLineEdit()
         self.f_tags.setPlaceholderText("mots-clés séparés par des virgules")
-        self.f_mount = QComboBox()  # Snap & Slide : un seul choix, le plan ou l'axe d'accroche est trouvé seul
-        for key, label in MOUNT_BEHAVIORS.items():
-            self.f_mount.addItem(label, key)
-        self.f_mount.setToolTip("Snap & Slide (G) : comment le composant se pose quand on le glisse.\n"
-                                "Sur paroi : plaqué sur la face plane, glisse en 2D (voyants, boutons, cartes).\n"
-                                "Sur rail DIN : clipsé sur un rail 35 mm, glisse le long du rail (dos du module sur Z = 0).\n"
-                                "Dans baie / rack 19\" : centré dans la baie, crans de 1U (façade vers −Y, dessus vers +Z).\n"
-                                "Libre : seulement le Gizmo et les aimants.")
+        rules_box = QWidget()  # Snap & Slide : règles cumulables, aucune cochée = libre (Gizmo et aimants seulement)
+        rb = QVBoxLayout(rules_box)
+        rb.setContentsMargins(0, 0, 0, 0)
+        rb.setSpacing(2)
+        self.f_rules: dict[str, QCheckBox] = {}
+        for key, label in MOUNT_RULES.items():
+            cb = QCheckBox(label.replace("&", "&&"))  # « arêtes & bords » : pas de raccourci clavier
+            cb.setToolTip(RULE_TIPS[key])
+            rb.addWidget(cb)
+            self.f_rules[key] = cb
+        detect = QPushButton("Détecter les accroches")
+        detect.setIcon(icon("magnet"))
+        detect.setToolTip("Cherche les trous de fixation (Ø 2 à 9 mm), le plan d'appui (vers −Z) et une encoche de clipsage DIN 35 mm.\n"
+                          "Remplace les ancres détectées auparavant, garde les vôtres, et coche les règles qui conviennent.")
+        detect.clicked.connect(lambda: self._detect())
+        rb.addWidget(detect)
+        self.detect_label = QLabel("Aucune case cochée : composant libre (Gizmo et aimants seulement).")
+        self.detect_label.setObjectName("hint")
+        self.detect_label.setWordWrap(True)
+        rb.addWidget(self.detect_label)
         f.addRow("Nom", self.f_name)
         f.addRow("Référence interne", self.f_ref)
         f.addRow("Catégorie", self.f_cat)
@@ -353,7 +388,7 @@ class ComponentEditor(QDialog):
         f.addRow("Matériau", self.f_mat)
         f.addRow("Densité", self.f_density)
         f.addRow("Mots-clés", self.f_tags)
-        f.addRow("Type de montage", self.f_mount)
+        f.addRow("Accroches (G)", rules_box)
         self.bbox_label = QLabel()
         f.addRow("Encombrement", self.bbox_label)
         return w
@@ -390,7 +425,10 @@ class ComponentEditor(QDialog):
     def _color_tab(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
-        v.addWidget(QLabel("Palette MatLib : appliquée aux faces sélectionnées (ou au corps si aucune face)."))
+        intro = QLabel("Palette MatLib : appliquée en une fois à toutes les faces sélectionnées (en bleu), ou au corps si aucune.\n"
+                       "Clic : une face · Ctrl+clic ou Maj+clic : ajouter / retirer une face.")
+        intro.setWordWrap(True)
+        v.addWidget(intro)
         grid = QGridLayout()
         for i, m in enumerate(all_materials()):
             b = QPushButton()
@@ -410,12 +448,42 @@ class ComponentEditor(QDialog):
         row.addWidget(clear)
         v.addLayout(row)
         row = QHBoxLayout()
+        every = QPushButton("Tout sélectionner")
+        every.clicked.connect(self._select_all_faces)
+        row.addWidget(every)
         allf = QPushButton("Tout désélectionner")
         allf.clicked.connect(lambda: (self.selected_faces.clear(), self._refresh_colors()))
         row.addWidget(allf)
-        coplanar = QPushButton("Étendre aux faces de même couleur")
+        coplanar = QPushButton("Même couleur")
+        coplanar.setToolTip("Ajoute les faces qui ont déjà la couleur d'une face sélectionnée")
         coplanar.clicked.connect(self._select_same_color)
         row.addWidget(coplanar)
+        v.addLayout(row)
+        row = QHBoxLayout()
+        smooth = QPushButton("Étendre par continuité")
+        smooth.setToolTip("Ajoute les faces voisines dont la surface ne tourne pas de plus de l'angle indiqué à leur arête commune :\n"
+                          "0° suit les raccords tangents (congés, perçages), 30° passe un chanfrein léger, 90° tout un bloc.")
+        smooth.clicked.connect(self._select_smooth)
+        row.addWidget(smooth)
+        self.smooth_angle = QSpinBox()
+        self.smooth_angle.setRange(0, 90)
+        self.smooth_angle.setValue(10)
+        self.smooth_angle.setSuffix("°")
+        self.smooth_angle.setPrefix("≤ ")
+        row.addWidget(self.smooth_angle)
+        row.addSpacing(12)
+        self.opacity = QSpinBox()
+        self.opacity.setRange(5, 100)
+        self.opacity.setValue(100)
+        self.opacity.setSuffix(" %")
+        self.opacity.setToolTip("Opacité à appliquer aux faces sélectionnées, sans changer leur couleur")
+        row.addWidget(QLabel("Opacité"))
+        row.addWidget(self.opacity)
+        transp = QPushButton("Appliquer")
+        transp.setToolTip("Applique l'opacité aux faces sélectionnées (au corps si aucune)")
+        transp.clicked.connect(self._apply_opacity)
+        row.addWidget(transp)
+        row.addStretch(1)
         v.addLayout(row)
         self.body_btn = QPushButton("Couleur du corps…")
         self.body_btn.clicked.connect(self._body_color)
@@ -434,8 +502,9 @@ class ComponentEditor(QDialog):
         self.anchor_list.currentRowChanged.connect(self._load_anchor)
         v.addWidget(self.anchor_list)
         row = QHBoxLayout()
+        v.addWidget(QLabel("Vert : appui et clip rail DIN · bleu : trous et axes (Snap & Slide les centre sur les trous de la face)."))
         for text, fn in (("Sur la face sélectionnée", self._anchor_from_face), ("Au connecteur cliqué", self._anchor_from_pick),
-                         ("Appui à la base", self._anchor_base), ("Supprimer", self._anchor_delete)):
+                         ("Appui à la base", self._anchor_base), ("Détecter", lambda: self._detect()), ("Supprimer", self._anchor_delete)):
             b = QPushButton(text)
             b.clicked.connect(fn)
             row.addWidget(b)
@@ -444,9 +513,10 @@ class ComponentEditor(QDialog):
         f = QFormLayout(g)
         self.a_name = QLineEdit()
         self.a_kind = QComboBox()
-        self.a_kind.addItem("Plaquage (montage)", "mount")
-        self.a_kind.addItem("Axe (vissage / insertion)", "axis")
-        self.a_kind.addItem("Personnalisée", "custom")
+        for key, label in ANCHOR_KINDS.items():
+            self.a_kind.addItem(label, key)
+        self.a_dia = _spin(0.0, 0.0, 500.0, 2)
+        self.a_dia.setToolTip("Trou : diamètre (0 = inconnu) ; une vis ne se pose que dans un trou de taille voisine")
         self.a_o = [_spin() for _ in range(3)]
         self.a_n = QComboBox()
         for label, n in NORMALS:
@@ -457,6 +527,7 @@ class ComponentEditor(QDialog):
             ro.addWidget(s)
         f.addRow("Nom", self.a_name)
         f.addRow("Type", self.a_kind)
+        f.addRow("Ø du trou", self.a_dia)
         f.addRow("Origine", ro)
         f.addRow("Normale", self.a_n)
         apply = QPushButton("Appliquer")
@@ -554,7 +625,8 @@ class ComponentEditor(QDialog):
         self.f_mat.blockSignals(False)
         self.f_density.setValue(d.density)
         self.f_tags.setText(", ".join(d.tags))
-        self.f_mount.setCurrentIndex(max(0, self.f_mount.findData(d.mount_behavior)))
+        for key, cb in self.f_rules.items():
+            cb.setChecked(key in d.mount_rules)
         self._refresh_anchors()
         self.c_enable.blockSignals(True)
         self.c_enable.setChecked(d.cutout is not None)
@@ -581,7 +653,7 @@ class ComponentEditor(QDialog):
         d.name = self.f_name.text().strip() or "Composant"
         d.reference = self.f_ref.text().strip()
         d.category = self.f_cat.currentText().strip() or "Divers"
-        d.mount_behavior = self.f_mount.currentData() or DEFAULT_MOUNT
+        d.mount_rules = [k for k, cb in self.f_rules.items() if cb.isChecked()]
         d.manufacturer = self.f_man.text().strip()
         d.supplier = self.f_sup.text().strip()
         d.url = self.f_url.text().strip()
@@ -609,6 +681,7 @@ class ComponentEditor(QDialog):
         diag = max(geo.bounds_size(b)) or 1.0
         self.mesh = geo.tessellate(self.shape, max(0.02, diag / 400.0), 0.4)
         self.topo = geo.ShapeTopology(self.shape)
+        self._crease_cache = {}
         self._show_mesh()
         s = geo.bounds_size(b)
         self.bbox_label.setText(f"{s[0]:.2f} × {s[1]:.2f} × {s[2]:.2f} mm  (X {b[0]:.1f}…{b[3]:.1f}, Y {b[1]:.1f}…{b[4]:.1f}, Z {b[2]:.1f}…{b[5]:.1f})")
@@ -644,18 +717,26 @@ class ComponentEditor(QDialog):
         b = geo.bounds(self.shape, False)
         size = max(geo.bounds_size(b)) or 10.0
         r = 0.04 * size
-        segs = []
+        segs, hole_segs = [], []
         for a in self.d.anchors:
             n = tf.normalize(a.normal)
             x = tf.normalize(a.xdir)
             y = tf.cross(n, x)
             o = a.origin
-            pts = [tf.add(o, tf.add(tf.scale(x, r * math.cos(t)), tf.scale(y, r * math.sin(t)))) for t in [2 * math.pi * i / 24 for i in range(24)]]
-            segs += [(pts[i], pts[(i + 1) % 24]) for i in range(24)]
-            segs.append((o, tf.add(o, tf.scale(n, 3 * r))))
-            segs.append((o, tf.add(o, tf.scale(x, 1.8 * r))))
-        self.overlay_mapper.SetInputData(lines_polydata(segs) if segs else lines_polydata([((0, 0, 0), (0, 0, 0))]))
+            out = hole_segs if a.kind in ("hole", "axis") else segs
+            ra = a.diameter / 2.0 if a.diameter > 0 else r
+            pts = [tf.add(o, tf.add(tf.scale(x, ra * math.cos(t)), tf.scale(y, ra * math.sin(t)))) for t in [2 * math.pi * i / 24 for i in range(24)]]
+            out += [(pts[i], pts[(i + 1) % 24]) for i in range(24)]
+            out.append((o, tf.add(o, tf.scale(n, 3 * r))))
+            if a.kind == "rail":  # axe du rail sur toute la largeur du composant
+                out.append((tf.add(o, tf.scale(x, -size / 2.0)), tf.add(o, tf.scale(x, size / 2.0))))
+            elif a.kind not in ("hole", "axis"):
+                out.append((o, tf.add(o, tf.scale(x, 1.8 * r))))
+        empty = [((0, 0, 0), (0, 0, 0))]
+        self.overlay_mapper.SetInputData(lines_polydata(segs or empty))
         self.overlay.SetVisibility(bool(segs))
+        self.overlay_holes.GetMapper().SetInputData(lines_polydata(hole_segs or empty))
+        self.overlay_holes.SetVisibility(bool(hole_segs))
         cut = self._cutout_from_table() if self.c_enable.isChecked() else None
         csegs = []
         if cut is not None:
@@ -722,8 +803,7 @@ class ComponentEditor(QDialog):
     def _move_definition(self, m: tf.Mat) -> None:
         """Ancres, empreinte et Keep-Out suivent la géométrie."""
         d = self.d
-        d.anchors = [Anchor(a.name, tf.apply_point(m, a.origin), tf.normalize(tf.apply_vector(m, a.normal)),
-                            tf.normalize(tf.apply_vector(m, a.xdir)), a.kind) for a in d.anchors]
+        d.anchors = [a.moved(m) for a in d.anchors]
         if d.cutout is not None or self.c_enable.isChecked():
             cut = self._cutout_from_table()
             if cut is not None:
@@ -817,6 +897,35 @@ class ComponentEditor(QDialog):
         self._refresh_colors()
         self.bodies_tab.sync()
 
+    def _select_all_faces(self) -> None:
+        self.selected_faces = set(range(len(self.topo.faces)))
+        self._refresh_colors()
+
+    def _select_smooth(self) -> None:
+        if not self.selected_faces:
+            self.color_info.setText("Cliquez d'abord une face : la sélection s'étend à partir d'elle.")
+            return
+        from ..core.face_select import extend_smooth
+
+        try:
+            self.selected_faces = extend_smooth(self.topo, self.selected_faces, float(self.smooth_angle.value()), self._crease_cache)
+        except Exception as exc:
+            crashlog.log_exception("Sélection par continuité", exc)
+        self._refresh_colors()
+
+    def _apply_opacity(self) -> None:
+        alpha = self.opacity.value() / 100.0
+        if self.selected_faces:
+            for f in self.selected_faces:
+                c = self.d.face_colors.get(f, self.d.body_color)
+                self.d.face_colors[f] = (c[0], c[1], c[2], alpha)
+            self.selected_faces.clear()
+        else:
+            c = self.d.body_color
+            self.d.body_color = (c[0], c[1], c[2], alpha)
+        self._refresh_colors()
+        self.bodies_tab.sync()
+
     def _select_same_color(self) -> None:
         cols = {self.d.face_colors.get(f) for f in self.selected_faces}
         self.selected_faces |= {f for f, c in self.d.face_colors.items() if c in cols}
@@ -827,8 +936,12 @@ class ComponentEditor(QDialog):
         self.anchor_list.blockSignals(True)
         self.anchor_list.clear()
         for a in self.d.anchors:
-            kind = {"mount": "plaquage", "axis": "axe", "custom": "perso"}.get(a.kind, a.kind)
-            self.anchor_list.addItem(QListWidgetItem(icon("anchor"), f"{a.name}  [{kind}]  ({a.origin[0]:.1f}, {a.origin[1]:.1f}, {a.origin[2]:.1f})"))
+            kind = {"mount": "plaquage", "hole": "trou", "rail": "clip DIN", "axis": "axe", "custom": "perso"}.get(a.kind, a.kind)
+            if a.diameter > 0:
+                kind += f" Ø{a.diameter:g}".replace(".", ",")
+            item = QListWidgetItem(icon("anchor"), f"{a.name}  [{kind}]  ({a.origin[0]:.1f}, {a.origin[1]:.1f}, {a.origin[2]:.1f})")
+            item.setForeground(QColor.fromRgbF(*(ANCHOR_BLUE if a.kind in ("hole", "axis") else ANCHOR_GREEN)).darker(140))
+            self.anchor_list.addItem(item)
         self.anchor_list.blockSignals(False)
 
     def _load_anchor(self, row: int) -> None:
@@ -837,6 +950,7 @@ class ComponentEditor(QDialog):
         a = self.d.anchors[row]
         self.a_name.setText(a.name)
         self.a_kind.setCurrentIndex(max(0, self.a_kind.findData(a.kind)))
+        self.a_dia.setValue(a.diameter)
         for s, v in zip(self.a_o, a.origin):
             s.setValue(v)
         idx = next((i for i, (_l, n) in enumerate(NORMALS) if tf.dot(n, tf.normalize(a.normal)) > 0.9999), len(NORMALS))
@@ -849,7 +963,8 @@ class ComponentEditor(QDialog):
         a = self.d.anchors[row]
         n = self.a_n.currentData() or a.normal
         x = a.xdir if abs(tf.dot(tf.normalize(a.xdir), tf.normalize(n))) < 0.99 else tf.any_perpendicular(n)
-        self.d.anchors[row] = Anchor(self.a_name.text() or a.name, tuple(s.value() for s in self.a_o), n, x, self.a_kind.currentData())
+        self.d.anchors[row] = Anchor(self.a_name.text() or a.name, tuple(s.value() for s in self.a_o), n, x, self.a_kind.currentData(),
+                                     self.a_dia.value())
         self._refresh_anchors()
         self.anchor_list.setCurrentRow(row)
         self._refresh_overlays()
@@ -871,8 +986,9 @@ class ComponentEditor(QDialog):
         c = nearest(face_connectors(self.topo, face), point)
         if c is None:
             return
-        kind = "axis" if c.kind in ("hole_center", "circle_center", "axis") else "mount"
-        self.d.anchors.append(Anchor(f"{c.label or c.kind} {len(self.d.anchors) + 1}", c.origin, c.normal, c.xdir, kind))
+        kind = "hole" if c.kind == "hole_center" else "axis" if c.kind in ("circle_center", "axis") else "mount"
+        dia = 2.0 * c.radius if kind == "hole" and c.radius > 0 else 0.0
+        self.d.anchors.append(Anchor(f"{c.label or c.kind} {len(self.d.anchors) + 1}", c.origin, c.normal, c.xdir, kind, round(dia, 3)))
         self._refresh_anchors()
         self._refresh_overlays()
 
@@ -880,6 +996,24 @@ class ComponentEditor(QDialog):
         b = geo.bounds(self.shape, False)
         c = geo.bounds_center(b)
         self.d.anchors.append(Anchor("Appui base", (c[0], c[1], b[2]), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "mount"))
+        self._refresh_anchors()
+        self._refresh_overlays()
+
+    def _detect(self) -> None:
+        """Accroches proposées par :mod:`src.core.mount_detect` : remplace les ancres détectées, garde celles de l'utilisateur."""
+        from ..core.mount_detect import detect, is_detected
+
+        try:
+            det = detect(self.shape, self.topo)
+        except Exception as exc:
+            crashlog.log_exception("Détection des accroches", exc)
+            self.detect_label.setText("Détection impossible sur ce modèle (détail dans crash.log).")
+            return
+        self.d.anchors = [a for a in self.d.anchors if not is_detected(a)] + det.anchors
+        for key, cb in self.f_rules.items():
+            cb.setChecked(key in det.rules)
+        self.detect_label.setText(f"Détecté : {det.summary}. Vert : appui et clip DIN, bleu : trous (onglet Ancres pour les "
+                                  "ajuster ou les supprimer).")
         self._refresh_anchors()
         self._refresh_overlays()
 

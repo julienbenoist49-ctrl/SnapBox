@@ -75,6 +75,30 @@ def test_selection_group_move_machining_undo(tmp_path):
     """)
 
 
+def test_caliper_points_edges_and_faces(tmp_path):
+    """Mesurer : accroche jaune d'un coin, longueur d'une arête dès le premier clic, distance, ΔX/ΔY/ΔZ et étiquette 3D au second ;
+    la pièce A supprimée entre les deux clics ne fait rien tomber."""
+    run(tmp_path, """
+        a = g.plate(120, 80, 4, (0, 0, 0)); c = g.plate(30, 30, 4, (160, 0, 0)); v.view("top"); v.fit(); ctl.select([])
+        lines = []; v.measureDone.connect(lambda l: lines.append(l))
+        v.set_tool("measure"); b = g.bounds(a)
+        corner = g.at((b[0] + 0.3, b[1] + 0.3, b[5])); g.hover(corner)
+        assert v.marker.GetVisibility() and v.tool_label.text().startswith("Sommet"), v.tool_label.text()
+        g.click(corner); assert v.measure_first is not None and v.measure_first.kind == "point"
+        g.click(g.at((b[3] - 0.3, b[4] - 0.3, b[5]))); g.pump()
+        text = v.measure_text.GetInput()
+        assert v.measure_first is None and v.measure_text.GetVisibility() and "d = " in text, text
+        assert abs(float(text.split("=")[1].split("mm")[0]) - (120 ** 2 + 80 ** 2) ** 0.5) < 0.01, text
+        assert any("ΔX = 120.000" in s for s in lines[-1]), lines[-1]
+        g.click(g.at((b[0] + 30, b[1] + 0.15, b[5]))); g.pump()
+        assert v.measure_first.kind == "edge" and v.measure_text.GetInput().strip() == "L = 120.00 mm", v.measure_text.GetInput()
+        ctl.select([a]); ctl.delete_selection(); g.pump(); cb = g.bounds(c)
+        g.click(g.at(((cb[0] + cb[3]) / 2, (cb[1] + cb[4]) / 2, cb[5]))); g.pump(); g.hover(QPoint(300, 300))
+        g.click(g.at(((cb[0] + cb[3]) / 2, (cb[1] + cb[4]) / 2, cb[5]))); g.pump()
+        v.exit_tool(); assert not v.measure_text.GetVisibility()
+    """)
+
+
 def test_deleting_everything_under_active_tools(tmp_path):
     """Supprimer la pièce désignée pendant chaque outil, puis continuer à cliquer et survoler."""
     run(tmp_path, """
@@ -235,7 +259,13 @@ def test_export_2d_window(tmp_path):
             if view != "face": d.set_view(view); up(); assert d._drawing is not None, view
         v.last_face = None; d.set_view("face"); up(); assert d._drawing is None and not d.svg_button.isEnabled()
         ctl.select([]); v.view("top"); v.fit(); bb = g.bounds(b); g.click(g.at(((bb[0] + bb[3]) / 2, (bb[1] + bb[4]) / 2, bb[5]))); g.pump(); d.wait()
-        assert v.last_face and d._drawing is not None, "la face cliquée dans la vue 3D est prise aussitôt"
+        assert v.last_face and d._dirty and d._job is None and "Générer" in d.info.text(), "face cliquée : aperçu périmé, rien n'est calculé"
+        assert d.svg_button.isEnabled(), "l'enregistrement recalcule avec les réglages actuels"
+        up(); assert d._drawing is not None and not d._dirty
+        # cocher plusieurs options ne lance aucun calcul ; « Générer l'aperçu » en lance un seul
+        d.set_view("top"); d.hidden.setChecked(True); d.axes.setChecked(False); d.dims.setChecked(False); g.pump()
+        assert d._job is None and d._dirty and not d._timer.isActive()
+        up(); assert d._drawing is not None and not d._dirty and d.generate_button.objectName() == ""
         d.check([]); up(); assert d._drawing is None
         d.check(None); assert set(d.checked_ids()) == {a, b}
         ctl.select([a]); ctl.delete_selection(); g.pump(); assert d.checked_ids() == [b]
@@ -664,6 +694,64 @@ def test_shared_shapes_from_creator_to_workshop_and_component(tmp_path):
     """.replace("Library_(", "(lambda p: (lambda l: (l.refresh(), l)[1])(Library(p)))("))
 
 
+def test_editor_multi_face_selection(tmp_path):
+    """Éditeur de composants : Ctrl+clic ajoute ou retire une face, couleur et opacité appliquées en une fois, tout sélectionner,
+    extension par continuité."""
+    run(tmp_path, """
+        from src.ui.component_editor import ComponentEditor
+        entry = g.lib.search("Entretoise")[0]
+        ed = ComponentEditor(g.lib, g.lib.shape(entry.uuid), g.lib.definition(entry.uuid), False, ctl, win); ed.show(); g.pump(50)
+        pts = {}
+        for x in range(10, ed.vtk.width() - 10, 6):
+            for y in range(10, ed.vtk.height() - 10, 6):
+                h = ed.pick(QPointF(x, y))
+                if h is not None and h[0] not in pts: pts[h[0]] = QPoint(x, y)
+        assert len(pts) >= 2, pts
+        (f1, p1), (f2, p2) = list(pts.items())[:2]
+        def click(p, mods=Qt.NoModifier):
+            for kind, held in ((QEvent.MouseButtonPress, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+                QApplication.sendEvent(ed.vtk, QMouseEvent(kind, QPointF(p), ed.vtk.mapToGlobal(QPointF(p)), Qt.LeftButton, held, mods))
+            g.pump()
+        click(p1); assert ed.selected_faces == {f1}
+        click(p2, Qt.ControlModifier); assert ed.selected_faces == {f1, f2}, "Ctrl+clic ajoute"
+        click(p1, Qt.ControlModifier); assert ed.selected_faces == {f2}, "Ctrl+clic retire"
+        click(p1, Qt.ShiftModifier); assert ed.selected_faces == {f1, f2}, "Maj+clic aussi"
+        ed._apply_color((0.9, 0.1, 0.1, 1.0)); assert ed.d.face_colors[f1] == ed.d.face_colors[f2] == (0.9, 0.1, 0.1, 1.0) and not ed.selected_faces
+        click(p1); click(p2, Qt.ControlModifier); ed.opacity.setValue(40); ed._apply_opacity()
+        assert ed.d.face_colors[f1] == ed.d.face_colors[f2] == (0.9, 0.1, 0.1, 0.4), ed.d.face_colors[f1]
+        ed._select_all_faces(); assert len(ed.selected_faces) == len(ed.topo.faces)
+        ed.selected_faces = {f1}; ed.smooth_angle.setValue(90); ed._select_smooth(); assert len(ed.selected_faces) > 1
+        ed.selected_faces = set(); ed._select_smooth(); assert "Cliquez d'abord" in ed.color_info.text()
+        ed.close()
+    """)
+
+
+def test_splash_settings_and_opening_a_component_file(tmp_path):
+    """Écran de chargement (étapes, fermeture sur la fenêtre), case et bouton d'association (désactivé hors SnapBox.exe), double-clic
+    sur un .scmp hors de la bibliothèque : copié sur accord puis ouvert dans l'éditeur."""
+    run(tmp_path, """
+        import shutil
+        from src.core.paths import APP_VERSION
+        from src.ui.splash import STEPS, Splash
+        from src.ui.settings_dialog import SettingsDialog
+        s = Splash(APP_VERSION); s.show()
+        for key in ("engine", "assoc", "library", "ui", "ready"): s.advance(key)
+        assert s.history[-1] == "ready" and s.fraction == 1.0 and s.step == STEPS["ready"][1]
+        assert not s.grab().isNull(); s.finish(win); g.pump(); assert not s.isVisible()
+        d = SettingsDialog(ctl.settings, win); assert not d.assoc_button.isEnabled() and "SnapBox.exe" in d.assoc_state.text()
+        d.assoc_check.setChecked(False); d._accept(); assert d.settings.check_file_associations is False; d.close()
+        from src.ui import library_window as lw
+        opened = []; lw.ComponentEditor.exec = lambda self: opened.append(self.d.uuid) or 0  # éditeur modal : ouverture constatée
+        src = g.lib.search("Voyant")[0]; outside = Path(str(get_app_root())) / "ailleurs"; outside.mkdir()
+        copy = outside / "Voyant_recu.scmp"; shutil.copy2(src.path, copy); g.lib.delete(src.uuid); ctl.refresh_library()
+        assert win.open_component_file(copy, ask=lambda text: False) is None and ctl.library.get(src.uuid) is None and not opened
+        uid = win.open_component_file(copy, ask=lambda text: "bibliothèque" in text); g.pump()
+        assert uid == src.uuid and ctl.library.get(uid) is not None and (ctl.library.directory / "Voyant_recu.scmp").exists()
+        assert opened == [uid], opened
+        win._open_path(copy); g.pump(); assert opened == [uid, uid], "déjà dans la bibliothèque : ouvert directement"
+    """.replace("get_app_root()", "__import__('src.core.paths', fromlist=['x']).get_app_root()").replace("Path(", "__import__('pathlib').Path("))
+
+
 def test_snap_and_slide_on_a_din_rail(tmp_path):
     """Snap & Slide : modules déposés sur un rail DIN, glissés à la souris, juxtaposés, décrochés ; G coupe le mode."""
     run(tmp_path, """
@@ -744,4 +832,60 @@ def test_snap_and_slide_on_a_din_rail(tmp_path):
         # un rail glisse lui-même sur sa platine, ses modules le suivent
         plate = g.plate(400, 120, 3, (0, 0, -20)); g.pump()
         assert v.slider.behavior(rail) == "surface_2d" and v.slider.behavior(plate) == "surface_2d"
+    """)
+
+
+def test_detected_din_clip_screw_in_hole_and_live_dims(tmp_path):
+    """Import : l'encoche DIN détectée coche « rail » et pose le module au fond de l'encoche ; cotes en direct pendant le dépôt,
+    coupées par le bouton Cotes ; une vis glissée saute dans le trou le plus proche ; sous-option « arêtes d'abord »."""
+    run(tmp_path, """
+        from PySide6.QtWidgets import QToolButton
+        from src.core import geometry as geo
+        from src.core.component import ComponentDefinition
+        from src.core.constraints import SupportRelation
+        from src.core.mount_detect import detect
+        from src.ui.component_editor import ComponentEditor
+        body = geo.safe_cut(geo.box(18.0, 80.0, 60.0, (-9.0, -40.0, 0.0)), [geo.box(20.0, 35.4, 5.0, (-10.0, -19.7, -1.0))])
+        ed = ComponentEditor(g.lib, body, ComponentDefinition(name="Module DIN essai"), True, ctl, win); ed.show(); g.pump(50)
+        assert [k for k, cb in ed.f_rules.items() if cb.isChecked()] == ["rail"] and "DIN" in ed.detect_label.text()
+        assert ed.f_rules["edges"].text() == "Aimantation arêtes && bords", "le & ne doit pas devenir un raccourci souligné"
+        assert any(a.kind == "rail" for a in ed.d.anchors) and ed.overlay.GetVisibility()
+        ed.f_rules["edges"].setChecked(True); ed.f_rules["edges"].setChecked(False)
+        ed.compile(); g.pump(); ctl.refresh_library()
+        uid = ed.d.uuid; d = g.lib.definition(uid)
+        assert d.mount_rules == ["rail"] and d.mount_behavior == "rail_1d"
+        rail = ctl.insert_generated("din_rail", {"profile": "TH35-7.5", "length": 300}); g.pump()
+        v.view("top"); v.fit(); g.pump(); top = g.bounds(rail)[5]
+        v.slider.drag_move(uid, QPointF(g.at((-50, 3, top)))); g.pump()
+        assert v.slider.ghost.GetVisibility() and "Cotes :" in v.drag_text.GetInput() and v.slider.dims.GetVisibility()
+        v.slider.drag_leave()
+        m = v.slider.drop(uid, QPointF(g.at((-50, 3, top)))) and ctl.selection[0]
+        rel = g.doc.assembly.node(m).constraint
+        assert isinstance(rel, SupportRelation) and rel.label == "Clipsé sur rail DIN"
+        t = tf.get_translation(g.doc.assembly.world(m))
+        assert abs(t[1] - 2.0) < 1e-6 and abs(t[2] - (top - 4.0)) < 1e-6, ("fond de l'encoche sur le rail", t)
+        win.actions["dims"].trigger(); g.pump(); assert not ctl.settings.assembly.live_dims
+        v.slider.drag_move(uid, QPointF(g.at((60, 0, top)))); g.pump()
+        assert v.slider.ghost.GetVisibility() and "Cotes" not in v.drag_text.GetInput() and not v.slider.dims.GetVisibility()
+        v.slider.drag_leave(); win.actions["dims"].trigger(); assert ctl.settings.assembly.live_dims
+        btn = win.toolbars["assembly"].widgetForAction(win.actions["snap_slide"])
+        assert isinstance(btn, QToolButton) and btn.popupMode() == QToolButton.MenuButtonPopup
+        win.edges_first_action.setChecked(True); assert ctl.settings.assembly.snap_edges_first
+        win.edges_first_action.setChecked(False); assert not ctl.settings.assembly.snap_edges_first
+        # vis M3 glissée près d'un trou du bloc : centrée dedans, sous la tête sur la face
+        shape = geo.safe_cut(geo.box(100.0, 60.0, 20.0, (-50.0, -30.0, 0.0)), [geo.cylinder(1.7, 30.0, (x, 15.0, -5.0)) for x in (-30.0, 30.0)])
+        det = detect(shape); assert det.rules == ["face", "holes", "edges"]
+        blk = ComponentDefinition(name="Bloc percé", anchors=det.anchors, mount_rules=det.rules)
+        g.lib.save(blk, shape); ctl.refresh_library()
+        b = ctl.insert_library(blk.uuid, tf.translation(0, 200, 0)); g.pump()
+        screw = ctl.insert_generated("fastener", {"type": "iso4762", "size": "M3", "length": 10}, tf.translation(0, 170, 60)); g.pump()
+        assert v.slider.rules(screw) == {"holes"}
+        v.view("top"); v.fit(); g.pump()
+        sb = g.bounds(screw)
+        g.drag(g.at(((sb[0] + sb[3]) / 2 + 1.5, (sb[1] + sb[4]) / 2, sb[5])), g.at((-28.0, 213.5, 20.0)), steps=14)
+        rel = g.doc.assembly.node(screw).constraint
+        assert isinstance(rel, SupportRelation) and rel.label == "Dans un trou" and rel.target == b, rel
+        t = tf.get_translation(g.doc.assembly.world(screw))
+        assert abs(t[0] + 30.0) < 1e-6 and abs(t[1] - 215.0) < 1e-6 and abs(t[2] - 20.0) < 1e-6, t
+        assert not g.crash_log()
     """)

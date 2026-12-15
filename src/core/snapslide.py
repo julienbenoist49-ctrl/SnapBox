@@ -1,11 +1,18 @@
 """Snap & Slide : placement et glissement guidés, juxtaposition automatique (sans Qt).
 
-Trois guides, choisis d'après le comportement d'accroche du composant (``mount_behavior``) :
+Trois guides, choisis d'après les règles d'accroche cumulables du composant (``mount_rules`` ; ``mount_behavior`` avant 0.5) :
 
 - ``plane`` : face plane (paroi, façade, platine) ; la pièce glisse en 2D sans se décoller ni sortir de la face ;
 - ``rail`` : rail DIN 35 mm (EN 60715) ; le module est clipsé et ne glisse que le long du rail ;
 - ``rack`` : baie ou châssis 19" ; l'équipement reste centré en largeur, monte ou descend par crans de 1U (44,45 mm),
   et glisse en profondeur quand la vue est de côté.
+
+Sur une face, deux aimantations s'ajoutent, par ordre de priorité **trou > arête > face** :
+
+- règle *trous* : un trou de la pièce (ancre ``hole`` ou ``axis`` sur son plan d'appui) se centre sur un trou de la face dès
+  qu'il passe à moins de 4 mm ; la visserie (trous seulement) saute de trou en trou et ne glisse pas entre eux ;
+- règle *arêtes* : un bord de la pièce affleure un bord de la face, ou s'aligne sur le bord d'une voisine, à moins de 4 mm.
+  ``edge_first`` (touche ``Alt`` ou option de la barre) inverse la priorité et porte la portée à 12 mm.
 
 Le moteur ne travaille que sur des boîtes calculées au début du geste (ni OCC, ni maillage) : une image de glissement
 coûte quelques dizaines de microsecondes, même parmi des centaines de pièces. Le résultat est une
@@ -18,10 +25,11 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable, Sequence
 
 from . import transform as tf
+from .component import behavior_for_rules, rules_for_behavior
 from .constraints import FLIP_MAT, SupportRelation
 
 CONTACT = 4.0  # mm : en deçà, deux bords se collent
@@ -31,8 +39,13 @@ RAIL_WIDTH = 35.0
 TOUCH = 1.0  # mm : écart encore montré comme un contact (deux équipements de 1U laissent 0,8 mm)
 COVER = 0.9  # une boîte qui couvre 90 % du guide est un capot, un boîtier ou un montant de baie, pas un voisin
 EPS = 1e-6
+HOLE_SNAP = 4.0  # mm : un trou de la pièce à cette distance d'un trou de la face s'y centre (plus pour un grand trou)
+HOLE_REACH = 10.0  # mm : visserie, distance du pointeur au trou visé
+EDGE_SNAP = CONTACT
+EDGE_FIRST = 3.0 * CONTACT  # arêtes d'abord (Alt) : portée élargie
+PLANE_RULES = frozenset({"face", "holes", "edges"})
 
-LABELS = {"plane": "Posé sur face", "rail": "Clipsé sur rail DIN", "rack": "Dans la baie 19\""}
+LABELS = {"plane": "Posé sur face", "rail": "Clipsé sur rail DIN", "rack": "Dans la baie 19\"", "hole": "Dans un trou"}
 _RAIL_WORDS = re.compile(r"rail\s*din|din\s*rail|en\s*60715|\bt[sh]\s*35", re.I)
 
 Box = tuple[float, float, float, float, float, float]  # (u0, u1, v0, v1, n0, n1)
@@ -50,6 +63,7 @@ class Guide:
     bounds: tuple[float, float, float, float]  # (umin, umax, vmin, vmax) autour de l'origine
     depth: float = 0.0  # baie : profondeur disponible derrière la façade
     face: int = -1
+    holes: tuple = ()  # face : (u, v, rayon) des trous qui y débouchent, repère du guide
 
     @property
     def v(self) -> tf.Vec:
@@ -62,10 +76,23 @@ class Guide:
         return (self.kind, self.target, tuple(round(c, 3) for c in self.origin + self.normal))
 
 
-def plane_guide(target: str, face: int, center, normal, xdir, uv_bounds) -> Guide:
+def plane_guide(target: str, face: int, center, normal, xdir, uv_bounds, holes=()) -> Guide:
+    """Face plane ; ``holes`` = (centre, rayon) des trous de la face dans le repère de la pièce support."""
     u = tf.normalize(xdir) if xdir else tf.any_perpendicular(normal)
     bounds = tuple(uv_bounds) if uv_bounds else (-1e5, 1e5, -1e5, 1e5)
-    return Guide("plane", target, tf.vec(center), tf.normalize(normal), u, bounds, face=face)
+    g = Guide("plane", target, tf.vec(center), tf.normalize(normal), u, bounds, face=face)
+    return with_holes(g, holes)
+
+
+def with_holes(g: Guide, holes) -> Guide:
+    """Le guide avec les trous (centre, rayon) qui sont dans son plan, convertis en (u, v, rayon)."""
+    out = []
+    for c, r in holes or ():
+        d = tf.sub(tf.vec(c), g.origin)
+        if abs(tf.dot(d, g.normal)) < 0.5:
+            out.append((tf.dot(d, g.u), tf.dot(d, g.v), float(r)))
+    g.holes = tuple(out)
+    return g
 
 
 def is_rail(name: str = "", category: str = "", reference: str = "", guide=None) -> bool:
@@ -117,6 +144,35 @@ class Mover:
     angle: float = 0.0
     flip: bool = False
     ext: tuple | None = None  # empreinte exacte (u0, u1, v0, v1) quand elle est connue
+    rules: frozenset | None = None  # règles cumulables ; None : celles de ``behavior``
+    points: tuple = ()  # trous de la pièce : (origine, normale, Ø) dans le repère du nœud
+    rail_frame: tuple | None = None  # ancre de clipsage DIN (encoche détectée), sinon le repère d'accroche
+    pin_diameter: float = 0.0  # visserie : Ø nominal, pion à l'origine du repère d'assise
+
+    def __post_init__(self):
+        self.rules = frozenset(rules_for_behavior(self.behavior) if self.rules is None else self.rules)
+
+    def holes_only(self) -> bool:
+        """Visserie, entretoise : posée sur un trou, jamais glissée entre deux."""
+        return "holes" in self.rules and not self.rules & {"face", "edges"}
+
+    def for_kind(self, kind: str) -> "Mover":
+        """Repère d'accroche propre au guide : l'encoche DIN pour un rail."""
+        if kind == "rail" and self.rail_frame is not None and tuple(map(tuple, self.rail_frame)) != tuple(map(tuple, self.frame)):
+            return replace(self, frame=self.rail_frame, ext=None)
+        return self
+
+    def pins(self) -> list[tuple[float, float, float]]:
+        """Trous de la pièce sur son plan d'appui : (u, v, rayon) dans le repère d'assise (rayon 0 : inconnu)."""
+        seat = self.seat()
+        out = []
+        for o, n, dia in self.points:
+            p, d = tf.apply_point(seat, o), tf.normalize(tf.apply_vector(seat, n))
+            if abs(p[2]) < 0.5 and abs(d[2]) > 0.999:
+                out.append((p[0], p[1], max(0.0, float(dia)) / 2.0))
+        if not out and self.holes_only():
+            out.append((0.0, 0.0, self.pin_diameter / 2.0))
+        return out
 
     def seat(self) -> tf.Mat:
         """Repère du nœud -> repère d'assise (origine sur le guide, ``z`` = normale du guide)."""
@@ -137,11 +193,36 @@ def default_frame(behavior: str, bounds: Sequence[float], anchors: Iterable = ()
     cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
     if behavior == "rack_slot":
         return (cx, y0, z0), (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)
+    anchors = list(anchors)
+    if behavior == "rail_1d":
+        rail = next((a for a in anchors if a.kind == "rail"), None)
+        if rail is not None:
+            return tuple(rail.origin), tuple(rail.normal), tuple(rail.xdir)
     mounts = [a for a in anchors if a.kind == "mount"]
     anchor = next((a for a in mounts if tf.dot(tf.normalize(a.normal), (0.0, 0.0, -1.0)) > 0.999), mounts[0] if mounts else None)
     if anchor is not None:
         return tuple(anchor.origin), tuple(anchor.normal), tuple(anchor.xdir)
     return (cx, cy, z0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0)
+
+
+def make_mover(rules, bounds: Sequence[float], anchors: Iterable = (), pin_diameter: float = 0.0, frame=None,
+               angle: float = 0.0, flip: bool = False) -> Mover:
+    """Pièce déplacée d'après ses règles et ses ancres : repère d'accroche, trous sur l'appui, clip DIN."""
+    rules = frozenset(rules)
+    behavior = behavior_for_rules(rules)
+    anchors = list(anchors)
+    bounds = tuple(bounds)
+    rail = next((a for a in anchors if a.kind == "rail"), None)
+    rail_frame = (tuple(rail.origin), tuple(rail.normal), tuple(rail.xdir)) if rail is not None else None
+    points = tuple((tuple(a.origin), tf.normalize(a.normal), float(getattr(a, "diameter", 0.0) or 0.0))
+                   for a in anchors if a.kind in ("hole", "axis"))
+    return Mover(behavior, frame or default_frame(behavior, bounds, anchors), bounds, angle, flip, rules=rules, points=points,
+                 rail_frame=rail_frame, pin_diameter=pin_diameter)
+
+
+def fits_hole(pin_r: float, hole_r: float) -> bool:
+    """Un trou de la pièce (ou une vis) et un trou de la face vont ensemble : rayon inconnu, ou du simple au double environ."""
+    return pin_r <= 0.0 or 0.6 * pin_r <= hole_r <= 1.8 * pin_r
 
 
 @dataclass
@@ -184,6 +265,15 @@ def resolve_1d(want: float, lo: float, hi: float, obstacles: Sequence[tuple[floa
 
 def _overlap(a0: float, a1: float, b0: float, b1: float) -> bool:
     return a0 < b1 - EPS and b0 < a1 - EPS
+
+
+def _hits(p, ext: Sequence[float], o: Sequence[float], gap: float = 0.0) -> bool:
+    return (_overlap(p[0] + ext[0] - gap, p[0] + ext[1] + gap, o[0], o[1])
+            and _overlap(p[1] + ext[2] - gap, p[1] + ext[3] + gap, o[2], o[3]))
+
+
+def _within(p, lim) -> bool:
+    return lim is None or (lim[0] - EPS <= p[0] <= lim[1] + EPS and lim[2] - EPS <= p[1] <= lim[3] + EPS)
 
 
 def resolve_2d(want: tuple[float, float], ext: Sequence[float], obstacles: Sequence[Sequence[float]], limits=None,
@@ -250,16 +340,20 @@ class Result:
     world: tf.Mat
     contacts: list[Segment] = field(default_factory=list)
     text: str = ""
+    targets: list[Segment] = field(default_factory=list)  # arête ou cercle visé (surbrillance verte)
 
 
 class SlideSession:
     """Un geste Snap & Slide : la pièce suit le pointeur sur son guide, ou librement entre deux guides."""
 
     def __init__(self, mover: Mover, items: Sequence[Item], start_world: tf.Mat, gap: float = 0.0, u_snap: bool = True):
+        self.base_mover = mover
         self.mover = mover
         self.items = list(items)
         self.gap = max(0.0, float(gap))
         self.u_snap = u_snap
+        self.edge_first = False  # Alt ou option de la barre : arêtes avant trous, portée élargie
+        self.snapped: tuple | None = None  # ("hole", (u, v, r)) ou ("edge", texte) : aimantation de la dernière image
         self.box = mover.box()
         self.world = start_world
         self.guide: Guide | None = None
@@ -282,6 +376,9 @@ class SlideSession:
         """Pose sur ``guide``. ``position`` (pu, pv, offset) garde la pièce où elle est ; sinon elle vient se centrer sous
         le pointeur (``ray``) et la traction de décrochage part de là."""
         self.guide = guide
+        self.mover = self.base_mover.for_kind(guide.kind)
+        self.box = self.mover.box()
+        self.snapped = None
         self.gw = tf.mul(target_world, guide.frame())
         self.gwi = tf.inverse(self.gw)
         key = guide.key()
@@ -310,10 +407,12 @@ class SlideSession:
         else:
             self.grab = [point[0] - self.pu, point[1] - self.pv, 0.0]
 
-    def detach(self) -> None:
-        if self.guide is not None:
+    def detach(self, remember: bool = True) -> None:
+        """Décroche la pièce ; ``remember`` : le guide quitté ne la reprend qu'après l'avoir vraiment quitté."""
+        if self.guide is not None and remember:
             self.released = self.guide.key()
         self.guide = None
+        self.snapped = None
         self._free_origin = None
         self._free_world = self.world
 
@@ -394,6 +493,8 @@ class SlideSession:
         pt = self._on_plane(ray)
         if pt is None:
             return None
+        if g.kind == "plane" and self.mover.holes_only():
+            return self._screw(ray, pt)
         want_u, want_v = pt[0] - self.grab[0], pt[1] - self.grab[1]
         umin, umax, vmin, vmax = g.bounds
         n0, n1 = self.offset + b[4], self.offset + b[5]
@@ -416,15 +517,188 @@ class SlideSession:
                 self.detach()
                 return self._free(ray)
             obs = [o[:4] for _i, o in self.boxes if _overlap(o[4], o[5], n0, n1)]
-            p = resolve_2d((want_u, want_v), b[:4], obs, lim if g.bounds[1] < 1e5 else None, self.gap)
+            bounded = lim if g.bounds[1] < 1e5 else None
+            p = resolve_2d((want_u, want_v), b[:4], obs, bounded, self.gap)
             if p is None:
                 return None
+            self.snapped, targets, text = None, [], "Glissement sur la paroi"
+            hole = None if self.edge_first else self._snap_hole(p, obs, bounded)
+            if hole is not None:
+                p, (hu, hv, hr) = hole
+                self.snapped = ("hole", (hu, hv, hr))
+                targets = self._circle(hu, hv, hr)
+                text = f"Trou sur trou Ø{2.0 * hr:.1f}".replace(".", ",")
+            elif self.edge_first or "edges" in self.mover.rules:
+                q, targets, what = self._snap_edges(p, obs, bounded)
+                if what:
+                    p, self.snapped = q, ("edge", what)
+                    text = f"Glissement sur la paroi · {what}"
             self.pu, self.pv = p
             contacts = self._contacts_uv(obs, n1)
-            text = "Glissement sur la paroi"
+            if contacts:
+                text += " · contact"
+            return Result(True, self.node_world(), contacts, text, targets)
         if contacts:
             text += " · contact"
         return Result(True, self.node_world(), contacts, text)
+
+    # ---------------------------------------------------------------- aimantation trous et arêtes
+    def _snap_hole(self, p, obs, lim) -> tuple | None:
+        """Position qui centre un trou de la pièce sur un trou de la face, si l'un passe assez près."""
+        g, ext = self.guide, self.box[:4]
+        pins = self.mover.pins() if "holes" in self.mover.rules else []
+        best = None
+        for pu, pv, pr in pins:
+            for hu, hv, hr in g.holes:
+                if not fits_hole(pr, hr):
+                    continue
+                q = (hu - pu, hv - pv)
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                if d > max(HOLE_SNAP, 1.5 * hr) or (best is not None and d >= best[0]):
+                    continue
+                if not _within(q, lim) or any(_hits(q, ext, o, self.gap) for o in obs):
+                    continue
+                best = (d, q, (hu, hv, hr))
+        return None if best is None else (best[1], best[2])
+
+    def _snap_edges(self, p, obs, lim) -> tuple:
+        """Bord de la pièce affleurant un bord de la face, ou aligné sur le bord d'une voisine."""
+        b, g = self.box, self.guide
+        reach = EDGE_FIRST if self.edge_first else EDGE_SNAP
+        n = self.offset + max(b[4], 0.0) + 0.05
+        targets, what, q = [], [], list(p)
+        for axis in (0, 1):
+            lo_e, hi_e = (b[0], b[1]) if axis == 0 else (b[2], b[3])
+            cands = []
+            if lim is not None:
+                cands += [(lim[2 * axis], "bord de la face", None, True), (lim[2 * axis + 1], "bord de la face", None, False)]
+            for o in obs:
+                a, c = (o[0], o[1]) if axis == 0 else (o[2], o[3])
+                cands += [(a - lo_e, "aligné sur la voisine", o, True), (c - hi_e, "aligné sur la voisine", o, False)]
+            best = None
+            for c, label, o, low in cands:
+                d = abs(c - p[axis])
+                if d > reach or (best is not None and d >= best[0]):
+                    continue
+                r = (c, q[1]) if axis == 0 else (q[0], c)
+                if not _within(r, lim) or any(_hits(r, b[:4], ob, self.gap) for ob in obs):
+                    continue
+                best = (d, c, label, o, low)
+            if best is None:
+                continue
+            _d, c, label, o, low = best
+            q[axis] = c
+            what.append(label)
+            edge = c + (lo_e if low else hi_e)
+            if o is None:  # bord de la face : toute sa longueur
+                span = (g.bounds[2], g.bounds[3]) if axis == 0 else (g.bounds[0], g.bounds[1])
+            else:
+                own = (q[1] + b[2], q[1] + b[3]) if axis == 0 else (q[0] + b[0], q[0] + b[1])
+                other = (o[2], o[3]) if axis == 0 else (o[0], o[1])
+                span = (min(own[0], other[0]), max(own[1], other[1]))
+            if axis == 0:
+                targets.append((self._world(edge, span[0], n), self._world(edge, span[1], n)))
+            else:
+                targets.append((self._world(span[0], edge, n), self._world(span[1], edge, n)))
+        return (q[0], q[1]), targets, " et ".join(dict.fromkeys(what))
+
+    def _circle(self, u: float, v: float, r: float, n: float | None = None, k: int = 32) -> list[Segment]:
+        n = self.offset + 0.05 if n is None else n
+        pts = [self._world(u + r * math.cos(2 * math.pi * i / k), v + r * math.sin(2 * math.pi * i / k), n) for i in range(k)]
+        return [(pts[i], pts[(i + 1) % k]) for i in range(k)]
+
+    def _nearest_hole(self, g: Guide, u: float, v: float, reach: float) -> tuple | None:
+        """Trou de ``g`` le plus proche de (u, v) où la pièce peut aller (visserie)."""
+        best = None
+        for pu, pv, pr in self.mover.pins():
+            for hu, hv, hr in g.holes:
+                if not fits_hole(pr, hr):
+                    continue
+                d = math.hypot(hu - u, hv - v)
+                if d <= max(reach, 2.0 * hr) and (best is None or d < best[0]):
+                    best = (d, (hu - pu, hv - pv), (hu, hv, hr))
+        return None if best is None else (best[1], best[2])
+
+    def accepts(self, guide: Guide, target_world: tf.Mat, ray) -> bool:
+        """La visserie ne se pose sur une face que près d'un de ses trous ; les autres pièces, partout."""
+        if not self.mover.holes_only():
+            return True
+        gw = tf.mul(target_world, guide.frame())
+        gi = tf.inverse(gw)
+        o, d = tf.apply_point(gi, ray[0]), tf.apply_vector(gi, ray[1])
+        if abs(d[2]) < 0.03:
+            return False
+        t = -o[2] / d[2]
+        return self._nearest_hole(guide, o[0] + d[0] * t, o[1] + d[1] * t, HOLE_REACH) is not None
+
+    def _screw(self, ray, pt) -> Result:
+        """Visserie : centrée sur le trou le plus proche du pointeur, libre loin de tout trou."""
+        found = self._nearest_hole(self.guide, pt[0], pt[1], HOLE_REACH)
+        if found is None:
+            self.detach(remember=False)
+            return self._free(ray)
+        (self.pu, self.pv), (hu, hv, hr) = found
+        self.offset = 0.0
+        self.snapped = ("hole", (hu, hv, hr))
+        text = f"{LABELS['hole']} Ø{2.0 * hr:.1f}".replace(".", ",")
+        return Result(True, self.node_world(), [], text, self._circle(hu, hv, hr))
+
+    # ---------------------------------------------------------------- cotes en direct
+    def live_dims(self) -> tuple[str, list[Segment]]:
+        """Cotes X / Y aux bords du support, Z (décollement) et écart à la voisine la plus proche, avec leurs lignes."""
+        g, b = self.guide, self.box
+        if g is None:
+            return "", []
+        u0, u1, v0, v1 = self.pu + b[0], self.pu + b[1], self.pv + b[2], self.pv + b[3]
+        umin, umax, vmin, vmax = g.bounds
+        n = self.offset + max(b[4], 0.0) + 0.05
+        parts, segs = [], []
+        if g.kind != "rack" and umax < 1e5:
+            vc = (v0 + v1) / 2.0
+            left, right = u0 - umin, umax - u1
+            if left <= right:
+                segs.append((self._world(umin, vc, n), self._world(u0, vc, n)))
+            else:
+                segs.append((self._world(u1, vc, n), self._world(umax, vc, n)))
+            parts.append(f"X {min(left, right):.1f}")
+        if g.kind != "rail" and vmax < 1e5:
+            uc = (u0 + u1) / 2.0
+            low, high = v0 - vmin, vmax - v1
+            if g.kind == "rack" or low <= high:
+                segs.append((self._world(uc, vmin, n), self._world(uc, v0, n)))
+                parts.append(f"Y {low:.1f}")
+            else:
+                segs.append((self._world(uc, v1, n), self._world(uc, vmax, n)))
+                parts.append(f"Y {high:.1f}")
+        parts.append(f"Z {(-self.offset if g.kind == 'rack' else self.offset):.1f}")
+        n0, n1 = self.offset + b[4], self.offset + b[5]
+        best = None
+        for _i, o in self.boxes:
+            if not _overlap(o[4], o[5], n0, n1):
+                continue
+            du = max(o[0] - u1, u0 - o[1], 0.0)
+            dv = max(o[2] - v1, v0 - o[3], 0.0)
+            d = math.hypot(du, dv)
+            if best is None or d < best[0]:
+                best = (d, o)
+        if best is not None:
+            d, o = best
+            pa_u = u1 if o[0] >= u1 else u0 if o[1] <= u0 else (max(u0, o[0]) + min(u1, o[1])) / 2.0
+            pb_u = o[0] if o[0] >= u1 else o[1] if o[1] <= u0 else pa_u
+            pa_v = v1 if o[2] >= v1 else v0 if o[3] <= v0 else (max(v0, o[2]) + min(v1, o[3])) / 2.0
+            pb_v = o[2] if o[2] >= v1 else o[3] if o[3] <= v0 else pa_v
+            if d > EPS:
+                segs.append((self._world(pa_u, pa_v, n), self._world(pb_u, pb_v, n)))
+            parts.append(f"voisin {d:.1f} mm")
+        return ("Cotes : " + " · ".join(parts)).replace(".", ","), segs
+
+    def label(self) -> str:
+        """Libellé de la relation obtenue (« Dans un trou » pour la visserie)."""
+        if self.guide is None:
+            return ""
+        if self.guide.kind == "plane" and self.mover.holes_only():
+            return LABELS["hole"]
+        return LABELS[self.guide.kind]
 
     def _rack(self, ray) -> Result | None:
         g, b = self.guide, self.box
@@ -537,7 +811,7 @@ class SlideSession:
         par le rayon pour un équipement ``rack_slot``. Les faces planes viennent du lancer de rayon de la vue."""
         o, d = ray
         best = None
-        if self.mover.behavior == "rail_1d":
+        if "rail" in self.mover.rules:
             for guide, tw in self.rails:
                 gw = tf.mul(tw, guide.frame())
                 gi = tf.inverse(gw)
@@ -553,7 +827,7 @@ class SlideSession:
                     reach = 5.0
                 if guide.bounds[0] - 10.0 <= u <= guide.bounds[1] + 10.0 and abs(v) <= reach and (best is None or t < best[0]):
                     best = (t, guide, tw)
-        elif self.mover.behavior == "rack_slot":
+        if best is None and "rack" in self.mover.rules:
             for target, tw, lb in self.bays:
                 ti = tf.inverse(tw)
                 t = _enters(lb, tf.apply_point(ti, o), tf.apply_vector(ti, d))
@@ -576,7 +850,7 @@ class SlideSession:
             return None
         mo, mn, mx = self.mover.frame
         rel = SupportRelation(g.target, tf.vec(g.origin), g.normal, g.u, tuple(g.bounds), tf.vec(mo), tf.normalize(mn),
-                              tf.normalize(mx), angle=self.mover.angle, flip=self.mover.flip, offset=self.offset, label=LABELS[g.kind])
+                              tf.normalize(mx), angle=self.mover.angle, flip=self.mover.flip, offset=self.offset, label=self.label())
         ext = self.box[:4]
         if g.kind == "plane":
             rel.mode_u = rel.mode_v = dim_mode

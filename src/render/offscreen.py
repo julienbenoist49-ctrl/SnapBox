@@ -9,7 +9,7 @@ from vtkmodules.vtkRenderingOpenGL2 import vtkOpenGLRenderer  # noqa: F401
 
 from . import gl_support
 from ..core import transform as tf
-from .camera import STANDARD_VIEWS, frame_depth, set_view
+from .camera import STANDARD_VIEWS, fit_bounds, frame_depth, set_view, widen_for_aspect
 from .scene import SceneView, apply_background
 
 
@@ -24,9 +24,11 @@ def _light_kit(renderer) -> None:
 def render_png(document, path: Path | str, width: int = 1920, height: int = 1080, transparent: bool = False,
                background: str = "studio_white", view: str = "iso", camera_state: dict | None = None,
                mode: str = "shaded_edges", offsets: dict | None = None, linear: float = 0.05,
-               angular: float = 0.3, ids: list[str] | None = None, direction: tf.Vec | None = None, up: tf.Vec | None = None) -> Path:
+               angular: float = 0.3, ids: list[str] | None = None, direction: tf.Vec | None = None, up: tf.Vec | None = None,
+               fit: bool = False) -> Path:
     """Vue standard ``view``, ou ``direction`` (vers l'observateur) et ``up`` libres, cadrée au plus juste ; ``camera_state`` reprend
-    exactement le point de vue du viewport."""
+    le point de vue du viewport (tout ce qu'il montrait reste dans l'image, quelles que soient ses proportions), ou seulement son
+    orientation avec ``fit`` (« Cadrer l'ensemble » : toutes les pièces, 8 % de marge)."""
     path = Path(path)
     ren = vtkRenderer()
     win = vtkRenderWindow()
@@ -56,6 +58,7 @@ def render_png(document, path: Path | str, width: int = 1920, height: int = 1080
     for pa in scene.parts.values():
         pa.edges.GetProperty().SetLineWidth(1.3 * scale)
     cam = ren.GetActiveCamera()
+    aspect = float(width) / float(height)
     if camera_state:
         cam.SetParallelProjection(bool(camera_state.get("parallel", True)))
         cam.SetPosition(*camera_state["position"])
@@ -65,16 +68,18 @@ def render_png(document, path: Path | str, width: int = 1920, height: int = 1080
             cam.SetParallelScale(camera_state["scale"])
         if camera_state.get("angle"):
             cam.SetViewAngle(camera_state["angle"])
+        cam.OrthogonalizeViewUp()
+        if fit:
+            fit_bounds(cam, scene.visible_bounds(), aspect)
+        else:
+            widen_for_aspect(cam, camera_state.get("aspect"), aspect)
     else:
         cam.SetParallelProjection(True)
         if direction is None:
             direction, up, _label, _key = STANDARD_VIEWS.get(view, STANDARD_VIEWS["iso"])
         bounds = scene.visible_bounds()
         set_view(cam, direction, up, bounds)
-        if bounds:
-            top, right = cam.GetViewUp(), tf.cross(cam.GetViewUp(), tf.normalize(direction))
-            half = [0.5 * sum(abs(a[i]) * (bounds[2 * i + 1] - bounds[2 * i]) for i in range(3)) for a in (right, top)]
-            cam.SetParallelScale(1.06 * max(half[1], half[0] * height / width, 1.0))
+        fit_bounds(cam, bounds, aspect)
     scene.prepare()
     frame_depth(ren)
     win.Render()

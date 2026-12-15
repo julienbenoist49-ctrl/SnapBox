@@ -6,6 +6,7 @@ import math
 from ..core import transform as tf
 
 SQ3 = 1.0 / math.sqrt(3.0)
+FIT_MARGIN = 1.08  # « Cadrer l'ensemble » : 8 % de marge autour des pièces
 
 #: nom -> (direction vers l'observateur, vecteur haut, libellé, touche)
 STANDARD_VIEWS: dict[str, tuple[tf.Vec, tf.Vec, str, str]] = {
@@ -24,6 +25,43 @@ def bounds_center_radius(b) -> tuple[tf.Vec, float]:
     c = ((b[0] + b[1]) / 2.0, (b[2] + b[3]) / 2.0, (b[4] + b[5]) / 2.0)
     r = 0.5 * math.sqrt((b[1] - b[0]) ** 2 + (b[3] - b[2]) ** 2 + (b[5] - b[4]) ** 2)
     return c, max(r, 1.0)
+
+
+def fit_bounds(camera, bounds, aspect: float, margin: float = FIT_MARGIN) -> None:
+    """Cadre au plus juste ``bounds`` (format VTK) dans une image de proportions ``aspect`` (largeur / hauteur), sans changer
+    l'orientation : rien ne déborde, ni en largeur ni en hauteur."""
+    if not bounds:
+        return
+    aspect = max(aspect, 1e-6)
+    d = tf.normalize(tf.sub(camera.GetPosition(), camera.GetFocalPoint()))
+    top = tf.normalize(camera.GetViewUp())
+    right = tf.cross(top, d)
+    ext = [bounds[2 * i + 1] - bounds[2 * i] for i in range(3)]
+    c, r = bounds_center_radius(bounds)
+    if camera.GetParallelProjection():
+        half_w = 0.5 * sum(abs(right[i]) * ext[i] for i in range(3))
+        half_h = 0.5 * sum(abs(top[i]) * ext[i] for i in range(3))
+        camera.SetFocalPoint(*c)
+        camera.SetPosition(*tf.add(c, tf.scale(d, 4.0 * r)))
+        camera.SetParallelScale(margin * max(half_h, half_w / aspect, 1.0))
+    else:
+        t = math.tan(math.radians(camera.GetViewAngle()) / 2.0)
+        t = min(t, t * aspect)  # l'angle de vue de VTK est vertical : une image étroite est limitée par sa largeur
+        camera.SetFocalPoint(*c)
+        camera.SetPosition(*tf.add(c, tf.scale(d, margin * r / t)))
+
+
+def widen_for_aspect(camera, view_aspect: float | None, out_aspect: float) -> None:
+    """Reprend le point de vue d'une vue 3D de proportions ``view_aspect`` dans une image de proportions ``out_aspect`` : tout ce
+    que montrait la vue reste dans l'image. VTK garde la hauteur visible : une image plus étroite que la vue perdrait ses bords."""
+    if not view_aspect or out_aspect <= 0.0 or out_aspect >= view_aspect:
+        return
+    k = view_aspect / out_aspect
+    if camera.GetParallelProjection():
+        camera.SetParallelScale(camera.GetParallelScale() * k)
+    else:
+        a = math.radians(camera.GetViewAngle()) / 2.0
+        camera.SetViewAngle(min(170.0, math.degrees(2.0 * math.atan(math.tan(a) * k))))
 
 
 def set_view(camera, direction, up, bounds=None, margin: float = 1.15) -> None:

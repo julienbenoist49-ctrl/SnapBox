@@ -104,9 +104,60 @@ class SettingsDialog(QDialog):
         f2.addRow("Projets (.sasm)", self.projects_dir[0])
         f2.addRow("Exports", self.exports_dir[0])
         v.addWidget(g2)
+        v.addWidget(self._assoc_box())
         v.addStretch(1)
         self._test_access()
         return w
+
+    def _assoc_box(self) -> QGroupBox:
+        """Double-clic sur un .sasm, .sasmz ou .scmp dans l'Explorateur : ouverture dans ce SnapBox (sans droits administrateur)."""
+        from ..core import file_assoc as fa
+
+        g = QGroupBox("Fichiers Windows (.sasm, .sasmz, .scmp)")
+        v = QVBoxLayout(g)
+        row = QHBoxLayout()
+        self.assoc_button = QPushButton("Associer les fichiers à SnapBox")
+        self.assoc_button.setIcon(icon("open"))
+        self.assoc_button.clicked.connect(self._associate)
+        row.addWidget(self.assoc_button)
+        row.addStretch(1)
+        v.addLayout(row)
+        self.assoc_check = QCheckBox("Vérifier automatiquement au démarrage (dossier portable déplacé, nouvelle version)")
+        self.assoc_check.setChecked(self.settings.check_file_associations)
+        v.addWidget(self.assoc_check)
+        self.assoc_state = QLabel()
+        self.assoc_state.setObjectName("hint")
+        self.assoc_state.setWordWrap(True)
+        v.addWidget(self.assoc_state)
+        self._exe = fa.portable_exe()
+        if self._exe is None:
+            self.assoc_button.setEnabled(False)
+            self.assoc_state.setText("Disponible dans SnapBox.exe (version portable) : lancé depuis Python, SnapBox ne s'associe pas aux fichiers.")
+        else:
+            self._show_assoc()
+        return g
+
+    def _show_assoc(self) -> None:
+        from ..core import file_assoc as fa
+
+        try:
+            self.assoc_state.setText(fa.describe(fa.WinRegistry(), self._exe))
+        except Exception as exc:
+            self.assoc_state.setText(f"Registre illisible : {exc}")
+
+    def _associate(self) -> None:
+        from ..core import crashlog
+        from ..core import file_assoc as fa
+        from ..core.paths import APP_VERSION
+
+        try:
+            fa.register(fa.WinRegistry(), self._exe, APP_VERSION)
+            fa.notify_shell()
+        except Exception as exc:
+            crashlog.log_exception("Association des fichiers", exc, notify=False)
+            self.assoc_state.setText(f"⚠ Association impossible : {crashlog.summary(exc)}")
+            return
+        self._show_assoc()
 
     def _dir_row(self, value: str):
         row = QWidget()
@@ -170,9 +221,15 @@ class SettingsDialog(QDialog):
         self.slide_gap = _dspin(a.slide_gap, 0.0, 20.0, 2, " mm", 0.1)
         self.u_snap = QCheckBox("Crans de 1U (44,45 mm) dans les baies 19\"")
         self.u_snap.setChecked(bool(a.rack_u_snap))
+        self.edges_first = QCheckBox("Arêtes d'abord (sinon trou > arête > face ; Alt pendant le glissement)")
+        self.edges_first.setChecked(bool(a.snap_edges_first))
+        self.live_dims = QCheckBox("Cotes en direct pendant le glissement (bouton Cotes, touche C)")
+        self.live_dims.setChecked(bool(a.live_dims))
         f.addRow(self.snap_slide)
         f.addRow("Jeu entre modules juxtaposés", self.slide_gap)
         f.addRow(self.u_snap)
+        f.addRow(self.edges_first)
+        f.addRow(self.live_dims)
         return w
 
     def _display_tab(self) -> QWidget:
@@ -275,6 +332,7 @@ class SettingsDialog(QDialog):
         s.library_read_only = self.read_only.isChecked()
         s.projects_dir = self.projects_dir[1].text().strip()
         s.exports_dir = self.exports_dir[1].text().strip()
+        s.check_file_associations = self.assoc_check.isChecked()
         a = s.assembly
         a.translate_step = float(self.t_step.currentData())
         a.rotate_step = float(self.r_step.currentData())
@@ -283,6 +341,8 @@ class SettingsDialog(QDialog):
         a.snap_slide = self.snap_slide.isChecked()
         a.slide_gap = float(self.slide_gap.value())
         a.rack_u_snap = self.u_snap.isChecked()
+        a.snap_edges_first = self.edges_first.isChecked()
+        a.live_dims = self.live_dims.isChecked()
         d = s.display
         d.mouse_preset = self.mouse.currentData()
         d.invert_zoom = self.invert.isChecked()

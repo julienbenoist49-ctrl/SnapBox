@@ -40,6 +40,7 @@ from vtkmodules.vtkRenderingCore import (  # noqa: E402
     vtkTextActor,
 )
 
+from ..core import caliper  # noqa: E402
 from ..core import commands as C  # noqa: E402
 from ..core import crashlog  # noqa: E402
 from ..core import transform as tf  # noqa: E402
@@ -78,7 +79,7 @@ TOOL_HINTS = {
     "align_hole": "Clic 1 : trou ou cylindre de la pièce à déplacer. Clic 2 : trou ou cylindre de référence",
     "align_edge": "Clic 1 : bord ou face latérale de la pièce à déplacer. Clic 2 : bord ou face de référence",
     "drill": "Cliquez la face plane à usiner",
-    "measure": "Cliquez deux faces ou entités à mesurer",
+    "measure": "Cliquez un sommet, un milieu ou un centre de trou (accroche jaune), une arête ou une face, puis une seconde entité",
 }
 
 #: outils à deux clics : le premier désigne la pièce mobile
@@ -269,6 +270,18 @@ class Viewport(QWidget):
         self.measure_actor.GetProperty().LightingOff()
         self.measure_actor.SetVisibility(False)
         self.overlay.AddActor(self.measure_actor)
+        self.measure_text = vtkTextActor()  # « d = 25.00 mm » au milieu du segment mesuré
+        tp = self.measure_text.GetTextProperty()
+        tp.SetFontSize(15)
+        tp.SetBold(True)
+        tp.SetColor(1.0, 1.0, 1.0)
+        tp.SetBackgroundColor(0.72, 0.08, 0.47)
+        tp.SetBackgroundOpacity(0.92)
+        tp.SetJustificationToCentered()
+        tp.SetVerticalJustificationToCentered()
+        self.measure_text.SetVisibility(False)
+        self.overlay.AddActor2D(self.measure_text)
+        self.measure_mid: tf.Vec | None = None
 
         self._init_widgets()
 
@@ -455,6 +468,7 @@ class Viewport(QWidget):
         self.machining.stop()
         if tool != "measure":
             self.measure_actor.SetVisibility(False)
+            self.measure_text.SetVisibility(False)
         self.tool_label.setText(TOOL_HINTS[tool] if tool == "select" else "")  # sinon la consigne est dans la mini-barre
         self.ctl.status("", 0)
         self._hand = False
@@ -742,8 +756,10 @@ class Viewport(QWidget):
 
     def camera_state(self) -> dict:
         cam = self.renderer.GetActiveCamera()
+        w, h = self.renderer.GetSize()
         return {"position": cam.GetPosition(), "focal": cam.GetFocalPoint(), "up": cam.GetViewUp(),
-                "parallel": bool(cam.GetParallelProjection()), "scale": cam.GetParallelScale(), "angle": cam.GetViewAngle()}
+                "parallel": bool(cam.GetParallelProjection()), "scale": cam.GetParallelScale(), "angle": cam.GetViewAngle(),
+                "aspect": (w / h) if w > 0 and h > 0 else None}  # proportions de la vue : une image d'autres proportions n'est pas coupée
 
     # ================================================================ conversions
     def _ratio(self) -> float:
@@ -1122,6 +1138,9 @@ class Viewport(QWidget):
         if hit is None:
             self.marker.SetVisibility(False)
             return
+        if self.tool == "measure":
+            self._measure_marker(hit)
+            return
         if self.tool in ("align_hole", "align_edge"):
             ref = self._reference_at(hit)
             self.marker.SetVisibility(ref is not None)
@@ -1405,32 +1424,88 @@ class Viewport(QWidget):
         self.hide_hud()
 
     # ================================================================ mesure
-    def _measure_click(self, hit) -> None:
-        if self._face_info(hit) is None:
-            return
-        from ..core import geometry as geo
-        from ..core.analysis import measure
+    # ================================================================ pied à coulisse
+    def _measure_topology(self, e):
+        return self.doc.provider.topology(self.doc.assembly.part(e.part_id))
 
+    def _measure_entity(self, hit):
+        """Point remarquable, arête ou face sous le pointeur (:mod:`src.core.caliper`)."""
+        if self._face_info(hit) is None:
+            return None
         part = self.doc.assembly.part(hit["part_id"])
-        face = self.doc.provider.topology(part).faces[hit["face"]]
-        shape = geo.moved(face, hit["matrix"])
+        return caliper.pick(self.doc.provider.topology(part), hit["face"], hit["local"], self._magnet_radius(hit), hit["matrix"],
+                            part.id, part.name)
+
+    def _screen_cross(self, p, px: float = 7.0) -> list:
+        """Petit cercle et croix face à la caméra, de taille constante à l'écran."""
+        cam = self.renderer.GetActiveCamera()
+        n = tf.normalize(cam.GetDirectionOfProjection())
+        x = tf.normalize(tf.cross(n, cam.GetViewUp()))
+        y = tf.cross(x, n)
+        r = px * world_per_pixel(self.renderer, p) * self._ratio()
+        pts = [tf.add(p, tf.add(tf.scale(x, r * math.cos(t)), tf.scale(y, r * math.sin(t)))) for t in [2 * math.pi * i / 24 for i in range(24)]]
+        segs = [(pts[i], pts[(i + 1) % 24]) for i in range(24)]
+        segs += [(tf.sub(p, tf.scale(x, 1.6 * r)), tf.add(p, tf.scale(x, 1.6 * r))), (tf.sub(p, tf.scale(y, 1.6 * r)), tf.add(p, tf.scale(y, 1.6 * r)))]
+        return segs
+
+    def _measure_segments(self, e) -> list:
+        if e.kind == "edge":
+            return caliper.polyline(self._measure_topology(e), e)
+        if e.kind == "point":
+            return self._screen_cross(e.point)
+        return []
+
+    def _measure_marker(self, hit) -> None:
+        """Survol : cercle et croix jaunes sur un point accroché, arête surlignée en jaune ; une face n'a que la surbrillance de la pièce."""
+        e = self._measure_entity(hit)
+        segs = self._measure_segments(e) if e is not None else []
+        self.marker.SetVisibility(bool(segs))
+        if segs:
+            self.marker_mapper.SetInputData(lines_polydata(segs))
+            self.marker.GetProperty().SetColor(1.0, 0.82, 0.0)
+        self.tool_label.setText(e.describe if e is not None else "")
+
+    def _show_measure(self, segs: list, label: str | None, anchor) -> None:
+        self.measure_actor.SetVisibility(bool(segs))
+        if segs:
+            self.measure_mapper.SetInputData(lines_polydata(segs))
+        self.measure_mid = anchor
+        self.measure_text.SetVisibility(bool(label) and anchor is not None)
+        if label:
+            self.measure_text.SetInput(f" {label} ")
+        self._update_dim_labels()
+
+    def _measure_click(self, hit) -> None:
+        """Clic 1 : entité A (une arête donne aussitôt sa longueur) ; clic 2 : distance, ΔX/ΔY/ΔZ, étiquette 3D et panneau."""
+        e = self._measure_entity(hit)
+        if e is None:
+            return
         if self.measure_first is None:
-            self.measure_first = {"shape": shape, "name": part.name}
-            self.hud.present("measure", f"Entité A : face de {part.name}. Cliquez l'entité B", options=False)
+            self.measure_first = e
+            res = caliper.single(e)
+            anchor = tf.scale(tf.add(*res.segment), 0.5) if res is not None else e.point
+            self._show_measure(self._measure_segments(e), res.label if res is not None else None, anchor)
+            if res is not None:
+                self.measureDone.emit(res.lines)
+            self.hud.present("measure", f"A : {e.describe}. Cliquez l'entité B", options=False)
+            self.request_render()
             return
+        a, self.measure_first = self.measure_first, None
+        from ..core import geometry as geo
+
+        def min_distance(x, y):
+            return geo.min_distance(caliper.shape_of(self._measure_topology(x), x), caliper.shape_of(self._measure_topology(y), y))
+
         try:
-            m = measure(self.measure_first["shape"], shape)
-        except Exception as exc:
+            res = caliper.between(a, e, min_distance)
+        except Exception as exc:  # pièce A supprimée entre les deux clics, géométrie dégénérée
             crashlog.log_exception("Mesure", exc)
-            self.measure_first = None
+            self.hud.present("measure", TOOL_HINTS["measure"], options=False)
             return
-        segs = [(m.point_a, m.point_b)]
-        self.measure_mapper.SetInputData(lines_polydata(segs))
-        self.measure_actor.SetVisibility(True)
-        lines = [f"A : {self.measure_first['name']}   B : {part.name}"] + m.lines()
-        self.measure_first = None
+        segs = [res.segment] + self._measure_segments(a) + self._measure_segments(e)
+        self._show_measure(segs, res.label, tf.scale(tf.add(*res.segment), 0.5))
         self.hud.present("measure", TOOL_HINTS["measure"], options=False)
-        self.measureDone.emit(lines)
+        self.measureDone.emit(res.lines)
         self.request_render()
 
     # ================================================================ Gizmo
@@ -1671,6 +1746,9 @@ class Viewport(QWidget):
         for it in self.dim_items:
             d = world_to_display(self.renderer, it["mid"])
             it["actor"].SetPosition(d[0], d[1])
+        if self.measure_mid is not None and self.measure_text.GetVisibility():
+            d = world_to_display(self.renderer, self.measure_mid)
+            self.measure_text.SetPosition(d[0], d[1] + 16.0 * self._ratio())
         self.machining.update_labels()
 
     def _dim_item_at(self, x: float, y: float):

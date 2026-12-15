@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import uuid as _uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import transform as tf
@@ -21,10 +21,52 @@ MOUNT_BEHAVIORS: dict[str, str] = {
 }
 DEFAULT_MOUNT = "surface_2d"
 
+#: règles d'accroche cumulables (champ ``mount_rules``, v0.5) ; ``mount_behavior`` reste écrit pour les versions antérieures
+MOUNT_RULES: dict[str, str] = {
+    "face": "Plaquage sur face (2D)",
+    "holes": "Aimantation trous / perçages",
+    "edges": "Aimantation arêtes & bords",
+    "rail": "Glissement rail DIN 35 mm (1D)",
+    "rack": "Glissière baie 19\" (crans U)",
+}
+_BEHAVIOR_RULES = {"surface_2d": ("face", "holes"), "rail_1d": ("rail",), "rack_slot": ("rack",), "free": ()}
+
+#: types d'ancre ; ``hole`` et ``rail`` (v0.5) sont lus comme des ancres ordinaires par les versions antérieures
+ANCHOR_KINDS: dict[str, str] = {
+    "mount": "Plaquage (montage)",
+    "hole": "Trou (perçage, vissage)",
+    "rail": "Clip rail DIN 35 mm",
+    "axis": "Axe (vissage / insertion)",
+    "custom": "Personnalisée",
+}
+
 
 def mount_behavior(value) -> str:
     """Valeur connue, sinon le comportement par défaut (manifestes anciens ou écrits par une version plus récente)."""
     return value if value in MOUNT_BEHAVIORS else DEFAULT_MOUNT
+
+
+def rules_for_behavior(behavior) -> list[str]:
+    """Règles équivalentes à un ancien ``mount_behavior`` : une paroi aimante aussi les trous (mode G par défaut)."""
+    return list(_BEHAVIOR_RULES[mount_behavior(behavior)])
+
+
+def normalize_rules(rules) -> list[str]:
+    """Règles connues, sans doublon, dans l'ordre de :data:`MOUNT_RULES` (les inconnues d'une version future sont ignorées)."""
+    given = {str(r) for r in rules or ()}
+    return [r for r in MOUNT_RULES if r in given]
+
+
+def behavior_for_rules(rules) -> str:
+    """Comportement principal, pour les versions qui ne lisent que ``mount_behavior``."""
+    r = set(rules or ())
+    if "rack" in r:
+        return "rack_slot"
+    if "rail" in r:
+        return "rail_1d"
+    if r & {"face", "edges"}:
+        return "surface_2d"
+    return "free"
 
 
 def now_iso() -> str:
@@ -50,19 +92,28 @@ class Anchor:
     origin: tf.Vec = (0.0, 0.0, 0.0)
     normal: tf.Vec = (0.0, 0.0, -1.0)
     xdir: tf.Vec = (1.0, 0.0, 0.0)
-    kind: str = "mount"  # "mount" (plaquage) | "axis" (vissage/insertion) | "custom"
+    kind: str = "mount"  # voir ANCHOR_KINDS : plaquage, trou, clip rail DIN, axe, personnalisée
+    diameter: float = 0.0  # trou : Ø en mm (0 = inconnu)
 
     def frame(self) -> tf.Mat:
         return tf.from_frame(self.origin, self.xdir, self.normal)
 
+    def moved(self, m: tf.Mat) -> "Anchor":
+        """Même ancre après la transformation ``m`` (recalage du composant)."""
+        return replace(self, origin=tf.apply_point(m, self.origin), normal=tf.normalize(tf.apply_vector(m, self.normal)),
+                       xdir=tf.normalize(tf.apply_vector(m, self.xdir)))
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d = {
             "name": self.name,
             "origin": list(self.origin),
             "normal": list(self.normal),
             "xdir": list(self.xdir),
             "kind": self.kind,
         }
+        if self.diameter > 0.0:
+            d["diameter"] = self.diameter
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Anchor":
@@ -72,6 +123,7 @@ class Anchor:
             normal=tf.normalize(_v(d.get("normal"), (0, 0, -1))),
             xdir=tf.normalize(_v(d.get("xdir"), (1, 0, 0))),
             kind=d.get("kind", "mount"),
+            diameter=float(d.get("diameter", 0.0) or 0.0),
         )
 
 
@@ -206,7 +258,16 @@ class ComponentDefinition:
     bodies: list[SubBody] = field(default_factory=list)  # arborescence interne d'un STEP composé
     volume: float = 0.0  # mm³, calculé à la compilation (masse affichée sans relire le B-Rep)
     centroid: tf.Vec = (0.0, 0.0, 0.0)
-    mount_behavior: str = DEFAULT_MOUNT  # Snap & Slide : paroi 2D, rail DIN 1D, baie 19" ou libre
+    mount_rules: list[str] = field(default_factory=lambda: rules_for_behavior(DEFAULT_MOUNT))  # Snap & Slide, cumulables
+
+    @property
+    def mount_behavior(self) -> str:
+        """Comportement principal (paroi 2D, rail DIN 1D, baie 19" ou libre), déduit des règles."""
+        return behavior_for_rules(self.mount_rules)
+
+    @mount_behavior.setter
+    def mount_behavior(self, value: str) -> None:
+        self.mount_rules = rules_for_behavior(value)
 
     @property
     def dimensions(self) -> tf.Vec:
@@ -235,7 +296,8 @@ class ComponentDefinition:
                 "faces": {str(k): list(v) for k, v in sorted(self.face_colors.items())},
             },
             "anchors": [a.to_dict() for a in self.anchors],
-            "mount_behavior": mount_behavior(self.mount_behavior),
+            "mount_behavior": self.mount_behavior,
+            "mount_rules": normalize_rules(self.mount_rules),
             "bodies": [b.to_dict() for b in self.bodies],
             "cutout": self.cutout.to_dict() if self.cutout else None,
             "keepout": self.keepout.to_dict() if self.keepout else None,
@@ -281,7 +343,8 @@ class ComponentDefinition:
             bodies=[SubBody.from_dict(b) for b in data.get("bodies") or []],
             volume=float(data.get("volume_mm3", 0.0)),
             centroid=_v(data.get("centroid_mm")),
-            mount_behavior=mount_behavior(data.get("mount_behavior")),
+            mount_rules=(normalize_rules(data["mount_rules"]) if isinstance(data.get("mount_rules"), list)
+                         else rules_for_behavior(data.get("mount_behavior"))),
         )
 
     def copy(self) -> "ComponentDefinition":

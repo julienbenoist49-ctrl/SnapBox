@@ -332,6 +332,19 @@ class Controller(QObject):
         self.status("Snap & Slide actif : glissez une pièce vers une paroi, un rail DIN ou une baie" if on
                     else "Snap & Slide coupé : placement libre, Gizmo et aimants", 5000)
 
+    def set_live_dims(self, on: bool) -> None:
+        """Bouton Cotes (C) : cotes X / Y / Z et écart au voisin pendant le glissement, mémorisé."""
+        self.settings.assembly.live_dims = bool(on)
+        self._save_settings()
+        self.status("Cotes en direct : distances aux bords et à la voisine la plus proche pendant le glissement" if on
+                    else "Cotes en direct masquées (les cotes aux bords d'une pièce sélectionnée restent modifiables)", 5000)
+
+    def set_edges_first(self, on: bool) -> None:
+        """Sous-option de Snap & Slide : arêtes avant trous, comme Alt maintenue."""
+        self.settings.assembly.snap_edges_first = bool(on)
+        self._save_settings()
+        self.status("Snap & Slide : arêtes d'abord" if on else "Snap & Slide : trou > arête > face (Alt : arêtes d'abord)", 5000)
+
     def apply_settings(self, settings: Settings) -> None:
         self.settings = settings
         self.document.settings = settings

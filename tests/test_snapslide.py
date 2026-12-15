@@ -9,7 +9,8 @@ from conftest import find_uid
 from src.core import commands as C
 from src.core import snapslide as ss
 from src.core import transform as tf
-from src.core.component import DEFAULT_MOUNT, MOUNT_BEHAVIORS, ComponentDefinition, mount_behavior
+from src.core.component import (DEFAULT_MOUNT, MOUNT_BEHAVIORS, MOUNT_RULES, Anchor, ComponentDefinition, behavior_for_rules,
+                                 mount_behavior, rules_for_behavior)
 from src.core.constraints import SupportRelation
 from src.core.fasteners import generate
 
@@ -120,7 +121,9 @@ def test_generated_rail_carries_its_guide_and_fasteners_are_free():
     g = ss.rail_guide("r", (-150.0, -17.5, 0.0, 150.0, 17.5, 7.5), rail.guide)
     assert g.origin == pytest.approx((0.0, 0.0, 7.5)) and g.bounds == pytest.approx((-150.0, 150.0, -17.5, 17.5))
     assert generate("plate", {"width": 100, "height": 60, "thickness": 2}).mount_behavior == "surface_2d"
-    assert generate("fastener", {"type": "iso4762", "size": "M3", "length": 10}).mount_behavior == "free"
+    screw = generate("fastener", {"type": "iso4762", "size": "M3", "length": 10})
+    assert screw.mount_behavior == "free" and tuple(screw.mount_rules) == ("holes",), "visserie : trous seulement"
+    assert tuple(rail.mount_rules) == ("face", "edges")
     assert ss.is_rail("Rail DIN 35 mm Phoenix") and ss.is_rail(category="TS35") and not ss.is_rail("Platine 100x60")
     found = ss.rail_guide("lib", (-5.0, -100.0, 0.0, 5.0, 100.0, 35.0))
     assert found.normal == (1.0, 0.0, 0.0) and found.u == (0.0, 0.0, 1.0) or found.u == (0.0, 1.0, 0.0)
@@ -197,9 +200,135 @@ def test_mount_behavior_in_manifest_with_default():
     data = d.to_manifest()
     assert data["mount_behavior"] == "rail_1d" and data["schema_version"] == 1
     assert ComponentDefinition.from_manifest(data).mount_behavior == "rail_1d"
-    del data["mount_behavior"]
+    del data["mount_behavior"], data["mount_rules"]
     assert ComponentDefinition.from_manifest(data).mount_behavior == "surface_2d", "ancien composant"
     assert mount_behavior("inconnu") == "surface_2d" and set(MOUNT_BEHAVIORS) == {"surface_2d", "rail_1d", "rack_slot", "free"}
+
+
+def test_cumulative_mount_rules_round_trip_and_stay_readable_by_older_versions():
+    assert list(MOUNT_RULES) == ["face", "holes", "edges", "rail", "rack"]
+    d = ComponentDefinition(name="Alimentation")
+    assert d.mount_rules == ["face", "holes"], "mode G par défaut : faces et trous"
+    d.mount_rules = ["edges", "face", "holes", "futur"]
+    data = d.to_manifest()
+    assert data["mount_rules"] == ["face", "holes", "edges"] and data["mount_behavior"] == "surface_2d"
+    assert ComponentDefinition.from_manifest(data).mount_rules == ["face", "holes", "edges"]
+    d.mount_rules = ["rail", "face"]
+    assert d.to_manifest()["mount_behavior"] == "rail_1d", "une version 0.4 clipse le module sur le rail"
+    d.mount_rules = ["holes"]
+    assert d.mount_behavior == "free", "vis de bibliothèque : libre pour une version 0.4"
+    old = {"schema_version": 1, "name": "Ancien", "mount_behavior": "rack_slot"}
+    assert ComponentDefinition.from_manifest(old).mount_rules == ["rack"]
+    assert rules_for_behavior("free") == [] and behavior_for_rules(["edges"]) == "surface_2d" and behavior_for_rules([]) == "free"
+    a = Anchor("Trou Ø3,4", (1.0, 2.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "hole", 3.4)
+    assert Anchor.from_dict(a.to_dict()) == a and "diameter" not in Anchor().to_dict()
+    moved = a.moved(tf.translation(0.0, 0.0, 5.0))
+    assert moved.origin == pytest.approx((1.0, 2.0, 5.0)) and moved.kind == "hole" and moved.diameter == 3.4
+
+
+# ---------------------------------------------------------------------- aimantation trous et arêtes
+PLATE = (-100.0, 100.0, -50.0, 50.0)
+CARD = (-10.0, -5.0, 0.0, 10.0, 5.0, 8.0)
+
+
+def card_session(rules, holes=(), neighbours=()):
+    anchors = [Anchor("Appui", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "mount"),
+               Anchor("Trou 1", (-5.0, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "hole", 3.2),
+               Anchor("Trou 2", (5.0, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "axis", 3.2)]
+    mover = ss.make_mover(rules, CARD, anchors)
+    items = [ss.Item("wall", tf.identity(), (-100.0, -50.0, -3.0, 100.0, 50.0, 0.0))]
+    items += [ss.Item(f"n{i}", tf.translation(x, y, 0.0), CARD) for i, (x, y) in enumerate(neighbours)]
+    s = ss.SlideSession(mover, items, tf.identity())
+    guide = ss.plane_guide("wall", 0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), PLATE, holes)
+    s.attach(guide, tf.identity(), down(0.0))
+    return s
+
+
+def test_part_holes_centre_on_face_holes_before_edges_and_alt_reverses_priority():
+    holes = [((20.0, 0.0, 0.0), 1.7), ((30.0, 0.0, 0.0), 1.7), ((60.0, 30.0, 0.0), 12.0), ((0.0, 0.0, 9.0), 1.7)]
+    s = card_session(["face", "holes", "edges"], holes)
+    assert len(s.guide.holes) == 3, "un trou hors du plan de la face est ignoré"
+    assert sorted((round(p[0], 6) + 0.0, round(p[1], 6) + 0.0) for p in s.mover.pins()) == [(-5.0, 0.0), (5.0, 0.0)]
+    res = s.follow(down(23.5, 1.0))
+    assert tf.get_translation(res.world) == pytest.approx((25.0, 0.0, 0.0)), "les deux trous de la carte sur ceux de la platine"
+    assert "Trou sur trou" in res.text and len(res.targets) == 32 and s.snapped[0] == "hole"
+    res = s.follow(down(10.0, 1.0))
+    assert tf.get_translation(res.world) == pytest.approx((10.0, 1.0, 0.0)), "loin des trous : glissement libre"
+    res = s.follow(down(58.5, 29.0))
+    assert tf.get_translation(res.world) == pytest.approx((58.5, 29.0, 0.0)), "trou Ø24 : pas pour un trou de Ø3,2"
+    s.edge_first = True
+    res = s.follow(down(23.5, 1.0))
+    assert tf.get_translation(res.world) == pytest.approx((23.5, 1.0, 0.0)) and s.snapped is None, "Alt : arêtes d'abord"
+    assert s.relation().label == ss.LABELS["plane"]
+
+
+def test_edges_snap_to_face_border_and_neighbour_alignment():
+    s = card_session(["face", "edges"], neighbours=[(30.0, 20.0)])
+    res = s.follow(down(88.5, 0.0))
+    assert tf.get_translation(res.world)[0] == pytest.approx(90.0) and "bord de la face" in res.text and len(res.targets) == 1
+    a, b = res.targets[0]
+    assert a[0] == pytest.approx(100.0) and b[0] == pytest.approx(100.0) and abs(a[1] - b[1]) == pytest.approx(100.0)
+    res = s.follow(down(31.5, 0.0))
+    assert tf.get_translation(res.world)[0] == pytest.approx(30.0) and "aligné sur la voisine" in res.text
+    res = s.follow(down(81.0, 0.0))
+    assert tf.get_translation(res.world)[0] == pytest.approx(81.0), "à 9 mm du bord : libre"
+    s.edge_first = True
+    res = s.follow(down(81.0, 0.0))
+    assert tf.get_translation(res.world)[0] == pytest.approx(90.0), "Alt : portée de 12 mm"
+    plain = card_session(["face"])
+    assert tf.get_translation(plain.follow(down(88.5, 0.0)).world)[0] == pytest.approx(88.5), "sans la règle arêtes"
+
+
+def test_screw_jumps_from_hole_to_hole_and_is_free_between():
+    bounds = (-2.75, -2.75, -10.0, 2.75, 2.75, 3.0)
+    anchors = [Anchor("Appui sous tête", (0.0, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "mount"),
+               Anchor("Pointe (axe)", (0.0, 0.0, -10.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "axis")]
+    mover = ss.make_mover(["holes"], bounds, anchors, pin_diameter=3.0)
+    assert mover.holes_only() and mover.pins() == [(0.0, 0.0, 1.5)]
+    s = ss.SlideSession(mover, [ss.Item("other", tf.translation(20.0, 0.0, 0.0), CARD)], tf.translation(0.0, 0.0, 50.0))
+    guide = ss.plane_guide("wall", 0, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), PLATE,
+                           [((20.0, 0.0, 0.0), 1.7), ((50.0, 0.0, 0.0), 1.25), ((80.0, 0.0, 0.0), 10.0)])
+    assert s.accepts(guide, tf.identity(), down(22.0, 1.0)) and not s.accepts(guide, tf.identity(), down(35.0, 0.0))
+    s.attach(guide, tf.identity(), down(22.0, 1.0))
+    res = s.follow(down(22.0, 1.0))
+    assert res.attached and tf.get_translation(res.world) == pytest.approx((20.0, 0.0, 0.0)), "au centre du trou, voisin ignoré"
+    assert s.label() == ss.LABELS["hole"] and s.relation().label == "Dans un trou" and res.targets
+    res = s.follow(down(48.0, 0.0))
+    assert tf.get_translation(res.world) == pytest.approx((50.0, 0.0, 0.0)), "M3 dans un taraudage Ø2,5"
+    res = s.follow(down(65.0, 0.0))
+    assert not res.attached and s.guide is None and s.released is None, "entre deux trous : libre, la face reste aimantée"
+    assert not s.accepts(guide, tf.identity(), down(80.0, 0.0)), "trou de Ø20 : trop grand pour une M3"
+
+
+def test_live_dims_to_support_edges_and_nearest_neighbour():
+    s = card_session(["face"], neighbours=[(40.0, 0.0), (0.0, 40.0)])
+    s.follow(down(0.0, 0.0))
+    text, segs = s.live_dims()
+    assert "X 90,0" in text and "Y 45,0" in text and "Z 0,0" in text and "voisin 20,0 mm" in text
+    assert len(segs) == 3
+    (a, b) = segs[-1]
+    assert sorted([a[0], b[0]]) == pytest.approx([10.0, 30.0]), "ligne vers la voisine la plus proche"
+    r = rail_session()
+    grab_rail(r, -30.0)
+    text, segs = r.live_dims()
+    assert "X 61,0" in text and "Y" not in text and "voisin 62,0 mm" in text
+
+
+def test_detected_din_clip_anchor_seats_the_module_on_the_rail():
+    anchors = [Anchor("Appui base", (0.0, 3.4, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "mount"),
+               Anchor("Clip rail DIN 35", (0.0, -1.7, 4.15), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0), "rail")]
+    mover = ss.make_mover(["rail"], MODULE, anchors)
+    assert mover.frame[0] == (0.0, -1.7, 4.15), "repère d'accroche = fond de l'encoche"
+    s = ss.SlideSession(mover, [ss.Item("rail", tf.identity(), (-100.0, -17.5, 0.0, 100.0, 17.5, 7.5))], tf.identity())
+    s.rails.append((ss.rail_guide("rail", (-100.0, -17.5, 0.0, 100.0, 17.5, 7.5), RAIL), tf.identity()))
+    res = grab_rail(s, 10.0)
+    assert tf.get_translation(res.world) == pytest.approx((10.0, 1.7, 7.5 - 4.15)), "encoche centrée sur le rail"
+    both = ss.make_mover(["face", "rail"], MODULE, anchors, frame=((0.0, 3.4, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0)))
+    s = ss.SlideSession(both, [], tf.identity())
+    s.rails.append((ss.rail_guide("rail", (-100.0, -17.5, 0.0, 100.0, 17.5, 7.5), RAIL), tf.identity()))
+    grab_rail(s, 0.0)
+    assert s.mover.frame[0] == (0.0, -1.7, 4.15), "sur un rail, le clip DIN remplace l'appui"
+    assert s.relation().moving_origin == pytest.approx((0.0, -1.7, 4.15))
 
 
 # ---------------------------------------------------------------------- commandes

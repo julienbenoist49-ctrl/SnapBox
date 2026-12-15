@@ -1,7 +1,9 @@
 """Fenêtre « Export 2D » : plan SVG ou DXF à l'échelle, image PNG. Pièces et sous-pièces à cocher, orientation, aperçu.
 
-La fenêtre n'est pas modale : on peut changer de face, masquer ou déplacer une pièce dans la vue 3D, l'aperçu suit. Les calculs
-se font dans le processus de calcul (:mod:`src.core.worker`) : la fenêtre répond toujours, et « Annuler » arrête vraiment.
+La fenêtre n'est pas modale : on peut changer de face, masquer ou déplacer une pièce dans la vue 3D. Rien n'est recalculé quand on
+coche une case ou change un réglage : l'aperçu est marqué « périmé » et « Générer l'aperçu » (F5) lance un seul calcul pour tous les
+réglages. Les calculs se font dans le processus de calcul (:mod:`src.core.worker`) : la fenêtre répond toujours, et « Annuler »
+arrête vraiment. Les boutons « Enregistrer » utilisent toujours les réglages actuels, aperçu généré ou non.
 """
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -107,6 +109,8 @@ class Export2DDialog(QDialog):
         self._saves: list[_Request] = []  # images à enregistrer, toutes honorées
         self._after: Callable | None = None  # enregistrement du plan demandé avant la fin de son calcul
         self._stopped = False
+        self._dirty = False  # réglages changés depuis le dernier aperçu
+        self._generated: tuple | None = None  # réglages du dernier aperçu demandé
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(120)
@@ -122,9 +126,11 @@ class Export2DDialog(QDialog):
         side.setFixedWidth(360)
         lay.addWidget(side)
         lay.addLayout(self._right_side(), 1)
+        QShortcut(QKeySequence(Qt.Key_F5), self, activated=self.update_preview)
         controller.documentChanged.connect(lambda _p: self._on_document())
         controller.documentReset.connect(self._on_document)
         viewport.facePicked.connect(lambda _p, _f: self._on_face())
+        self._sync_fit()
         self._update_buttons()
 
     # ---------------------------------------------------------------- construction
@@ -167,6 +173,13 @@ class Export2DDialog(QDialog):
         close.clicked.connect(lambda: self.close())
         row.addWidget(close)
         row.addStretch(1)
+        self.generate_button = QPushButton("Générer l'aperçu")
+        self.generate_button.setIcon(icon("refresh"))
+        self.generate_button.setToolTip("Calcule l'aperçu avec tous les réglages actuels, en une fois (F5).\n"
+                                        "Cocher des cases ou changer l'orientation ne lance aucun calcul.")
+        self.generate_button.setAutoDefault(False)
+        self.generate_button.clicked.connect(self.update_preview)
+        row.addWidget(self.generate_button)
         self.dxf_button = QPushButton("Enregistrer en DXF")
         self.svg_button = QPushButton("Enregistrer en SVG (1:1 mm)")
         self.png_button = QPushButton("Enregistrer en PNG")
@@ -184,7 +197,7 @@ class Export2DDialog(QDialog):
         g = QGroupBox("Pièces et sous-pièces à exporter")
         v = QVBoxLayout(g)
         self.parts = ExportTree(self.ctl)
-        self.parts.changed.connect(lambda: self._timer.start())
+        self.parts.changed.connect(self._stale)
         v.addWidget(self.parts)
         return g
 
@@ -238,7 +251,7 @@ class Export2DDialog(QDialog):
         for c in (self.axes, self.dims, self.layers):
             c.setChecked(True)
         for c in (self.hidden, self.axes, self.dims, self.layers, self.exact):
-            c.toggled.connect(lambda _on: self._timer.start())
+            c.toggled.connect(lambda _on: self._stale())
             v.addWidget(c)
         v.addStretch(1)
         self.tabs.addTab(plan, icon("ruler"), "Plan SVG / DXF")
@@ -254,7 +267,7 @@ class Export2DDialog(QDialog):
             s.setRange(64, 8192)
             s.setSuffix(" px")
             s.setValue(value)
-            s.valueChanged.connect(lambda _v: self._timer.start())
+            s.valueChanged.connect(lambda _v: self._stale())
         size_row = QHBoxLayout()
         size_row.addWidget(self.width_px)
         size_row.addWidget(QLabel("×"))
@@ -264,8 +277,14 @@ class Export2DDialog(QDialog):
         for box, choices, label in ((self.style_box, STYLES, "Style"), (self.background, BACKGROUNDS, "Fond")):
             for text, value in choices:
                 box.addItem(text, value)
-            box.currentIndexChanged.connect(lambda _i: self._timer.start())
+            box.currentIndexChanged.connect(lambda _i: (self._sync_fit(), self._stale()))
             f.addRow(label, box)
+        self.fit_all = QPushButton("Cadrer l'ensemble")
+        self.fit_all.setIcon(icon("fit"))
+        self.fit_all.setCheckable(True)
+        self.fit_all.setAutoDefault(False)
+        self.fit_all.toggled.connect(lambda _on: self._stale())
+        f.addRow("Cadrage", self.fit_all)
         note = QLabel("En style 2D, arêtes cachées, axes et cotes suivent l'onglet « Plan ».")
         note.setObjectName("hint")
         note.setWordWrap(True)
@@ -286,6 +305,7 @@ class Export2DDialog(QDialog):
         else:
             self.parts.check(ids)
         self.set_view(view or self.view)
+        self._timer.start()  # demande explicite (menu, clic droit) : un premier aperçu, comme à l'ouverture
 
     def check(self, ids: list[str] | None) -> None:
         self.parts.check(ids)
@@ -310,18 +330,57 @@ class Export2DDialog(QDialog):
             s.setEnabled(size is None)
             if v is not None:
                 s.setValue(v)
-        self._timer.start()
+        self._stale()
 
     def _on_tab(self) -> None:
         self.preview._zoomed = False
         self._update_buttons()
-        self._timer.start()
+        self._stale()
 
     @crashlog.guarded("Export 2D")
     def _on_document(self) -> None:
         self._revision += 1
         if self.isVisible():  # fermée, elle sera remplie à sa réouverture
             self.parts.follow_document()
+            self._stale()
+
+    def _stale(self) -> None:
+        """Un réglage a changé : rien n'est recalculé avant « Générer l'aperçu ». On peut tout cocher tranquillement."""
+        if not self.isVisible() or not hasattr(self, "generate_button"):
+            return
+        if self._signature() == self._generated:  # signal sans changement réel (rafraîchissement de la liste…)
+            return
+        self._dirty = True
+        self._mark_generate(True)
+        self.info.setText("Réglages modifiés : « Générer l'aperçu » (F5) recalcule l'aperçu en une fois. "
+                          "Les boutons « Enregistrer » utilisent toujours les réglages actuels.")
+        self._update_buttons()
+
+    def _signature(self) -> tuple:
+        """Tous les réglages qui changent l'aperçu (la caméra de la « Vue actuelle » est relue à chaque génération)."""
+        try:
+            scene = self._scene_key()
+        except ValueError as exc:
+            scene = ("?", str(exc))
+        return (scene, self.image_mode, self.hidden.isChecked(), self.axes.isChecked(), self.dims.isChecked(), self.layers.isChecked(),
+                self.exact.isChecked(), self.pixels(), self.style_box.currentData(), self.background.currentData(), self.fit_all.isChecked())
+
+    def _mark_generate(self, stale: bool) -> None:
+        b = self.generate_button
+        if (b.objectName() == "primary") != stale:
+            b.setObjectName("primary" if stale else "")
+            b.setIcon(icon("refresh", "#ffffff" if stale else None))
+            b.style().unpolish(b)
+            b.style().polish(b)
+
+    def _sync_fit(self) -> None:
+        """« Cadrer l'ensemble » ne change que la « Vue actuelle » en image 3D : les autres orientations le sont toujours."""
+        camera = self.view == "camera" and self.style_box.currentData() == "3d"
+        self.fit_all.setEnabled(camera)
+        self.fit_all.setToolTip("Recentre l'image sur toutes les pièces cochées (8 % de marge), dans l'orientation de la vue 3D.\n"
+                                "Sans lui, l'image reprend le cadrage de la vue 3D, sans rien couper." if camera else
+                                "Les vues standard, isométrique et face sélectionnée sont toujours cadrées sur l'ensemble (8 % de marge).\n"
+                                "Ce bouton sert à l'orientation « Vue actuelle » en style 3D.")
 
     # ---------------------------------------------------------------- orientation
     @property
@@ -331,11 +390,12 @@ class Export2DDialog(QDialog):
     def set_view(self, code: str) -> None:
         self.view_buttons[code if code in self.view_buttons else "front"].setChecked(True)
         self.preview._zoomed = False
-        self._timer.start()
+        self._sync_fit()
+        self._stale()
 
     def _on_face(self) -> None:
         if self.isVisible() and self.view == "face":
-            self._timer.start()
+            self._stale()
 
     def _frame(self) -> tuple[tf.Vec, tf.Vec, str]:
         """(direction vers l'observateur, axe horizontal de la feuille, titre)."""
@@ -383,7 +443,8 @@ class Export2DDialog(QDialog):
         options = {"width": width, "height": height, "transparent": bool(self.background.currentData()), "direction": d, "up": tf.cross(d, x)}
         if self.view == "camera":
             options["camera_state"] = self.viewport.camera_state()
-            key += (repr(options["camera_state"]),)
+            options["fit"] = self.fit_all.isChecked()
+            key += (repr(options["camera_state"]), options["fit"])
         payload = {"path": str(path), "gl": gl_support.current_mode(), "options": options}
         if saving:  # le projet peut changer avant que son tour n'arrive
             payload["state"] = document_state(self.ctl.document, self.parts.keep())
@@ -441,7 +502,7 @@ class Export2DDialog(QDialog):
         if self._queued is None:
             self._after = None
             self._stopped = True
-            self._nothing("Calcul annulé. « Relancer » le reprend, changer un réglage aussi.")
+            self._nothing("Calcul annulé. « Relancer » ou « Générer l'aperçu » le reprend.")
 
     @crashlog.guarded("Export 2D")
     def _on_job_end(self, job: Job) -> None:
@@ -486,7 +547,8 @@ class Export2DDialog(QDialog):
 
     def _deliver(self) -> None:
         after, self._after = self._after, None
-        self.update_preview()
+        if not self._dirty:  # réglages changés pendant le calcul : on attend « Générer l'aperçu »
+            self.update_preview()
         if after is not None:
             after()
 
@@ -517,6 +579,9 @@ class Export2DDialog(QDialog):
         if not self.isVisible():
             return
         self._timer.stop()
+        self._dirty = False
+        self._mark_generate(False)
+        self._generated = self._signature()
         try:
             if self.needs_plan:
                 self._preview_plan()
@@ -574,7 +639,8 @@ class Export2DDialog(QDialog):
         self.svg_button.setVisible(not self.image_mode)
         self.dxf_button.setVisible(not self.image_mode)
         self.png_button.setVisible(self.image_mode)
-        ready = self._job is not None or (self._drawing is not None if self.needs_plan else self._shot is not None and bool(self.parts.keep()))
+        current = self._drawing is not None if self.needs_plan else self._shot is not None
+        ready = self._job is not None or (bool(self.parts.keep()) and (current or self._dirty))  # périmé : l'enregistrement recalcule
         for b in (self.svg_button, self.dxf_button, self.png_button):
             b.setEnabled(ready)
 

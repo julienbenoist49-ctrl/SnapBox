@@ -12,7 +12,9 @@ SnapBox n'est pas un modeleur généraliste. Il couvre trois métiers :
 
 1. Télécharger l'archive `SnapBox-<version>-win64-portable.zip` depuis la page [Releases](../../releases).
 2. Décompresser l'archive où vous voulez (bureau, clé USB, partage réseau).
-3. Lancer `SnapBox-<version>\SnapBox.exe`. Le numéro de version est dans le titre de la fenêtre et dans *Aide ▸ À propos*.
+3. Lancer `SnapBox-<version>\SnapBox.exe`. Un écran de chargement montre la version et les étapes du démarrage (moteur 3D, associations de fichiers, bibliothèque, interface). Le numéro de version est aussi dans le titre de la fenêtre et dans *Aide ▸ À propos*.
+
+**Double-clic sur les fichiers** : au démarrage, SnapBox associe `.sasm`, `.sasmz` et `.scmp` à son propre `SnapBox.exe`, pour l'utilisateur courant seulement (`HKCU\Software\Classes`, sans droits administrateur), avec leur icône. L'association n'est refaite que si elle manque, si l'ancien programme a disparu ou s'il s'agit d'une version plus ancienne : deux versions portables côte à côte ne se la disputent pas. *Paramètres ▸ Bibliothèque & réseau* propose le bouton *Associer les fichiers à SnapBox* et la case *Vérifier automatiquement au démarrage*. Un `.scmp` ouvert depuis l'Explorateur est proposé à la copie dans la bibliothèque, puis ouvert dans l'éditeur.
 
 Les fichiers de l'application restent dans son dossier :
 
@@ -27,20 +29,25 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 
 1. **Support** : le bouton *Platine* crée une façade, par exemple 160 × 100 × 3 mm en aluminium.
 2. **Composant** : ouvrir la **Bibliothèque** (`F3`), puis double-cliquer un composant ou le glisser sur une face, un rail DIN ou dans une baie. Il s'y pose directement, contre ses voisins.
-   **Snap & Slide** (bouton de la barre *Assemblage*, touche `G`, actif par défaut) : faites glisser une pièce posée avec la souris, sans outil.
-   - *Sur paroi (2D)* : la pièce glisse sur sa face sans la quitter ni la traverser.
-   - *Sur rail DIN (1D)* : le module se clipse sur l'axe du rail et ne glisse que le long du rail.
-   - *Dans baie / rack 19"* : l'équipement reste centré, monte ou descend par crans de 1U (44,45 mm) et glisse en profondeur dans une vue de côté.
+   **Snap & Slide** (bouton de la barre *Assemblage*, touche `G`, actif par défaut) : faites glisser une pièce posée avec la souris, sans outil. Chaque composant a des **accroches cumulables**, cochées dans son éditeur :
+   - *Plaquage sur face (2D)* : la pièce glisse sur sa face sans la quitter ni la traverser.
+   - *Aimantation trous / perçages* : les trous de la pièce se centrent sur ceux de la face dès qu'ils passent à moins de 4 mm (cercle vert). Une vis, une entretoise ou un bouton (trous seulement) saute de trou en trou, du diamètre qui lui convient.
+   - *Aimantation arêtes & bords* : les bords de la pièce affleurent ceux de la face ou s'alignent sur ceux des voisines (arête verte).
+   - *Glissement rail DIN 35 mm (1D)* : le module se clipse sur l'axe du rail, par son encoche quand elle a été détectée, et ne glisse que le long du rail.
+   - *Glissière baie 19" (U)* : l'équipement reste centré, monte ou descend par crans de 1U (44,45 mm) et glisse en profondeur dans une vue de côté.
+   - Priorité : **trou > arête > face**. `Alt` maintenue pendant le glissement (ou la flèche du bouton *Snap & Slide* ▸ *Arêtes d'abord*) donne la priorité aux arêtes, avec une portée de 12 mm.
    - À moins de 4 mm d'une voisine, la pièce se colle bord contre bord (ligne verte). Passé le milieu de la voisine, elle passe de l'autre côté. Tirée à plus de 15 mm hors de son rail, de sa face ou de sa baie, elle se décroche et redevient libre.
-   - Le comportement se choisit une fois pour toutes dans l'éditeur du composant (*Type de montage*). Le jeu entre modules juxtaposés (0 mm par défaut) et les crans de 1U se règlent dans *Paramètres ▸ Assemblage*. Bouton coupé : placement libre, Gizmo et aimants comme avant.
+   - Le jeu entre modules juxtaposés (0 mm par défaut) et les crans de 1U se règlent dans *Paramètres ▸ Assemblage*. Bouton coupé : placement libre, Gizmo et aimants comme avant.
+   - Un composant créé avant la version 0.5 garde son ancien comportement (une paroi aimante aussi ses trous) : ouvrez-le dans l'éditeur et cliquez *Détecter les accroches* pour reconnaître son encoche DIN ou ses trous.
 3. **Aimant 2 clics** (`M`) :
    1. cliquer un connecteur de la pièce mobile (ancre, centre de trou, milieu d'arête…) ;
    2. cliquer un connecteur de la pièce cible.
 
    La mini-barre propose *Inverser*, *Pivoter 90°* (`R`) et *Décalage*.
 4. **Cotes aux bords** : quand une pièce est posée sur une paroi, ses distances aux bords s'affichent en permanence.
-   - Cliquer une cote pour saisir une nouvelle valeur, puis `Entrée`.
+   - Cliquer une cote pour saisir une nouvelle valeur, puis `Entrée` (ou *Recoter aux bords* dans le menu flottant `S`).
    - Clic droit sur une cote pour changer le bord de référence ou mesurer au centre ou au bord extérieur.
+   - Le bouton **Cotes** (`C`) affiche en plus, **pendant** un glissement Snap & Slide ou un dépôt depuis la bibliothèque, les cotes X / Y aux bords de la face support, le décollement Z et l'écart à la voisine la plus proche (lignes cyan).
 
    Les mêmes champs sont dans l'inspecteur, à droite.
 5. **Déplacer et aligner** :
@@ -59,9 +66,10 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
    - *Enregistrer la forme…* la range dans les **formes partagées** (fichier `.sshp` du dossier `shapes\` de la bibliothèque, donc partagé avec les collègues si la bibliothèque est sur le réseau). Elle se réutilise ensuite en un clic dans le panneau d'usinage ; *Actualiser* montre celles des collègues. Dans l'éditeur de composant, *Formes partagées…* l'associe comme empreinte de découpe.
    - Chaque opération reste éditable dans l'arborescence, sous la pièce.
 7. **Contrôle** : *Collisions* (`F7`) surligne les collisions solides en rouge et les intrusions dans les zones Keep-Out en orange.
+   **Mesurer** (`Maj+M`) : au survol, une cible jaune s'accroche aux sommets, centres de trous et milieux d'arêtes, sinon l'arête ou la face entière est surlignée. Un clic sur une arête donne aussitôt sa longueur (ou son diamètre) ; un second clic donne la distance (normale entre deux faces parallèles, entraxe entre deux centres, écart entre deux arêtes parallèles) avec ΔX / ΔY / ΔZ, en étiquette dans la vue et dans le panneau de résultat.
 8. **Barres d'outils** : les six barres se déplacent, s'ancrent sur les quatre bords ou flottent. Clic droit sur une barre pour en masquer une ou réinitialiser la disposition, qui est mémorisée.
 9. **Exports** (`Ctrl+E`) : une seule fenêtre pour les formats 3D, l'image et la nomenclature, sur tout le projet, sur la sélection ou sur des sous-pièces cochées. Les exports longs tournent en arrière-plan, avec une barre de progression et *Annuler* : SnapBox reste utilisable.
-10. **Plans SVG, DXF et images PNG** (`Ctrl+Maj+E`) : cocher les pièces ou sous-pièces, choisir l'orientation, vérifier l'aperçu et ses dimensions, puis enregistrer à l'échelle 1:1. *Haute précision courbes exactes* n'est utile que pour des ellipses ou des courbes libres, et peut être beaucoup plus lent. L'onglet *Image PNG* produit une image de 1280 × 720 à 3840 × 2160 (ou de taille libre), en vue 3D ombrée ou en dessin technique, sur fond transparent ou blanc.
+10. **Plans SVG, DXF et images PNG** (`Ctrl+Maj+E`) : cocher les pièces ou sous-pièces, choisir l'orientation et les options, puis cliquer **Générer l'aperçu** (`F5`) : le calcul ne part qu'à ce moment-là, en arrière-plan, et non à chaque case cochée. Vérifier l'aperçu et ses dimensions, puis enregistrer à l'échelle 1:1. *Haute précision courbes exactes* n'est utile que pour des ellipses ou des courbes libres, et peut être beaucoup plus lent. L'onglet *Image PNG* produit une image de 1280 × 720 à 3840 × 2160 (ou de taille libre), en vue 3D ombrée ou en dessin technique, sur fond transparent ou blanc. En *Vue caméra actuelle*, l'image reprend tout le champ de la vue, quel que soit son format ; **Cadrer l'ensemble** recentre sur toutes les pièces cochées avec une marge de 8 %.
 11. **Sous-pièce d'un composant** : un premier clic sélectionne le composant, un deuxième la sous-pièce sous le pointeur. Clic droit : *Exporter uniquement cette sous-pièce (STEP / SVG / DXF / STL)…*.
 
 ### Bibliothèque partagée sur le réseau
@@ -80,9 +88,9 @@ Les écritures sont atomiques (fichier temporaire puis remplacement). Si le part
 
 - **Recaler** l'origine et l'orientation : base, centre, face d'appui ou rotations de 90°.
 - Trier les **sous-pièces** d'un STEP composé : masquer ou supprimer celles qui ne servent pas, les recolorer, cocher celles qui percent la paroi.
-- **Colorer** les faces avec la palette MatLib, ou une couleur RVB avec opacité.
-- Placer les **ancres** d'aimantation.
-- Choisir le **type de montage** pour Snap & Slide : *Sur paroi (2D)*, *Sur rail DIN (1D)* (dos du module sur Z = 0, largeur selon X), *Dans baie / rack 19"* (façade vers −Y, dessus vers +Z) ou *Libre*. Le plan ou l'axe d'accroche est trouvé seul.
+- **Colorer** les faces avec la palette MatLib, ou une couleur RVB avec opacité. `Ctrl`+clic (ou `Maj`+clic) ajoute ou retire une face ; *Tout sélectionner*, *Même couleur* et *Étendre par continuité* (faces voisines dont le pli ne dépasse pas l'angle choisi : 0° suit congés et perçages) préparent une sélection, colorée ou rendue transparente en une fois.
+- Placer les **ancres** d'aimantation : vertes pour l'appui et le clip DIN, bleues pour les trous (avec leur diamètre).
+- Cocher les **accroches** Snap & Slide (cumulables, voir plus haut). À l'import, **la détection est automatique** : trous de fixation Ø 2 à 9 mm (M2,5 à M8) à leur débouché, plan d'appui vers −Z, encoche de clipsage DIN 35 mm (deux parois en vis-à-vis à 35 mm sous la base) qui coche *rail DIN* et place l'ancre au fond de l'encoche. *Détecter les accroches* la relance après un recalage ; les ancres trouvées s'ajustent ou se suppriment comme les autres.
 - Définir l'**empreinte** de découpe (automatique, tableau ou créateur de formes) et la **zone Keep-Out**.
 
 Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maître met à jour toutes ses instances : couleurs, métadonnées, ancres, Keep-Out.
@@ -98,7 +106,8 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 | `M` | Aimant 2 clics |
 | `Maj+H` / `Maj+B` | Aligner trou sur trou / bord sur bord |
 | `R` | Pivoter de 90° (pendant l'aimantation) |
-| `C` | Cotes aux bords (saisie directe) |
+| `C` | Cotes en direct pendant le glissement (bouton *Cotes*) |
+| `Alt` (en glissant) | Snap & Slide : arêtes avant trous |
 | `P` | Usinage visuel (trous et découpes) |
 | `Maj+M` | Pied à coulisse (distance, entraxe, diamètres) |
 | `X` | Rayons X |
@@ -140,7 +149,7 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 
 | Extension | Contenu |
 |---|---|
-| `.scmp` | Composant compilé : ZIP avec `manifest.json` (`schema_version` 1, dont `mount_behavior` : `surface_2d` par défaut, `rail_1d`, `rack_slot` ou `free`), géométrie B-Rep immuable, miniature PNG et maillage d'affichage précalculé |
+| `.scmp` | Composant compilé : ZIP avec `manifest.json` (`schema_version` 1, dont `mount_rules` : liste cumulable `face`, `holes`, `edges`, `rail`, `rack`, et `mount_behavior` toujours écrit pour les versions 0.4 ; ancres `mount`, `hole` (avec `diameter`), `rail`, `axis`, `custom`), géométrie B-Rep immuable, miniature PNG et maillage d'affichage précalculé |
 | `.sshp` | Forme de découpe partagée : JSON (`schema_version` 1) avec contour principal, perçages annexes, point d'accroche et métadonnées |
 | `.sasm` | Projet : JSON (`schema_version` 1) avec hiérarchie, matrices, relations et cotes aux bords, couleurs, historique d'usinage |
 | `.sasmz` | Pack & Go : le `.sasm` et une copie des `.scmp` utilisés, pour partager un projet complet |

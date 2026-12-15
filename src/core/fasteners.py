@@ -83,6 +83,7 @@ class GeneratedPart:
     standard: str = ""
     mount_behavior: str = "surface_2d"  # Snap & Slide : comment la pièce elle-même se pose
     guide: tuple | None = None  # rail DIN : (origine, normale, axe, longueur) de la face d'accrochage, repère local
+    mount_rules: tuple = ("face", "edges")  # règles cumulables (visserie : trous seulement)
 
 
 def generator_key(generator: str, params: dict[str, Any]) -> str:
@@ -252,7 +253,8 @@ def build_fastener(params: dict[str, Any]) -> GeneratedPart:
         hole=hole,
         is_fastener=True,
         standard=t["standard"],
-        mount_behavior="free",  # posée par l'aimant sur un trou, pas glissée
+        mount_behavior="free",  # posée par l'aimant sur un trou, pas glissée sur une face
+        mount_rules=("holes",),  # Snap & Slide : saute de trou en trou
     )
 
 
