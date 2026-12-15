@@ -131,11 +131,14 @@ def _shape_creator(win, plate: str, out: Path) -> str:
     v, m = win.viewport, win.viewport.machining
     m.open_creator()
     m.creator.tabs.setCurrentIndex(2)
-    for key in SHAPES:
+    for key, shape in SHAPES.items():
         m.creator._pick_standard(key)
-        if not m.creator.use.isEnabled():
-            raise RuntimeError(f"{key} : {m.creator.summary.text()}")
-    m.creator._pick_standard("db9_front")
+        for i in range(-1, len(shape.variants)):
+            if i >= 0:
+                m.creator.variant.setCurrentIndex(i)
+            if not m.creator.use.isEnabled():
+                raise RuntimeError(f"{key} {i} : {m.creator.summary.text()}")
+    m.creator._pick_standard("de9")
     m.creator.grab().save(str(out / "shape_creator.png"))
     m.creator.tabs.setCurrentIndex(3)  # formes partagées : lecture du dossier de la bibliothèque, sans y écrire
     m.creator.shared.reload()
@@ -171,6 +174,50 @@ def _shared_shapes(out: Path) -> str:
     if back is None or len(back.contours()) != 3:
         raise RuntimeError("forme partagée non relue")
     return f"{len(SHAPES)} formes normalisées, {back.name} relue"
+
+
+def _snap_slide(win, ctl, uid: str) -> str:
+    """Snap & Slide : rail DIN généré, deux modules déposés dessus, puis le second glissé contre le premier."""
+    from PySide6.QtCore import QPointF
+
+    from ..core import transform as tf
+    from ..core.constraints import SupportRelation
+    from ..render.camera import world_to_display
+
+    v, doc = win.viewport, ctl.document
+    definition = ctl.library.definition(uid)
+    old = definition.mount_behavior
+    definition.mount_behavior = "rail_1d"  # en mémoire seulement : la bibliothèque n'est pas modifiée
+    try:
+        rail = ctl.insert_generated("din_rail", {"profile": "TH35-7.5", "length": 200}, tf.translation(0.0, -150.0, 0.0))
+        v.view("top")
+        v.fit()
+        top = doc.provider.node_world_bounds(doc.assembly, rail)[5]
+
+        def point(x: float) -> QPointF:
+            return QPointF(v._qt_point(world_to_display(v.renderer, (x, -150.0, top))[:2]))
+
+        ids = []
+        for x in (-60.0, 20.0):
+            if not v.slider.drop(uid, point(x)):
+                raise RuntimeError("dépôt refusé sur le rail")
+            ids.append(ctl.selection[0])
+        for pid in ids:
+            rel = doc.assembly.node(pid).constraint
+            if not isinstance(rel, SupportRelation) or rel.target != rail:
+                raise RuntimeError("module non clipsé sur le rail")
+        a, b = (doc.provider.node_world_bounds(doc.assembly, pid) for pid in ids)
+        v.slider.start(ids[1], point((b[0] + b[3]) / 2.0))
+        for x in (0.0, -20.0, (a[0] + a[3]) / 2.0 + 2.0):
+            v.slider.update(*v._display(point(x)))
+        worst = max(v.slider.frame_ms)
+        v.slider.finish()
+        a, b = (doc.provider.node_world_bounds(doc.assembly, pid) for pid in ids)
+        if abs(b[0] - a[3]) > 0.05 or not isinstance(doc.assembly.node(ids[1]).constraint, SupportRelation):
+            raise RuntimeError(f"juxtaposition manquée : {a[3]:.2f} / {b[0]:.2f}")
+        return f"2 modules juxtaposés sur le rail, {worst:.2f} ms par image au plus"
+    finally:
+        definition.mount_behavior = old
 
 
 def _composed_step(win, lib, out: Path) -> str:
@@ -292,6 +339,8 @@ def _selftest(app, win, ctl, out: Path) -> int:
         step("usinage visuel", lambda: _machine(win, plate))
         step("créateur de formes", lambda: _shape_creator(win, plate, out))
         step("formes partagées .sshp", lambda: _shared_shapes(out))
+        if rj:
+            step("Snap & Slide rail DIN", lambda: _snap_slide(win, ctl, rj))
         mass, _cog = doc.total_mass()
         lines.append(f"    masse totale : {mass:.1f} g")
         if rj:

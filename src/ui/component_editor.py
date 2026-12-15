@@ -48,7 +48,7 @@ from ..core import crashlog  # noqa: E402
 from ..core import geometry as geo  # noqa: E402
 from ..core import profile2d as p2  # noqa: E402
 from ..core import transform as tf  # noqa: E402
-from ..core.component import Anchor, ComponentDefinition, CutoutFeature, CutoutProfile, KeepOutZone  # noqa: E402
+from ..core.component import DEFAULT_MOUNT, MOUNT_BEHAVIORS, Anchor, ComponentDefinition, CutoutFeature, CutoutProfile, KeepOutZone  # noqa: E402
 from ..core.connectors import face_connectors, nearest  # noqa: E402
 from ..core.footprint import footprint  # noqa: E402
 from ..core.library import ReadOnlyLibraryError  # noqa: E402
@@ -335,6 +335,14 @@ class ComponentEditor(QDialog):
         self.f_density = _spin(1.0, 0.01, 30.0, 3, " g/cm³")
         self.f_tags = QLineEdit()
         self.f_tags.setPlaceholderText("mots-clés séparés par des virgules")
+        self.f_mount = QComboBox()  # Snap & Slide : un seul choix, le plan ou l'axe d'accroche est trouvé seul
+        for key, label in MOUNT_BEHAVIORS.items():
+            self.f_mount.addItem(label, key)
+        self.f_mount.setToolTip("Snap & Slide (G) : comment le composant se pose quand on le glisse.\n"
+                                "Sur paroi : plaqué sur la face plane, glisse en 2D (voyants, boutons, cartes).\n"
+                                "Sur rail DIN : clipsé sur un rail 35 mm, glisse le long du rail (dos du module sur Z = 0).\n"
+                                "Dans baie / rack 19\" : centré dans la baie, crans de 1U (façade vers −Y, dessus vers +Z).\n"
+                                "Libre : seulement le Gizmo et les aimants.")
         f.addRow("Nom", self.f_name)
         f.addRow("Référence interne", self.f_ref)
         f.addRow("Catégorie", self.f_cat)
@@ -345,6 +353,7 @@ class ComponentEditor(QDialog):
         f.addRow("Matériau", self.f_mat)
         f.addRow("Densité", self.f_density)
         f.addRow("Mots-clés", self.f_tags)
+        f.addRow("Type de montage", self.f_mount)
         self.bbox_label = QLabel()
         f.addRow("Encombrement", self.bbox_label)
         return w
@@ -545,6 +554,7 @@ class ComponentEditor(QDialog):
         self.f_mat.blockSignals(False)
         self.f_density.setValue(d.density)
         self.f_tags.setText(", ".join(d.tags))
+        self.f_mount.setCurrentIndex(max(0, self.f_mount.findData(d.mount_behavior)))
         self._refresh_anchors()
         self.c_enable.blockSignals(True)
         self.c_enable.setChecked(d.cutout is not None)
@@ -571,6 +581,7 @@ class ComponentEditor(QDialog):
         d.name = self.f_name.text().strip() or "Composant"
         d.reference = self.f_ref.text().strip()
         d.category = self.f_cat.currentText().strip() or "Divers"
+        d.mount_behavior = self.f_mount.currentData() or DEFAULT_MOUNT
         d.manufacturer = self.f_man.text().strip()
         d.supplier = self.f_sup.text().strip()
         d.url = self.f_url.text().strip()

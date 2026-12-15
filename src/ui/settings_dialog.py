@@ -165,6 +165,14 @@ class SettingsDialog(QDialog):
         f.addRow("Cotation aux bords par défaut", self.dim_mode)
         f.addRow("Rayon de détection magnétique", self.magnet)
         f.addRow(QLabel("<span style='color:#64748b'>Pendant un glissement : Alt = déplacement libre, Maj = pas fin.</span>"))
+        self.snap_slide = QCheckBox("Snap && Slide actif (bouton de la barre Assemblage, touche G)")
+        self.snap_slide.setChecked(bool(a.snap_slide))
+        self.slide_gap = _dspin(a.slide_gap, 0.0, 20.0, 2, " mm", 0.1)
+        self.u_snap = QCheckBox("Crans de 1U (44,45 mm) dans les baies 19\"")
+        self.u_snap.setChecked(bool(a.rack_u_snap))
+        f.addRow(self.snap_slide)
+        f.addRow("Jeu entre modules juxtaposés", self.slide_gap)
+        f.addRow(self.u_snap)
         return w
 
     def _display_tab(self) -> QWidget:
@@ -272,6 +280,9 @@ class SettingsDialog(QDialog):
         a.rotate_step = float(self.r_step.currentData())
         a.edge_dim_mode = self.dim_mode.currentData()
         a.magnet_radius_px = int(self.magnet.value())
+        a.snap_slide = self.snap_slide.isChecked()
+        a.slide_gap = float(self.slide_gap.value())
+        a.rack_u_snap = self.u_snap.isChecked()
         d = s.display
         d.mouse_preset = self.mouse.currentData()
         d.invert_zoom = self.invert.isChecked()

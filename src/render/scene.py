@@ -751,8 +751,9 @@ class SceneView:
                 b = [min(b[0], w[0]), min(b[1], w[1]), min(b[2], w[2]), max(b[3], w[3]), max(b[4], w[4]), max(b[5], w[5])]
         return (b[0], b[3], b[1], b[4], b[2], b[5]) if b else None
 
-    def pick(self, p0: tf.Vec, p1: tf.Vec, ghosts: bool = False) -> dict | None:
-        """Première pièce rencontrée par le segment ``p0``-``p1`` : pièce, face, sous-pièce et point d'impact."""
+    def pick(self, p0: tf.Vec, p1: tf.Vec, ghosts: bool = False, exclude=()) -> dict | None:
+        """Première pièce rencontrée par le segment ``p0``-``p1`` : pièce, face, sous-pièce et point d'impact.
+        ``exclude`` : pièces transparentes au rayon (celles que l'on est en train de glisser)."""
         if self.section_plane is not None:  # la matière coupée ne se sélectionne pas
             d0, d1 = self.section_plane.EvaluateFunction(p0), self.section_plane.EvaluateFunction(p1)
             if d0 < 0.0 and d1 < 0.0:
@@ -764,7 +765,7 @@ class SceneView:
         direction = tf.sub(p1, p0)
         length2 = tf.dot(direction, direction) or 1.0
         for pid, pa in self.parts.items():
-            if not pa.visible or (pid in self.ghosted and not ghosts):
+            if not pa.visible or (pid in self.ghosted and not ghosts) or pid in exclude:
                 continue
             v = tf.sub(pa.center, p0)  # tri grossier : sphère englobante
             along = tf.dot(v, direction) / length2

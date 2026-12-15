@@ -784,6 +784,11 @@ class ShapeCreator(QDialog):
         self.shapes.setExpandsOnDoubleClick(False)
         self.shapes.currentItemChanged.connect(lambda it, _old: self._pick_standard(it.data(0, Qt.UserRole) if it else None))
         v.addWidget(self.shapes, 1)
+        self.variant = QComboBox()  # montage par l'avant ou par l'arrière, taille de coque : une entrée, plusieurs jeux de cotes
+        self.variant.setToolTip("Variante de la forme : montage, taille de coque… Les cotes ci-dessous restent modifiables.")
+        self.variant.currentIndexChanged.connect(lambda _i: None if self._syncing else self._pick_variant())
+        self.variant.setVisible(False)
+        v.addWidget(self.variant)
         g = QGroupBox("Cotes (mm)")
         self._fields_form = QFormLayout(g)
         self.fields: dict[str, NumberSpin] = {}
@@ -804,7 +809,7 @@ class ShapeCreator(QDialog):
     def _filter_standard(self, text: str) -> None:
         """Compare sans espaces ni casse : « pg 11 » trouve « PG11 », « ø22 » trouve « Ø 22,5 »."""
         def plain(t: str) -> str:
-            return t.casefold().replace(" ", "").replace(",", ".")
+            return t.casefold().replace(" ", "").replace(",", ".").replace("-", "")
 
         wanted = plain(text)
         for i in range(self.shapes.topLevelItemCount()):
@@ -832,6 +837,10 @@ class ShapeCreator(QDialog):
         try:
             for k, value in shape.params.items():
                 self.fields[k].setValue(value)
+            self.variant.clear()
+            for label, _values in shape.variants:
+                self.variant.addItem(label)
+            self.variant.setVisible(bool(shape.variants))
         finally:
             self._syncing = False
         self._show_fields(shape.params)
@@ -840,6 +849,21 @@ class ShapeCreator(QDialog):
         self.name.setCursorPosition(0)
         self._card = None
         self.set_anchor("origin")  # axe du trou ou centre des fixations, pas milieu de l'encombrement
+        self._apply_standard()
+        self.canvas.fit()
+
+    @crashlog.guarded("Variante de forme normalisée")
+    def _pick_variant(self) -> None:
+        shape = SHAPES.get(self._standard or "")
+        i = self.variant.currentIndex()
+        if shape is None or not 0 <= i < len(shape.variants):
+            return
+        self._syncing = True
+        try:
+            for k, value in shape.variants[i][1].items():
+                self.fields[k].setValue(value)
+        finally:
+            self._syncing = False
         self._apply_standard()
         self.canvas.fit()
 

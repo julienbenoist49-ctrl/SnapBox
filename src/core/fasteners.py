@@ -81,6 +81,8 @@ class GeneratedPart:
     hole: HoleSpec | None = None
     is_fastener: bool = False
     standard: str = ""
+    mount_behavior: str = "surface_2d"  # Snap & Slide : comment la pièce elle-même se pose
+    guide: tuple | None = None  # rail DIN : (origine, normale, axe, longueur) de la face d'accrochage, repère local
 
 
 def generator_key(generator: str, params: dict[str, Any]) -> str:
@@ -250,6 +252,7 @@ def build_fastener(params: dict[str, Any]) -> GeneratedPart:
         hole=hole,
         is_fastener=True,
         standard=t["standard"],
+        mount_behavior="free",  # posée par l'aimant sur un trou, pas glissée
     )
 
 
@@ -341,6 +344,7 @@ def build_din_rail(params: dict[str, Any]) -> GeneratedPart:
         density=mat.density,
         anchors=anchors,
         standard="EN 60715",
+        guide=((0.0, 0.0, spec["height"]), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), length),
     )
 
 

@@ -67,11 +67,12 @@ from .icons import icon  # noqa: E402
 from .machining_mode import MachiningMode  # noqa: E402
 from .mouse_profiles import is_drag  # noqa: E402
 from .navigation import CameraNavigator  # noqa: E402
+from .snap_slide import SnapSlide  # noqa: E402
 from .tool_hud import ToolHud  # noqa: E402
 from .viewcube import ViewCube, describe, rotated_view, view_for  # noqa: E402
 
 TOOL_HINTS = {
-    "select": "Clic : sélectionner · Maj+clic : multi-sélection · Glisser le Gizmo pour déplacer · S / Espace : menu rapide",
+    "select": "Clic : sélectionner · Maj+clic : multi-sélection · Glisser une pièce : Snap & Slide (G) · Gizmo · S / Espace : menu rapide",
     "move": "Glissez une flèche, un carré ou un arc, ou saisissez les valeurs. Clic : choisir une autre pièce ou un groupe",
     "mate": "Clic 1 : connecteur de la pièce à déplacer. Clic 2 : connecteur cible",
     "align_hole": "Clic 1 : trou ou cylindre de la pièce à déplacer. Clic 2 : trou ou cylindre de référence",
@@ -150,9 +151,16 @@ class _VtkWidget(QVTKRenderWindowInteractor):
         if ev.mimeData().hasFormat("application/x-snapbox-component"):
             ev.acceptProposedAction()
 
+    @crashlog.guarded("Aperçu du dépôt d'un composant")
     def dragMoveEvent(self, ev):
-        if ev.mimeData().hasFormat("application/x-snapbox-component"):
+        data = ev.mimeData().data("application/x-snapbox-component")
+        if data:
             ev.acceptProposedAction()
+            self.owner.slider.drag_move(bytes(data).decode("utf-8"), ev.position())
+
+    @crashlog.guarded("Aperçu du dépôt d'un composant")
+    def dragLeaveEvent(self, ev):
+        self.owner.slider.drag_leave()
 
     @crashlog.guarded("Dépôt d'un composant")
     def dropEvent(self, ev):
@@ -290,6 +298,7 @@ class Viewport(QWidget):
         self._build_hud()
         self._build_editors()
         self.machining = MachiningMode(self)
+        self.slider = SnapSlide(self)
         self._op_selected: tuple[str, str] | None = None  # usinage désigné dans l'arborescence
         self._hand = False  # curseur « main » : cote ou arête de référence sous le pointeur
         self.machining.changed.connect(self._sync_machining_hud)
@@ -574,6 +583,8 @@ class Viewport(QWidget):
     def on_document_changed(self, fit: bool = False) -> None:
         """Un changement du modèle invalide tout ce qui désigne l'ancienne géométrie (clics en attente, survol)."""
         if self.drag is not None:
+            if self.drag.get("slide"):
+                self.slider.abort()
             self.drag = None
             self.gizmo.active = None
             self.drag_text.SetVisibility(False)
@@ -826,10 +837,15 @@ class Viewport(QWidget):
                 self.press["dim"] = item
                 return
         if self.tool in GIZMO_TOOLS:
-            handle = self.gizmo.hit(self.overlay, x, y)
+            handle = self.gizmo.hit(self.overlay, x, y)  # poignée visible du Gizmo : déplacement libre et précis
             if handle is not None:
                 self._start_drag(handle, x, y)
                 return
+            if self.slider.enabled() and self.machining.peeked is None and self.explode_factor <= 0:
+                slide = self.slider.candidate(self.pick(pos))
+                if slide is not None:
+                    self.press["slide"] = slide  # glissement guidé dès que le pointeur bouge ; un clic reste un clic
+                    return
         elif self.tool == "drill" and self.machining.active:
             if self.machining.footprint_contains(x, y):
                 self.press["footprint"] = True  # empreinte déjà posée : on peut la faire glisser
@@ -851,6 +867,9 @@ class Viewport(QWidget):
             return
         if self.press is not None:
             self.press["moved"] = self.press["moved"] or is_drag(self.press["pos"], pos)
+            if self.press["moved"] and self.press.get("slide"):
+                self._start_slide(self.press, pos)
+                return
             if self.press["moved"] and self.press.get("footprint"):
                 self.machining.follow(*self._display(pos), free=bool(self._mods() & Qt.AltModifier))
             return
@@ -1072,7 +1091,10 @@ class Viewport(QWidget):
 
     # ================================================================ glisser-déposer depuis la bibliothèque
     def on_drop(self, uid: str, pos) -> None:
-        """Dépose un composant : s'il tombe sur une face plane, il y est aimanté directement (cotes aux bords)."""
+        """Dépose un composant : Snap & Slide le pose sur son guide (rail DIN, baie, paroi, contre ses voisins) ; sinon,
+        s'il tombe sur une face plane, il y est aimanté directement (cotes aux bords)."""
+        if self.slider.drop(uid, pos):
+            return
         hit = self.pick(pos)
         new_id = self.ctl.insert_library(uid)
         if new_id is None or hit is None or hit["face"] < 0:
@@ -1460,6 +1482,23 @@ class Viewport(QWidget):
             it["actor"].SetVisibility(False)
         self.dim_actor.SetVisibility(False)
 
+    def _start_slide(self, press: dict, pos) -> None:
+        """Snap & Slide : la pièce glissée suit le pointeur sur sa paroi, son rail ou dans sa baie."""
+        node = press.pop("slide")
+        self.press = None
+        if node not in self.doc.assembly.nodes:
+            return
+        if self.ctl.selection != [node]:
+            self.ctl.select([node])
+        self.slider.start(node, press["pos"])
+        self.drag = {"slide": True, "typed": ""}
+        self.gizmo.show(None)
+        for it in self.dim_items:  # cotes fausses pendant le mouvement : elles reviennent au relâchement
+            it["actor"].SetVisibility(False)
+        self.dim_actor.SetVisibility(False)
+        self._drag_pos = self._display(pos)
+        self.request_render(moving=True)
+
     def _snap(self, value: float, rotate: bool) -> float:
         mods = self._mods()
         if mods & Qt.AltModifier:
@@ -1483,6 +1522,9 @@ class Viewport(QWidget):
 
     def _update_drag(self, x: float, y: float) -> None:
         dr = self.drag
+        if dr.get("slide"):
+            self.slider.update(x, y)
+            return
         if dr["typed"]:
             return
         kind, k = dr["handle"]
@@ -1537,6 +1579,12 @@ class Viewport(QWidget):
         self.gizmo.active = None
         self.drag_text.SetVisibility(False)
         if dr is None:
+            return
+        if dr.get("slide"):
+            self.slider.finish(cancel)
+            self._update_gizmo()
+            self._update_dims()
+            self.request_render()
             return
         if not cancel and not tf.is_close(dr["delta"], tf.identity()):
             label = "Pivoter" if dr["handle"][0] == "ring" else "Déplacer"
@@ -1715,6 +1763,10 @@ class Viewport(QWidget):
     def on_key(self, ev) -> None:
         key = ev.key()
         text = ev.text()
+        if self.drag is not None and self.drag.get("slide"):
+            if key == Qt.Key_Escape:
+                self._finish_drag(cancel=True)
+            return
         if self.drag is not None:
             if key in (Qt.Key_Return, Qt.Key_Enter):
                 self._apply_typed()

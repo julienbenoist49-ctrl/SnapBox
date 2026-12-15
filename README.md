@@ -5,7 +5,7 @@
 SnapBox n'est pas un modeleur généraliste. Il couvre trois métiers :
 
 1. **Bibliothèque de composants intelligents** (`.scmp`), partageable en réseau. On y importe des STEP fournisseurs, normalisés en millimètres, avec couleurs, points d'aimantation, empreinte de découpe et zone Keep-Out.
-2. **Assemblage ultra-fluide** : aimants en 2 clics, cotes aux bords persistantes et modifiables à tout moment, alignement, miroir, réseau, démontage et vue éclatée.
+2. **Assemblage ultra-fluide** : Snap & Slide (glissement guidé sur paroi, rail DIN ou baie 19", juxtaposition automatique), aimants en 2 clics, cotes aux bords persistantes et modifiables à tout moment, alignement, miroir, réseau, démontage et vue éclatée.
 3. **Usinage ciblé et exports** : perçages, découpe d'empreintes et contrôle de collisions. Exports STEP AP214 hiérarchisé, SVG à l'échelle 1:1 (Visio), DXF R2000, 3MF, STL, GLB, PNG, nomenclature CSV et Pack & Go `.sasmz`.
 
 ## Installation (version portable)
@@ -26,7 +26,13 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 ## Prise en main rapide
 
 1. **Support** : le bouton *Platine* crée une façade, par exemple 160 × 100 × 3 mm en aluminium.
-2. **Composant** : ouvrir la **Bibliothèque** (`F3`), puis double-cliquer un composant ou le glisser sur une face. S'il est déposé sur une face plane, il s'y aimante directement.
+2. **Composant** : ouvrir la **Bibliothèque** (`F3`), puis double-cliquer un composant ou le glisser sur une face, un rail DIN ou dans une baie. Il s'y pose directement, contre ses voisins.
+   **Snap & Slide** (bouton de la barre *Assemblage*, touche `G`, actif par défaut) : faites glisser une pièce posée avec la souris, sans outil.
+   - *Sur paroi (2D)* : la pièce glisse sur sa face sans la quitter ni la traverser.
+   - *Sur rail DIN (1D)* : le module se clipse sur l'axe du rail et ne glisse que le long du rail.
+   - *Dans baie / rack 19"* : l'équipement reste centré, monte ou descend par crans de 1U (44,45 mm) et glisse en profondeur dans une vue de côté.
+   - À moins de 4 mm d'une voisine, la pièce se colle bord contre bord (ligne verte). Passé le milieu de la voisine, elle passe de l'autre côté. Tirée à plus de 15 mm hors de son rail, de sa face ou de sa baie, elle se décroche et redevient libre.
+   - Le comportement se choisit une fois pour toutes dans l'éditeur du composant (*Type de montage*). Le jeu entre modules juxtaposés (0 mm par défaut) et les crans de 1U se règlent dans *Paramètres ▸ Assemblage*. Bouton coupé : placement libre, Gizmo et aimants comme avant.
 3. **Aimant 2 clics** (`M`) :
    1. cliquer un connecteur de la pièce mobile (ancre, centre de trou, milieu d'arête…) ;
    2. cliquer un connecteur de la pièce cible.
@@ -48,7 +54,7 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
    - Un clic pose l'empreinte, les champs du panneau droit l'ajustent (distances aux bords, point coté, répétition), `Entrée` valide.
    - Cliquer une arête (*Gauche*, *Droite*, *Haut*, *Bas*) pour mesurer depuis elle, et choisir *Centre de la découpe* ou *Bord extérieur de la découpe*.
    - Cliquer une cote dans la vue pour saisir sa valeur. C'est aussi possible plus tard : sélectionner l'usinage dans l'arborescence suffit à réafficher ses cotes.
-   - *Formes* ouvre le **créateur d'empreinte** : tracé sur grille millimétrée, import d'un contour DXF ou SVG à l'échelle 1:1, ou forme normalisée : Sub-D 9/15/25, RJ45, USB-B, USB-C, embases IEC C14 et C20 à visser, porte-fusible 5 × 20, presse-étoupes PG 7 à PG 21 et M12 à M32, boutons, voyants et arrêts d'urgence Ø 16, 22,5 et 30 (ergot anti-rotation), afficheurs LCD 16 × 2 et 20 × 4, OLED 0,96" et 1,3", XLR, SpeakON, BNC, SMA, trou en D, ventilateurs 40, 60 et 80 mm. Ces cotes sont usuelles : vérifiez-les sur la fiche technique de votre composant avant d'usiner.
+   - *Formes* ouvre le **créateur d'empreinte** : tracé sur grille millimétrée, import d'un contour DXF ou SVG à l'échelle 1:1, ou forme normalisée : Sub-D (DE-9, DA-15, DB-25, DC-37, DD-50, haute densité HD-15 VGA à HD-78 et connecteurs mixtes 3W3 à 24W7, montage par l'avant ou par l'arrière), RJ45, USB-B, USB-C, embases IEC C14 et C20 à visser, porte-fusible 5 × 20, presse-étoupes PG 7 à PG 21 et M12 à M32, boutons, voyants et arrêts d'urgence Ø 16, 22,5 et 30 (ergot anti-rotation), afficheurs LCD 16 × 2 et 20 × 4, OLED 0,96" et 1,3", XLR, SpeakON, BNC, SMA, trou en D, ventilateurs 40, 60 et 80 mm. Ces cotes sont usuelles : vérifiez-les sur la fiche technique de votre composant avant d'usiner.
    - Le **point d'accroche** (repère doré) est le point de la forme posé sur la paroi : centre, origine du tracé, coin, milieu d'un bord ou sommet choisi.
    - *Enregistrer la forme…* la range dans les **formes partagées** (fichier `.sshp` du dossier `shapes\` de la bibliothèque, donc partagé avec les collègues si la bibliothèque est sur le réseau). Elle se réutilise ensuite en un clic dans le panneau d'usinage ; *Actualiser* montre celles des collègues. Dans l'éditeur de composant, *Formes partagées…* l'associe comme empreinte de découpe.
    - Chaque opération reste éditable dans l'arborescence, sous la pièce.
@@ -76,6 +82,7 @@ Les écritures sont atomiques (fichier temporaire puis remplacement). Si le part
 - Trier les **sous-pièces** d'un STEP composé : masquer ou supprimer celles qui ne servent pas, les recolorer, cocher celles qui percent la paroi.
 - **Colorer** les faces avec la palette MatLib, ou une couleur RVB avec opacité.
 - Placer les **ancres** d'aimantation.
+- Choisir le **type de montage** pour Snap & Slide : *Sur paroi (2D)*, *Sur rail DIN (1D)* (dos du module sur Z = 0, largeur selon X), *Dans baie / rack 19"* (façade vers −Y, dessus vers +Z) ou *Libre*. Le plan ou l'axe d'accroche est trouvé seul.
 - Définir l'**empreinte** de découpe (automatique, tableau ou créateur de formes) et la **zone Keep-Out**.
 
 Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maître met à jour toutes ses instances : couleurs, métadonnées, ancres, Keep-Out.
@@ -87,6 +94,7 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 | `1` `2` `3` `4` `5` `6` | Vues Face, Arrière, Gauche, Droite, Dessus, Dessous |
 | `0` / `F` | Vue isométrique / Centrer la scène |
 | `T` | Déplacer / Transformer |
+| `G` | Snap & Slide (glissement guidé) actif / coupé |
 | `M` | Aimant 2 clics |
 | `Maj+H` / `Maj+B` | Aligner trou sur trou / bord sur bord |
 | `R` | Pivoter de 90° (pendant l'aimantation) |
@@ -132,7 +140,7 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 
 | Extension | Contenu |
 |---|---|
-| `.scmp` | Composant compilé : ZIP avec `manifest.json` (`schema_version` 1), géométrie B-Rep immuable, miniature PNG et maillage d'affichage précalculé |
+| `.scmp` | Composant compilé : ZIP avec `manifest.json` (`schema_version` 1, dont `mount_behavior` : `surface_2d` par défaut, `rail_1d`, `rack_slot` ou `free`), géométrie B-Rep immuable, miniature PNG et maillage d'affichage précalculé |
 | `.sshp` | Forme de découpe partagée : JSON (`schema_version` 1) avec contour principal, perçages annexes, point d'accroche et métadonnées |
 | `.sasm` | Projet : JSON (`schema_version` 1) avec hiérarchie, matrices, relations et cotes aux bords, couleurs, historique d'usinage |
 | `.sasmz` | Pack & Go : le `.sasm` et une copie des `.scmp` utilisés, pour partager un projet complet |

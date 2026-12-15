@@ -662,3 +662,86 @@ def test_shared_shapes_from_creator_to_workshop_and_component(tmp_path):
         m.open_creator(); c._pick_standard("sma"); ctl.library.read_only = True; c._refresh(); assert not c.share.isEnabled() and c.use.isEnabled()
         ctl.library.read_only = False; c.close(); v.exit_tool()
     """.replace("Library_(", "(lambda p: (lambda l: (l.refresh(), l)[1])(Library(p)))("))
+
+
+def test_snap_and_slide_on_a_din_rail(tmp_path):
+    """Snap & Slide : modules déposés sur un rail DIN, glissés à la souris, juxtaposés, décrochés ; G coupe le mode."""
+    run(tmp_path, """
+        from PySide6.QtCore import QMimeData
+        from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
+        from PySide6.QtTest import QTest
+        from src.core.constraints import SupportRelation
+        assert win.actions["snap_slide"].isChecked() and ctl.settings.assembly.snap_slide
+        rail = ctl.insert_generated("din_rail", {"profile": "TH35-7.5", "length": 300}); g.pump()
+        uid = g.lib.search("voyant")[0].uuid; g.lib.definition(uid).mount_behavior = "rail_1d"
+        v.view("top"); v.fit(); g.pump(); top = g.bounds(rail)[5]
+        md = QMimeData(); md.setData("application/x-snapbox-component", uid.encode())
+        def dnd(world):
+            p = g.at(world)
+            QApplication.sendEvent(v.vtk, QDragEnterEvent(p, Qt.CopyAction, md, Qt.LeftButton, Qt.NoModifier))
+            QApplication.sendEvent(v.vtk, QDragMoveEvent(p, Qt.CopyAction, md, Qt.LeftButton, Qt.NoModifier)); g.pump()
+            assert v.slider.ghost.GetVisibility(), "aperçu posé sur le rail"
+            QApplication.sendEvent(v.vtk, QDropEvent(QPointF(p), Qt.CopyAction, md, Qt.LeftButton, Qt.NoModifier)); g.pump()
+            assert not v.slider.ghost.GetVisibility()
+            return ctl.selection[0]
+        n0 = len(g.doc.stack._undo); a = dnd((-80, 4, top)); assert len(g.doc.stack._undo) == n0 + 1, "dépôt et pose : une étape"
+        b = dnd((60, -5, top))
+        for pid in (a, b):
+            rel = g.doc.assembly.node(pid).constraint
+            assert isinstance(rel, SupportRelation) and rel.target == rail and rel.label == "Clipsé sur rail DIN"
+            assert abs(tf.get_translation(g.doc.assembly.world(pid))[1]) < 1e-6, "centré sur l'axe du rail"
+        def centre(pid):
+            w = g.bounds(pid); return ((w[0] + w[3]) / 2, (w[1] + w[4]) / 2, w[5])
+        def x_of(pid):
+            w = g.bounds(pid); return w[0], w[3]
+        # vers le voisin : bord contre bord, sans interpénétration
+        cb = centre(b); g.drag(g.at(centre(a)), g.at((cb[0] - 4, cb[1], cb[2])), steps=12)
+        (a0, a1), (b0, b1) = x_of(a), x_of(b); assert abs(a1 - b0) < 0.05, ("juxtaposé", a1, b0)
+        assert isinstance(g.doc.assembly.node(a).constraint, SupportRelation)
+        # au-delà du milieu du voisin : de l'autre côté
+        cb = centre(b); g.drag(g.at(centre(a)), g.at((cb[0] + 4, cb[1], cb[2])), steps=12)
+        (a0, a1), (b0, b1) = x_of(a), x_of(b); assert abs(a0 - b1) < 0.05, ("change de côté", a0, b1)
+        # Échap pendant le geste : retour au point de départ
+        before = g.doc.assembly.world(a); ca = centre(a)
+        g.drag(g.at(ca), g.at((ca[0] + 40, ca[1], ca[2])), release=False); assert v.slider.active
+        g.key(Qt.Key_Escape); g.mouse("release", g.at(ca)); assert not v.slider.active
+        assert tf.is_close(g.doc.assembly.world(a), before, 1e-9)
+        # annuler en plein geste : abandonné proprement
+        g.drag(g.at(ca), g.at((ca[0] + 30, ca[1], ca[2])), release=False); ctl.undo(); g.pump(); g.mouse("release", g.at(ca))
+        assert not v.slider.active and not v.slider.contact.GetVisibility(); ctl.redo(); g.pump()
+        # traction perpendiculaire > 15 mm : décroché, la pièce redevient libre
+        ca = centre(a); g.drag(g.at(ca), g.at((ca[0], ca[1] + 45, ca[2])), steps=12)
+        assert g.doc.assembly.node(a).constraint is None and tf.get_translation(g.doc.assembly.world(a))[1] > 20
+        ctl.undo(); g.pump(); assert isinstance(g.doc.assembly.node(a).constraint, SupportRelation)
+        # sur paroi : deux embases RJ45 sur une platine, glissement 2D sans recouvrement ni sortie de la face
+        wall = g.plate(200, 120, 3, (0, 160, 0)); v.fit(); g.pump(); wb = g.bounds(wall)
+        rj_uid = g.lib.search("RJ45")[0].uuid
+        r1 = v.slider.drop(rj_uid, QPointF(g.at((-40, 160, wb[5])))) and ctl.selection[0]
+        r2 = v.slider.drop(rj_uid, QPointF(g.at((40, 160, wb[5])))) and ctl.selection[0]
+        for pid in (r1, r2):
+            rel = g.doc.assembly.node(pid).constraint
+            assert isinstance(rel, SupportRelation) and rel.target == wall and rel.label == "Posé sur face"
+        def on(pid):  # point du dessus qui touche vraiment la pièce (l'embase est creuse en son centre)
+            w = g.bounds(pid)
+            for fx, fy in ((0.5, 0.5), (0.1, 0.5), (0.9, 0.5), (0.5, 0.1), (0.5, 0.9), (0.1, 0.1)):
+                p = (w[0] + fx * (w[3] - w[0]), w[1] + fy * (w[4] - w[1]), w[5])
+                hit = v.pick(QPointF(g.at(p)))
+                if hit is not None and hit["part_id"] == pid:
+                    return p
+            raise AssertionError("pièce introuvable sous le pointeur")
+        p1 = on(r1); c2 = centre(r2); g.drag(g.at(p1), g.at((c2[0] - 3 + p1[0] - centre(r1)[0], c2[1] + 2, c2[2])), steps=12)
+        p, q = g.bounds(r1), g.bounds(r2)
+        gaps = [max(q[0] - p[3], p[0] - q[3]), max(q[1] - p[4], p[1] - q[4])]
+        assert max(gaps) > -1e-3 and abs(max(gaps)) < 0.05, ("bord contre bord sur la paroi", gaps)
+        assert p[0] >= wb[0] - 1e-6 and p[3] <= wb[3] + 1e-6 and p[1] >= wb[1] - 1e-6 and p[4] <= wb[4] + 1e-6, "reste sur la face"
+        assert g.doc.assembly.node(r1).constraint.target == wall
+        # touche G : mode coupé, un glissement sur la pièce ne la déplace plus
+        QTest.keyClick(win, Qt.Key_G); g.pump()
+        assert not win.actions["snap_slide"].isChecked() and not ctl.settings.assembly.snap_slide
+        before = g.doc.assembly.world(a); ca = centre(a); g.drag(g.at(ca), g.at((ca[0] - 50, ca[1], ca[2])))
+        assert tf.is_close(g.doc.assembly.world(a), before, 1e-9)
+        win.actions["snap_slide"].trigger(); g.pump(); assert ctl.settings.assembly.snap_slide
+        # un rail glisse lui-même sur sa platine, ses modules le suivent
+        plate = g.plate(400, 120, 3, (0, 0, -20)); g.pump()
+        assert v.slider.behavior(rail) == "surface_2d" and v.slider.behavior(plate) == "surface_2d"
+    """)

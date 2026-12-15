@@ -26,7 +26,8 @@ description: Ergonomie d'interface CAO d'assemblage sous PySide6 et VTK pour Sna
    - **Surfaces cliquables en surimpression** : utiliser `text_hit` (`vtk_utils.py`). `vtkTextActor.GetBoundingBox` donne un rectangle relatif à la position de l'acteur ; un test doit cliquer la vraie position à l'écran.
    - **Outils complets de positionnement** : Alignement multi-pièces sur une ligne (centres ou bords), centrage sur face, répartition uniforme, symétrie/miroir, duplication (`Ctrl+D`) et réseau linéaire.
    - **Démontage & Vue éclatée** : Action en 1 clic pour détacher/libérer les contraintes d'une pièce afin de la repositionner librement, dissociation des sous-assemblages (`Ctrl+Shift+G`) et curseur de vue éclatée temporaire.
-   - **Gizmo 3D planaire + Menu flottant (`S` ou `Espace`)** : 3 flèches d'axes + 3 carrés de glissement planaire sur paroi + 3 arcs de rotation avec saisie clavier directe à la volée, et mini-palette contextuelle sous le curseur.
+   - **Gizmo 3D planaire + Menu flottant (`S` ou `Espace`)** : 3 flèches d'axes + 3 carrés de glissement planaire sur paroi + 3 arcs de rotation avec saisie clavier directe à la volée, et mini-palette contextuelle sous le curseur. Une flèche pointée vers l'observateur ne prend pas les clics (elle cacherait la pièce).
+   - **Snap & Slide (`G`, bouton à bascule de la barre Assemblage)** : zéro contrainte à saisir. Une pièce glissée à la souris suit le guide de son *Type de montage* (seul réglage, dans l'éditeur de composant) : face plane en 2D, rail DIN en 1D, baie 19" par crans de 1U. Juxtaposition bord contre bord à moins de 4 mm avec ligne verte, changement de côté passé le milieu d'une voisine, décrochage au-delà de 15 mm de traction. Le geste se termine par une seule commande (`SlidePlace`), `Échap` l'abandonne, et le résultat est une relation de pose avec ses cotes aux bords habituelles. Le dépôt depuis la bibliothèque montre un aperçu filaire et pose directement sur le guide. Bouton coupé : rien ne change par rapport au placement standard.
 
 4. **Interaction 3D, Instancing et Raccourcis** :
    - Partage le même `vtkPolyData` et `vtkMapper` entre les instances identiques non usinées (`vtkActor` + `SetUserMatrix`) pour garantir la fluidité.
@@ -34,7 +35,7 @@ description: Ergonomie d'interface CAO d'assemblage sous PySide6 et VTK pour Sna
    - **Gestes de caméra** : ni seuil, ni minuteur, ni sélection 3D. Molette = panoramique au premier pixel, molette + clic droit = orbite, dans les deux ordres, sans menu au relâchement. Appeler `frame_depth` avant chaque rendu. Toute nouvelle vue 3D réutilise `CameraNavigator`.
    - **Clic droit bref (≤ 4 px)** = menu contextuel ou sortie d'outil ; **glissement droit** = navigation, même si le pointeur revient à son point de départ.
    - Zoom molette centré sous le curseur ; **double-clic sur une face plane** pour placer la caméra bien à plat face à la paroi avant un perçage.
-   - Raccourcis standards : `1` Face, `2` Arrière, `3` Gauche, `4` Droite, `5` Dessus, `6` Dessous, `0` Isométrique, `F` Centrer, `R` Pivoter/Inverser en mode aimant, `X` Mode Rayons X, `S` Menu flottant curseur, `T` Déplacer, `M` Aimant, `Maj+H` Trou sur trou, `Maj+B` Bord sur bord, `P` Usinage, `Échap` Quitter l'outil, `Ctrl+Maj+E` Export 2D, `Ctrl+,` Paramètres généraux, `Ctrl+D` Dupliquer, `Ctrl+G` Grouper, `Ctrl+Shift+G` Dissocier, `Ctrl+Z` / `Ctrl+Y` Annuler/Rétablir.
+   - Raccourcis standards : `1` Face, `2` Arrière, `3` Gauche, `4` Droite, `5` Dessus, `6` Dessous, `0` Isométrique, `F` Centrer, `R` Pivoter/Inverser en mode aimant, `X` Mode Rayons X, `S` Menu flottant curseur, `T` Déplacer, `G` Snap & Slide, `M` Aimant, `Maj+H` Trou sur trou, `Maj+B` Bord sur bord, `P` Usinage, `Échap` Quitter l'outil, `Ctrl+Maj+E` Export 2D, `Ctrl+,` Paramètres généraux, `Ctrl+D` Dupliquer, `Ctrl+G` Grouper, `Ctrl+Shift+G` Dissocier, `Ctrl+Z` / `Ctrl+Y` Annuler/Rétablir.
 
 5. **Découplage MVC / Command Pattern** :
    - Aucune logique géométrique `OCP` ne doit résider dans les widgets `PySide6`.
@@ -56,6 +57,7 @@ description: Ergonomie d'interface CAO d'assemblage sous PySide6 et VTK pour Sna
    - Ne jamais appeler `renwin.Render()` directement depuis un événement : `request_render(moving=...)` regroupe les demandes. Pendant un geste, rien qui maille, reconstruise la scène (`sync`) ou interroge OCP ; les niveaux de détail se préparent par tranches à l'arrêt (`build_details`).
    - Le clic sur un composant composé sélectionne la pièce, un deuxième clic la sous-pièce sous le pointeur, un troisième revient à la pièce. Dans un test, cliquer loin du centre de la pièce sélectionnée : le Gizmo y prend les clics.
    - Vérifier toute optimisation avec `tests/test_performance.py` (vraie fenêtre, 320 composants composés).
+   - Snap & Slide : les voisins sont lus en boîtes une fois par guide au début du geste ; une image de glissement reste sous 2 ms même avec des centaines de pièces (`tests/test_snapslide.py`).
 
 9. **Formes partagées** :
    - Le créateur de formes enregistre en `.sshp` avec un point d'accroche visible (repère doré) ; liste à miniatures `SharedShapesView` réutilisée dans le créateur et le panneau d'usinage (un clic = outil prêt), bouton *Actualiser*, fichiers illisibles signalés sous la liste sans masquer les autres. Bibliothèque en lecture seule : *Enregistrer* grisé, la lecture reste possible.

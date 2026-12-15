@@ -112,11 +112,15 @@ def test_standard_shapes_match_their_nominal_dimensions():
     for shape in SHAPES.values():
         contours = shape.contours()
         assert p2.errors(contours) == [], shape.key
-    for key, pitch in (("db9_front", 24.99), ("db15_front", 33.32), ("db25_rear", 47.04)):
-        body, left, right = SHAPES[key].contours()
-        assert p2.as_circle(right)[0] - p2.as_circle(left)[0] == pytest.approx(pitch)
-        x0, x1, *_ = p2.bounds([body])
-        assert x1 - x0 < pitch - 3.1
+        for label, values in shape.variants:
+            assert p2.errors(shape.contours(values)) == [], (shape.key, label)
+    for key, pitch in (("de9", 24.99), ("da15", 33.32), ("db25", 47.04), ("dc37", 63.50), ("dd50", 61.11), ("hd15", 24.99), ("hd78", 61.11)):
+        for values in ({}, SHAPES[key].variants[1][1]):
+            body, left, right = SHAPES[key].contours(values)
+            assert p2.as_circle(right)[0] - p2.as_circle(left)[0] == pytest.approx(pitch)
+            assert p2.as_circle(left)[2] == pytest.approx(3.05)
+            x0, x1, *_ = p2.bounds([body])
+            assert x1 - x0 < pitch - 3.05
     for key, pitch, count in (("fan40", 32.0, 5), ("fan60", 50.0, 5), ("fan80", 71.5, 5)):
         contours = SHAPES[key].contours()
         holes = [p2.as_circle(c) for c in contours[1:]]
@@ -378,7 +382,7 @@ def test_svg_paths_with_arcs_and_curves(tmp_path):
 
 
 def test_contours_round_trip_through_cutout_features():
-    contours = SHAPES["db9_front"].contours()
+    contours = SHAPES["de9"].contours()
     features = p2.to_features(contours)
     assert [f.shape for f in features] == ["path", "circle", "circle"]
     back = [p2.from_feature(f) for f in features]

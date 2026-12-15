@@ -21,6 +21,9 @@ class AssemblySettings:
     rotate_step: float = 15.0
     edge_dim_mode: str = "center"  # "center" | "edge"
     magnet_radius_px: int = 14
+    snap_slide: bool = True  # Snap & Slide (G) : glissement guidé sur paroi, rail DIN ou baie
+    slide_gap: float = 0.0  # jeu entre deux modules juxtaposés, mm
+    rack_u_snap: bool = True  # crans de 1U (44,45 mm) dans une baie 19"
 
 
 @dataclass

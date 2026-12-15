@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core.component import ComponentDefinition
+from ..core.component import MOUNT_BEHAVIORS, ComponentDefinition, mount_behavior
 from ..core.library import ReadOnlyLibraryError
 from ..core.paths import is_network_path
 from ..core.step_io import import_cad
@@ -231,6 +231,7 @@ class LibraryWindow(QWidget):
             ("Matériau", f"{d.material} — {d.density:g} g/cm³"),
             ("Encombrement", f"{b[3] - b[0]:.1f} × {b[4] - b[1]:.1f} × {b[5] - b[2]:.1f} mm" if len(b) == 6 else ""),
             ("Ancres", ", ".join(a.name for a in d.anchors) or "—"),
+            ("Montage", MOUNT_BEHAVIORS[mount_behavior(d.mount_behavior)]),
             ("Empreinte", f"{len(d.cutout.features)} élément(s)" if d.cutout else "—"),
             ("Keep-Out", d.keepout.label if d.keepout else "—"),
             ("Révision", f"r{d.revision} — {d.modified[:16].replace('T', ' ')}"),

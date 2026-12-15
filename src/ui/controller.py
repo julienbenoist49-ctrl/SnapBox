@@ -325,6 +325,13 @@ class Controller(QObject):
         except OSError:
             pass
 
+    def set_snap_slide(self, on: bool) -> None:
+        """Bouton Snap & Slide (G) : mémorisé dans ``settings.json``."""
+        self.settings.assembly.snap_slide = bool(on)
+        self._save_settings()
+        self.status("Snap & Slide actif : glissez une pièce vers une paroi, un rail DIN ou une baie" if on
+                    else "Snap & Slide coupé : placement libre, Gizmo et aimants", 5000)
+
     def apply_settings(self, settings: Settings) -> None:
         self.settings = settings
         self.document.settings = settings

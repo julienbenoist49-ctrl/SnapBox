@@ -12,6 +12,20 @@ from .materials import DEFAULT_COLOR, RGBA, normalize_rgba
 
 SCHEMA_VERSION = 1
 
+#: comportement d'accroche du mode Snap & Slide (champ ``mount_behavior`` du manifeste)
+MOUNT_BEHAVIORS: dict[str, str] = {
+    "surface_2d": "Sur paroi (2D)",
+    "rail_1d": "Sur rail DIN (1D)",
+    "rack_slot": "Dans baie / rack 19\"",
+    "free": "Libre",
+}
+DEFAULT_MOUNT = "surface_2d"
+
+
+def mount_behavior(value) -> str:
+    """Valeur connue, sinon le comportement par défaut (manifestes anciens ou écrits par une version plus récente)."""
+    return value if value in MOUNT_BEHAVIORS else DEFAULT_MOUNT
+
 
 def now_iso() -> str:
     return _dt.datetime.now().replace(microsecond=0).isoformat()
@@ -192,6 +206,7 @@ class ComponentDefinition:
     bodies: list[SubBody] = field(default_factory=list)  # arborescence interne d'un STEP composé
     volume: float = 0.0  # mm³, calculé à la compilation (masse affichée sans relire le B-Rep)
     centroid: tf.Vec = (0.0, 0.0, 0.0)
+    mount_behavior: str = DEFAULT_MOUNT  # Snap & Slide : paroi 2D, rail DIN 1D, baie 19" ou libre
 
     @property
     def dimensions(self) -> tf.Vec:
@@ -220,6 +235,7 @@ class ComponentDefinition:
                 "faces": {str(k): list(v) for k, v in sorted(self.face_colors.items())},
             },
             "anchors": [a.to_dict() for a in self.anchors],
+            "mount_behavior": mount_behavior(self.mount_behavior),
             "bodies": [b.to_dict() for b in self.bodies],
             "cutout": self.cutout.to_dict() if self.cutout else None,
             "keepout": self.keepout.to_dict() if self.keepout else None,
@@ -265,6 +281,7 @@ class ComponentDefinition:
             bodies=[SubBody.from_dict(b) for b in data.get("bodies") or []],
             volume=float(data.get("volume_mm3", 0.0)),
             centroid=_v(data.get("centroid_mm")),
+            mount_behavior=mount_behavior(data.get("mount_behavior")),
         )
 
     def copy(self) -> "ComponentDefinition":

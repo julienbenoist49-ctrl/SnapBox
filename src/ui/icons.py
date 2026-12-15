@@ -71,6 +71,7 @@ _DRAWINGS: dict[str, tuple[str, str]] = {
     "magnet": ("magnet", f'<path {_M} d="M5 4h5v8a2 2 0 0 0 4 0V4h5v8a7 7 0 0 1-14 0z"/><path fill="#ffffff" stroke="{{c}}" stroke-width="1.6" d="M5 4h5v3.6H5zM14 4h5v3.6h-5z"/>'),
     "anchor": ("magnet", f'<circle {_M} cx="12" cy="5" r="2.4"/><path {_S} d="M12 7.5V21M5 14a7 7 0 0 0 14 0M8 11h8"/>'),
     "link": ("magnet", f'<path {_S} d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/>'),
+    "snap_slide": ("magnet", f'<path {_G} d="M2 20h20M2 17.4h20"/><rect {_M} x="2.6" y="5" width="7.4" height="11" rx="1"/><rect {_L} x="11.6" y="5" width="7.4" height="11" rx="1"/><path fill="none" stroke="#2faa6b" stroke-width="2.2" stroke-linecap="round" d="M10.8 3.6v13.8"/><path {_S} d="M22 8.2l-2.2 2.3 2.2 2.3"/>'),
     "detach": ("magnet", f'<path {_S} d="M9 15l-3 3a3 3 0 0 1-4-4l3-3M15 9l3-3a3 3 0 0 0-4-4l-3 3"/><path fill="none" stroke="#e4574c" stroke-width="2" stroke-linecap="round" d="M4 4l3 3M20 20l-3-3M14 20v-3M20 14h-3"/>'),
     "duplicate": ("part", f'<path {_L} d="M4 4h12v12H4z"/><path {_M} d="M8 8h12v12H8z"/>'),
     "pattern": ("part", f'<rect {_M} x="2" y="8" width="5" height="7"/><rect {_L} x="9.5" y="8" width="5" height="7"/><rect {_L} x="17" y="8" width="5" height="7"/><path {_G} d="M4.5 19h15M16.5 17l3 2-3 2"/>'),

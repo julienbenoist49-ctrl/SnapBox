@@ -48,7 +48,7 @@ TOOL_ACTIONS = ("move", "mate", "align_hole", "align_edge", "drill", "measure")
 TOOLBARS: tuple[tuple[str, str, tuple], ...] = (
     ("project", "Fichier && Projet", ("new", "open", "save", "import_cad", "pack", None, "undo", "redo", None, "settings")),
     ("library", "Bibliothèque && Générateurs", ("library", "fastener", "plate", "din")),
-    ("assembly", "Assemblage && Aimantation", ("exit_tool", "move", "mate", "dims", None, "duplicate", "pattern", "group", "ungroup", None,
+    ("assembly", "Assemblage && Aimantation", ("exit_tool", "move", "mate", "snap_slide", "dims", None, "duplicate", "pattern", "group", "ungroup", None,
                                               "detach", "explode")),
     ("align", "Alignement Direct", ("align_hole", "align_edge", "center_x", "center_y", "distribute", "mirror")),
     ("machining", "Usinage && Mesure", ("drill", "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions")),
@@ -56,7 +56,7 @@ TOOLBARS: tuple[tuple[str, str, tuple], ...] = (
                                                "export", "export2d")),
 )
 TOOLBAR_BREAK = "align"  # disposition d'origine sur deux rangées : celle-ci commence la seconde
-LAYOUT_VERSION = 2  # une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
+LAYOUT_VERSION = 3  # une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
 
 
 def _safe_slot(context: str, slot):
@@ -149,6 +149,10 @@ class MainWindow(QMainWindow):
           "Déplacer / Transformer la pièce ou le groupe : flèches, rotations et saisie des valeurs", checkable=True)
         A("mate", "Aimant", "magnet", lambda on: self.viewport.set_tool("mate" if on else "select"), "M",
           "Aimant 2 clics : connecteur mobile puis connecteur cible", checkable=True)
+        A("snap_slide", "Snap && Slide", "snap_slide", c.set_snap_slide, "G",
+          "Snap & Slide (glissement guidé) : une pièce glissée se colle à sa paroi, se clipse sur un rail DIN ou entre dans une "
+          "baie 19\" par crans de 1U, et se juxtapose à ses voisines. Coupé : placement libre", checkable=True, short="Snap&&Slide")
+        self.actions["snap_slide"].setChecked(bool(c.settings.assembly.snap_slide))
         A("align_hole", "Trou sur trou (coaxialité)", "coaxial", lambda on: self.viewport.set_tool("align_hole" if on else "select"), "Shift+H",
           "Aligner Trou-Trou : axes de deux trous ou cylindres confondus, en 2 clics", checkable=True, short="Trou-Trou")
         A("align_edge", "Bord sur bord (affleurement)", "coplanar", lambda on: self.viewport.set_tool("align_edge" if on else "select"), "Shift+B",
@@ -291,7 +295,7 @@ class MainWindow(QMainWindow):
         e.addAction("Réinitialiser couleurs et matière", lambda: self.ctl.selection and self.ctl.run(C.ResetOverrides(list(self.ctl.selection))))
         o = mb.addMenu("&Outils")
         self.align_menu = self._build_align_menu()
-        for k in ("library", "fastener", "plate", "din", None, "move", "mate", "align_hole", "align_edge", "dims", "align", None, "drill",
+        for k in ("library", "fastener", "plate", "din", None, "move", "mate", "snap_slide", "align_hole", "align_edge", "dims", "align", None, "drill",
                   "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions", None, "exit_tool"):
             if k is None:
                 o.addSeparator()
@@ -353,6 +357,7 @@ class MainWindow(QMainWindow):
         c.documentReset.connect(self._update_status)
         c.selectionChanged.connect(lambda _s: self._update_status())
         c.libraryChanged.connect(lambda _s: self._update_status())
+        c.settingsChanged.connect(lambda: self.actions["snap_slide"].setChecked(bool(c.settings.assembly.snap_slide)))
         v = self.viewport
         v.contextMenuRequested.connect(self.context_menu)
         v.floatingMenuRequested.connect(self.floating_menu)

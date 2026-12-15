@@ -178,11 +178,18 @@ class Gizmo:
         for k in range(3):
             p0 = world_to_display(renderer, tf.add(c, tf.scale(AXES[k], 0.12 * s)))
             p1 = world_to_display(renderer, tf.add(c, tf.scale(AXES[k], 1.0 * s)))
+            if abs(p1[0] - p0[0]) + abs(p1[1] - p0[1]) < 10.0:
+                continue  # flèche pointée vers l'observateur : rien à glisser, le clic va à la pièce
             d = _seg_dist((x, y), (p0[0], p0[1]), (p1[0], p1[1]))
             if d < best_d:
                 best, best_d = ("axis", k), d
         for k in range(3):
             pts = [world_to_display(renderer, tf.add(c, tf.scale(p, s))) for p in self.ring_points_local(k, 0.72)]
+            o = world_to_display(renderer, c)
+            area = abs(sum(pts[n][0] * pts[n - 1][1] - pts[n - 1][0] * pts[n][1] for n in range(len(pts)))) / 2.0
+            radius = max(math.hypot(p[0] - o[0], p[1] - o[1]) for p in pts)
+            if area < 0.15 * math.pi * radius * radius:
+                continue  # anneau vu par la tranche : une ligne qui traverse la pièce, sans rotation pilotable
             for n in range(len(pts)):
                 a, b = pts[n], pts[(n + 1) % len(pts)]
                 d = _seg_dist((x, y), (a[0], a[1]), (b[0], b[1]))

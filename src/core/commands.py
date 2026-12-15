@@ -13,7 +13,7 @@ from . import bodies as bd
 from . import geometry as geo
 from . import transform as tf
 from .assembly import Group, Node, Part, PartSource, new_id
-from .constraints import MateRelation, SupportRelation
+from .constraints import MateRelation, SupportRelation, relation_from_dict
 from .fasteners import generate
 from .machining import MachiningOp, cutout_op, hole_op
 
@@ -152,11 +152,17 @@ class InsertLibraryComponent(Command):
     parent: str | None = None
     created_id: str = ""
     label: str = "Insérer un composant"
+    relation: dict | None = None  # dépôt Snap & Slide : posé d'emblée sur son support (une seule étape d'annulation)
 
     def apply(self, doc) -> None:
         part = make_library_part(doc, self.uid, None)
         doc.assembly.add(part, self.parent)
         doc.assembly.set_world(part.id, self.world)
+        rel = relation_from_dict(self.relation)
+        if rel is not None and rel.target in doc.assembly.nodes:
+            part.constraint = rel
+            if not rel.update_from_world(self.world, doc.assembly.world(rel.target), lambda r: doc.node_extents(part, r)):
+                part.constraint = None
         self.created_id = part.id
 
 
@@ -546,6 +552,32 @@ class MateNodes(Command):
                 relation = rel
         moving.constraint = relation
         asm.set_world(self.moving_id, world)
+
+
+@dataclass
+class SlidePlace(Command):
+    """Fin d'un glissement Snap & Slide : nouvelle pose (paroi, rail DIN, baie), ou pièce libre si elle a été décrochée.
+    Une seule annulation, quelle que soit la longueur du geste."""
+
+    node_id: str
+    world: tf.Mat
+    relation: dict | None = None
+    label: str = "Glisser"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        node = asm.node(self.node_id)
+        rel = relation_from_dict(self.relation)
+        if rel is not None:
+            if rel.target == self.node_id or rel.target not in asm.nodes:
+                raise CommandError("Support introuvable")
+            if doc.would_cycle(self.node_id, rel.target):
+                raise CommandError("Relation circulaire : le support dépend déjà de la pièce déplacée")
+            # cotes recalculées sur l'encombrement exact : position enregistrée = position affichée
+            if not rel.update_from_world(self.world, asm.world(rel.target), lambda r: doc.node_extents(node, r)):
+                rel = None
+        node.constraint = rel
+        asm.set_world(self.node_id, tf.orthonormalize(self.world))
 
 
 @dataclass

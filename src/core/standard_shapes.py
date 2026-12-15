@@ -17,6 +17,7 @@ Params = dict[str, float]
 #: libellé, valeur minimale de chaque cote réglable
 FIELDS: dict[str, tuple[str, float]] = {
     "width": ("Largeur", 0.5),
+    "bottom": ("Largeur en bas", 0.5),
     "height": ("Hauteur", 0.5),
     "radius": ("Rayon des coins", 0.0),
     "diameter": ("Diamètre", 0.5),
@@ -40,6 +41,7 @@ class StandardShape:
     params: Params
     build: Callable[[Params], list[Contour]]
     note: str = ""
+    variants: tuple[tuple[str, Params], ...] = ()  # sélecteur de la forme (montage, taille de coque…) : cotes remplacées
 
     def contours(self, values: Params | None = None) -> list[Contour]:
         """Contours pour les cotes ``values`` ; ``ValueError`` si elles sont incompatibles entre elles."""
@@ -53,12 +55,14 @@ def _side_holes(v: Params) -> list[Contour]:
 
 
 def _sub_d(v: Params) -> list[Contour]:
-    """Trapèze à flancs inclinés de 10° (MIL-DTL-24308), grand côté en haut, et ses deux fixations."""
-    w, h = v["width"] / 2.0, v["height"] / 2.0
-    low = w - 2.0 * h * math.tan(math.radians(10.0))
-    if low <= 0:
-        raise ValueError("largeur insuffisante pour cette hauteur")
-    body = p2.polygon([(-low, -h), (low, -h), (w, h), (-w, h)])
+    """Trapèze à flancs inclinés (CEI 60807-3, DIN 41652, MIL-DTL-24308), grand côté en haut, coins arrondis,
+    et ses deux fixations sur l'axe horizontal médian. Largeurs et hauteur prises aux sommets avant arrondi."""
+    top, low, h = v["width"] / 2.0, v["bottom"] / 2.0, v["height"] / 2.0
+    if not 0.0 < low <= top:
+        raise ValueError("la largeur en bas doit être positive et au plus égale à la largeur en haut")
+    if v.get("pitch", 0.0) > 0.0 and v.get("hole", 0.0) > 0.0 and (v["pitch"] - v["hole"]) / 2.0 <= top:
+        raise ValueError("les trous de fixation touchent la découpe : entraxe trop court")
+    body = p2.polygon([(-low, -h), (low, -h), (top, h), (-top, h)])
     return [p2.fillet_all(body, v["radius"]) if v["radius"] > 0 else body, *_side_holes(v)]
 
 
@@ -134,13 +138,51 @@ GLANDS = {"PG7": 12.8, "PG9": 15.5, "PG11": 18.9, "PG13.5": 20.7, "PG16": 22.8, 
 BUTTONS = {"16": (16.2, 1.7, 17.9), "22": (22.5, 3.2, 24.3), "30": (30.5, 4.8, 33.0)}
 
 
-def _db(n: int, front: float, rear: float, pitch: float) -> list[StandardShape]:
-    return [
-        StandardShape(f"db{n}_front", f"DB{n} (Sub-D {n}) — montage par l'avant", "Sub-D",
-                      {"width": front, "height": 13.03, "radius": 3.35, "pitch": pitch, "hole": 3.1}, _sub_d, _CHECK),
-        StandardShape(f"db{n}_rear", f"DB{n} (Sub-D {n}) — montage par l'arrière", "Sub-D",
-                      {"width": rear, "height": 11.4, "radius": 2.6, "pitch": pitch, "hole": 3.1}, _sub_d, _CHECK),
-    ]
+#: découpes de panneau Sub-D, d'après NorComp « Panel cutouts D-Sub single, front or back mounted » :
+#: coque -> (entraxe des fixations, (largeur en haut, en bas, hauteur, rayon) par l'avant, (idem) par l'arrière)
+SUB_D: dict[str, tuple[float, tuple[float, ...], tuple[float, ...]]] = {
+    "E": (24.99, (20.70, 15.90, 11.68, 2.40), (20.47, 15.46, 10.67, 2.51)),
+    "A": (33.32, (29.00, 24.20, 11.68, 2.40), (28.80, 23.79, 10.67, 2.51)),
+    "B": (47.04, (42.80, 38.00, 11.68, 2.40), (42.52, 37.51, 10.67, 2.51)),
+    "C": (63.50, (59.20, 54.40, 11.68, 2.40), (59.08, 54.07, 10.67, 2.51)),
+    "D": (61.11, (56.80, 52.00, 14.28, 2.40), (56.34, 51.32, 14.10, 2.51)),
+}
+SUB_D_HOLE = 3.05  # 2 trous, vis M3 ou #4-40
+#: connecteurs mixtes (contacts de puissance, coaxiaux ou haute tension) par taille de coque
+SUB_D_COMBOS = {"E": "", "A": "3W3, 7W2", "B": "5W5, 13W3, 17W2", "C": "21WA4", "D": "24W7"}
+_SUB_D_NOTE = ("Coque {shell}, découpe NorComp : fixations Ø 3,05 (M3 / #4-40) à {pitch:.2f} mm, "
+               "R 2,40 par l'avant, 2,51 par l'arrière. " + _CHECK)
+
+
+def _sub_d_params(shell: str, rear: bool) -> Params:
+    pitch, front_dims, rear_dims = SUB_D[shell]
+    top, bottom, height, radius = rear_dims if rear else front_dims
+    return {"width": top, "bottom": bottom, "height": height, "radius": radius, "pitch": pitch, "hole": SUB_D_HOLE}
+
+
+_MOUNTS = (("Montage par l'avant (connecteur posé devant la paroi)", False), ("Montage par l'arrière (connecteur derrière la paroi)", True))
+
+
+def _sub_d_shapes() -> list[StandardShape]:
+    """Gamme Sub-D : une entrée par connecteur (densité standard et haute densité), une entrée « mixte » dont la liste
+    choisit la coque ; chaque entrée propose le montage par l'avant ou par l'arrière."""
+    named = (
+        ("de9", "E", "DE-9 (dit « DB9 »)"), ("da15", "A", "DA-15 (dit « DB15 »)"), ("db25", "B", "DB-25"),
+        ("dc37", "C", "DC-37 (dit « DB37 »)"), ("dd50", "D", "DD-50 (3 rangées, dit « DB50 »)"),
+        ("hd15", "E", "DE-15 HD (HD-15, VGA)"), ("hd26", "A", "DA-26 HD (HD-26)"), ("hd44", "B", "DB-44 HD (HD-44)"),
+        ("hd62", "C", "DC-62 HD (HD-62)"), ("hd78", "D", "DD-78 HD (HD-78)"),
+    )
+    out = [StandardShape(key, f"{name} — coque {shell}", "Sub-D", _sub_d_params(shell, False), _sub_d,
+                         _SUB_D_NOTE.format(shell=shell, pitch=SUB_D[shell][0]),
+                         tuple((label, _sub_d_params(shell, rear)) for label, rear in _MOUNTS))
+           for key, shell, name in named]
+    variants = tuple((f"Coque {shell}{f' ({combos})' if combos else ''} — par {'l’arrière' if rear else 'l’avant'}", _sub_d_params(shell, rear))
+                     for shell, combos in SUB_D_COMBOS.items() for rear in (False, True))
+    out.append(StandardShape("dsub_combo", "Sub-D mixte (combo) — 3W3, 5W5, 7W2, 13W3, 17W2, 21WA4, 24W7", "Sub-D",
+                             _sub_d_params("B", False), _sub_d,
+                             "Coque et montage : liste au-dessus des cotes. Découpes NorComp, fixations Ø 3,05 "
+                             "(M3 / #4-40). " + _CHECK, variants))
+    return out
 
 
 def _glands() -> list[StandardShape]:
@@ -158,9 +200,7 @@ def _buttons() -> list[StandardShape]:
 
 
 SHAPES: dict[str, StandardShape] = {s.key: s for s in (
-    *_db(9, 22.20, 20.47, 24.99),
-    *_db(15, 30.53, 28.80, 33.32),
-    *_db(25, 44.27, 42.52, 47.04),
+    *_sub_d_shapes(),
     StandardShape("rj45", "RJ45 panneau", "Réseau et USB", {"width": 16.0, "height": 14.0, "radius": 0.5, "pitch": 0.0, "hole": 3.2}, _rect,
                   _CHECK + " Entraxe 0 : sans trous de fixation."),
     StandardShape("usb_b", "USB-B panneau", "Réseau et USB", {"width": 12.5, "height": 11.3, "radius": 0.5, "pitch": 0.0, "hole": 3.2}, _rect,
