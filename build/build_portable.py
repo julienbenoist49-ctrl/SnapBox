@@ -1,15 +1,18 @@
-"""Build portable Windows : ``dist/SnapBox/SnapBox.exe`` + ``dist/SnapBox-win64-portable.zip``.
+"""Build portable Windows : un dossier et une archive par version.
+
+    dist/SnapBox-0.3.0/SnapBox.exe
+    dist/SnapBox-0.3.0-win64-portable.zip
 
 Étapes : icône et fiche de version -> PyInstaller (--onedir, spec) -> copie de assets/ et lib/ (composants d'exemple
-pré-compilés) à côté de l'exe -> auto-test ``SnapBox.exe --selftest`` -> archive ZIP.
+pré-compilés) à côté de l'exe -> auto-test ``SnapBox.exe --selftest`` -> archive ZIP -> reprise des données -> publication.
 
-``dist/SnapBox`` sert aussi au quotidien : tout est compilé, testé et archivé dans ``dist/nouveau``, puis seuls les fichiers
-du programme sont remplacés dans ``dist/SnapBox``. La bibliothèque, les réglages, les sauvegardes et les fichiers ajoutés par
-l'utilisateur ne sont jamais touchés ni archivés. Si SnapBox est ouvert, la nouvelle version attend dans ``dist/nouveau``.
+Le numéro vient de ``APP_VERSION`` (``src/core/paths.py``). Une version publiée n'est jamais réécrite : pour en publier une
+autre, augmenter le numéro. Les versions précédentes restent en place et utilisables. La nouvelle reçoit une **copie** de la
+bibliothèque, des réglages et des sauvegardes de la version utilisée en dernier ; l'archive, elle, reste vierge.
 
 Options :
   --skip-selftest   ne pas lancer l'auto-test de l'exécutable
-  --install-only    mettre en place la version déjà compilée dans dist/nouveau (SnapBox était ouvert)
+  --replace         refaire la version courante : seul son programme est remplacé, jamais les fichiers de l'utilisateur
   --software-gl     auto-test avec le rendu OpenGL logiciel (Mesa de PySide6), pour les machines sans GPU (CI)
 """
 from __future__ import annotations
@@ -27,15 +30,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
 DIST = ROOT / "dist"
-TARGET = DIST / "SnapBox"  # dossier utilisé au quotidien
-STAGE = DIST / "nouveau"
+STAGE = DIST / ".fabrication"
 APP_DIR = STAGE / "SnapBox"  # version en cours de fabrication
-ZIP_PATH = DIST / "SnapBox-win64-portable.zip"
+USER_DATA = ("lib", "settings.json", "autosave")  # repris d'une version à la suivante
 sys.path.insert(0, str(ROOT))
 
 
 def log(msg: str) -> None:
     print(f"[build] {msg}", flush=True)
+
+
+def version_dir(dist: Path, version: str) -> Path:
+    return dist / f"SnapBox-{version}"
+
+
+def zip_path(dist: Path, version: str) -> Path:
+    return dist / f"SnapBox-{version}-win64-portable.zip"
 
 
 # ---------------------------------------------------------------------------------------------- ressources
@@ -177,16 +187,70 @@ def install(new: Path, target: Path) -> bool:
     return True
 
 
-def put_in_place() -> int:
-    if not (APP_DIR / "SnapBox.exe").is_file():
-        log(f"aucune version à mettre en place dans {APP_DIR}")
-        return 1
-    if not install(APP_DIR, TARGET):
-        log(f"SnapBox est ouvert : la nouvelle version est prête dans {APP_DIR}. Fermez SnapBox, puis relancez avec --install-only")
-        return 2
-    shutil.rmtree(STAGE, ignore_errors=True)
-    log(f"nouvelle version en place dans {TARGET} ; fichiers de l'utilisateur inchangés")
-    return 0
+def last_used(app_dir: Path) -> float:
+    """Date de la dernière écriture dans les données de l'utilisateur ; 0 si ce dossier n'a jamais servi."""
+    if not (app_dir / "settings.json").is_file():  # écrit dès la première utilisation, absent d'une version neuve
+        return 0.0
+    files = [app_dir / "settings.json"]
+    for name in ("lib", "autosave"):
+        if (app_dir / name).is_dir():
+            files += [p for p in (app_dir / name).rglob("*") if p.is_file()]
+    return max(p.stat().st_mtime for p in files)
+
+
+def find_user_data(dist: Path) -> Path | None:
+    """Version utilisée en dernier : dossiers numérotés, et anciens ``dist/SnapBox`` et ``dist/nouveau/SnapBox``."""
+    folders = [p.parent for pattern in ("SnapBox*/SnapBox.exe", "nouveau/SnapBox/SnapBox.exe") for p in dist.glob(pattern)]
+    used = [(last_used(f), f) for f in folders]
+    return max((u for u in used if u[0] > 0.0), default=(0.0, None), key=lambda u: u[0])[1]
+
+
+def carry_user_data(source: Path, new: Path) -> list[str]:
+    """Copie les données de l'utilisateur dans la nouvelle version ; ``source`` n'est jamais modifié."""
+    done = []
+    for name in USER_DATA:
+        src, dst = source / name, new / name
+        if src.is_dir():
+            # la bibliothèque de l'utilisateur remplace les exemples : ceux qu'il a supprimés ne reviennent pas
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+            done.append(name)
+        elif src.is_file():
+            shutil.copy2(src, dst)
+            done.append(name)
+    for extra in (source / "assets" / "palettes").glob("*"):  # palettes ajoutées à la main
+        if extra.is_file() and not (new / "assets" / "palettes" / extra.name).exists():
+            (new / "assets" / "palettes").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(extra, new / "assets" / "palettes" / extra.name)
+            done.append(f"assets/palettes/{extra.name}")
+    return done
+
+
+def check_version(dist: Path, version: str, replace: bool) -> None:
+    """Avant de compiler (plusieurs minutes) : refuse d'écraser une version publiée ou de remplacer un programme ouvert."""
+    target = version_dir(dist, version)
+    if not replace and (target.exists() or zip_path(dist, version).exists()):
+        raise SystemExit(f"la version {version} existe déjà dans {dist} : augmentez APP_VERSION dans src/core/paths.py, "
+                         "ou relancez avec --replace pour refaire celle-ci")
+    if replace and is_running(target):
+        raise SystemExit(f"SnapBox {version} est ouvert : fermez-le avant de le remplacer")
+
+
+def publish(new: Path, dist: Path, version: str, replace: bool = False) -> Path:
+    """Met la version fabriquée dans ``dist/SnapBox-<version>`` et y copie les données de la version utilisée en dernier."""
+    target = version_dir(dist, version)
+    if target.exists():
+        if not replace:
+            raise SystemExit(f"{target} existe déjà")
+        if not install(new, target):
+            raise SystemExit(f"SnapBox {version} est ouvert : la nouvelle fabrication est prête dans {new}")
+        log(f"programme de {target} remplacé ; fichiers de l'utilisateur inchangés")
+        return target
+    source = find_user_data(dist)
+    if source is not None:
+        log(f"données reprises de {source} : {', '.join(carry_user_data(source, new))}")
+    new.rename(target)  # en dernier : le dossier apparaît complet, ou pas du tout
+    return target
 
 
 # ---------------------------------------------------------------------------------------------- étapes
@@ -262,14 +326,16 @@ def _selftest_once(software_gl: bool) -> tuple[int, str]:
     return code, text
 
 
-def make_zip() -> None:
-    if ZIP_PATH.exists():
-        ZIP_PATH.unlink()
-    with zipfile.ZipFile(ZIP_PATH, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
-        for f in sorted(APP_DIR.rglob("*")):
+def make_zip(app_dir: Path, path: Path) -> None:
+    """Archive vierge (faite avant la reprise des données), contenue dans un dossier au nom de la version."""
+    folder = path.name.removesuffix("-win64-portable.zip")
+    part = path.with_name(path.name + ".tmp")
+    with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for f in sorted(app_dir.rglob("*")):
             if f.is_file():
-                z.write(f, Path("SnapBox") / f.relative_to(APP_DIR))
-    log(f"archive : {ZIP_PATH} ({ZIP_PATH.stat().st_size / 1e6:.1f} Mo)")
+                z.write(f, Path(folder) / f.relative_to(app_dir))
+    os.replace(part, path)
+    log(f"archive : {path} ({path.stat().st_size / 1e6:.1f} Mo)")
 
 
 def main() -> int:
@@ -280,10 +346,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--skip-selftest", action="store_true")
     ap.add_argument("--software-gl", action="store_true")
-    ap.add_argument("--install-only", action="store_true")
+    ap.add_argument("--replace", action="store_true")
     args = ap.parse_args()
-    if args.install_only:
-        return put_in_place()
+    from src.core.paths import APP_VERSION
+
+    check_version(DIST, APP_VERSION, args.replace)
     t0 = time.perf_counter()
     BUILD.mkdir(exist_ok=True)
     make_icon(BUILD / "snapbox.ico")
@@ -292,10 +359,11 @@ def main() -> int:
     copy_resources()
     if not args.skip_selftest:
         selftest(args.software_gl)
-    make_zip()
     size = sum(f.stat().st_size for f in APP_DIR.rglob("*") if f.is_file())
-    log(f"version compilée : {size / 1e6:.0f} Mo — terminé en {time.perf_counter() - t0:.0f} s")
-    put_in_place()  # SnapBox ouvert n'est pas un échec : l'archive et la nouvelle version sont prêtes
+    make_zip(APP_DIR, zip_path(DIST, APP_VERSION))
+    target = publish(APP_DIR, DIST, APP_VERSION, args.replace)
+    shutil.rmtree(STAGE, ignore_errors=True)
+    log(f"SnapBox {APP_VERSION} : {target} ({size / 1e6:.0f} Mo) — terminé en {time.perf_counter() - t0:.0f} s")
     return 0
 
 

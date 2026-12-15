@@ -128,6 +128,36 @@ def test_standard_shapes_match_their_nominal_dimensions():
         SHAPES["fan40"].contours({"opening": 45.0})
 
 
+def test_panel_cutouts_of_the_catalogue():
+    def holes(key, values=None):
+        return [p2.as_circle(c) for c in SHAPES[key].contours(values)[1:]]
+
+    for key, dims, pitch in (("iec_c14", (27.5, 20.0), 40.0), ("iec_c20", (34.5, 26.5), 50.0)):
+        body = SHAPES[key].contours()[0]
+        assert size([body]) == pytest.approx(dims)
+        (a, b) = holes(key)
+        assert b[0] - a[0] == pytest.approx(pitch) and a[2] == pytest.approx(3.4), "passage M3"
+    glands = {k: size(s.contours()) for k, s in SHAPES.items() if k.startswith("gland_")}
+    assert [round(w, 1) for w, _h in glands.values()] == [12.8, 15.5, 18.9, 20.7, 22.8, 28.6, 12.5, 16.5, 20.5, 25.5, 32.5]
+    assert size(SHAPES["gland_m20"].contours({"flat": 19.0})) == pytest.approx((20.5, 19.0)), "méplat anti-rotation"
+    for key, d, total, width in (("button_16", 16.2, 17.9, 1.7), ("button_22", 22.5, 24.3, 3.2), ("button_30", 30.5, 33.0, 4.8)):
+        (c,) = SHAPES[key].contours()
+        x0, x1, y0, y1 = p2.bounds([c])
+        assert x1 - x0 == pytest.approx(d, abs=1e-6) and y1 - y0 == pytest.approx(total, abs=1e-6) and y0 == pytest.approx(-d / 2)
+        assert max(v[0] for v in c) - min(v[0] for v in c) == pytest.approx(width), "largeur de l'ergot"
+        assert abs(p2.area(c)) > math.pi * d * d / 4
+        assert len(SHAPES[key].contours({"key_width": 0.0})) == 1 and size(SHAPES[key].contours({"key_width": 0.0})) == pytest.approx((d, d))
+    for key, pitch in (("lcd_16x2", (75.0, 31.0)), ("lcd_20x4", (93.0, 55.0)), ("oled_096", (23.5, 23.8)), ("oled_130", (30.4, 28.5))):
+        pts = holes(key)
+        assert len(pts) == 4 and {(round(abs(h[0]), 3), round(abs(h[1]), 3)) for h in pts} == {(pitch[0] / 2, pitch[1] / 2)}
+    for key in ("xlr", "speakon"):
+        (a, b) = holes(key)
+        assert p2.as_circle(SHAPES[key].contours()[0])[2] == pytest.approx(24.0) and (b[0] - a[0], a[1] - b[1]) == pytest.approx((19.0, 24.0))
+    for key, values in (("button_22", {"key_total": 20.0}), ("lcd_16x2", {"width": 79.0, "height": 33.0}), ("xlr", {"pitch_h": 5.0, "pitch_v": 5.0})):
+        with pytest.raises(ValueError):
+            SHAPES[key].contours(values)
+
+
 # ---------------------------------------------------------------------- DXF
 DXF = """0
 SECTION

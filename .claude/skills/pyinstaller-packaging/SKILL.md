@@ -18,8 +18,11 @@ description: Contraintes d'architecture Python portable sous Windows pour SnapBo
    - Toute écriture dans la bibliothèque (`.scmp`) doit être atomique (écriture vers un fichier temporaire dans le même répertoire puis `os.replace`) afin de sécuriser le partage multi-utilisateurs sur réseau.
 
 3. **Configuration PyInstaller (`--onedir` -> `SnapBox.exe`)** :
-   - Maintiens un fichier `build/snapbox.spec` et un script `build/build_portable.py` produisant le dossier portable `dist/SnapBox/SnapBox.exe` (incluant la copie automatique de `assets/` et `lib/` dans `dist/SnapBox/` et la création de `SnapBox-win64-portable.zip`).
-   - `dist/SnapBox` est aussi le dossier de travail de l'utilisateur : compiler, tester et archiver dans `dist/nouveau`, puis `install()` remplace seulement le programme. SnapBox ouvert = rien n'est modifié, `--install-only` termine plus tard. Détecter l'application ouverte en ouvrant `SnapBox.exe` en écriture (`is_running`) : Windows laisse renommer un `.exe` lancé et un dossier de DLL chargées, un renommage réussi ne prouve donc rien. Couvert par `tests/test_build_portable.py`.
+   - Maintiens un fichier `build/snapbox.spec` et un script `build/build_portable.py` produisant **un dossier et une archive par version** : `dist/SnapBox-<APP_VERSION>/SnapBox.exe` et `dist/SnapBox-<APP_VERSION>-win64-portable.zip` (dossier racine du zip : `SnapBox-<APP_VERSION>`). Fabrication, auto-test et archive dans `dist/.fabrication`, puis renommage en une fois.
+   - Une version publiée n'est jamais réécrite : `check_version` arrête le build **avant** PyInstaller si le dossier ou le zip existe. `--replace` refait la version courante via `install()`, qui ne remplace que le programme (`_internal`, `SnapBox.exe`, `LISEZMOI.md`, `assets`).
+   - Les dossiers des versions servent au quotidien : `find_user_data` retient celle dont `settings.json`, `lib/` ou `autosave/` a été écrit en dernier (anciens `dist/SnapBox` et `dist/nouveau/SnapBox` compris), et `carry_user_data` **copie** ces données dans la nouvelle (la bibliothèque de l'utilisateur remplace les exemples). La source n'est jamais modifiée ; l'archive est faite avant la copie, donc vierge.
+   - SnapBox ouvert : ne jamais le fermer d'autorité. Détecter l'application ouverte en ouvrant `SnapBox.exe` en écriture (`is_running`) : Windows laisse renommer un `.exe` lancé et un dossier de DLL chargées, un renommage réussi ne prouve donc rien. Couvert par `tests/test_build_portable.py`.
+   - Processus de calcul : `SnapBox.exe --worker` relance le même exécutable (traité dans `src/main.py` avant tout import de Qt) ; vérifier après chaque build que l'auto-test passe par la fenêtre Export 2D, qui l'utilise. `multiprocessing.connection` vient de la bibliothèque standard, sans hook particulier.
    - Utilise `collect_dynamic_libs("OCP")` et `collect_submodules("vtkmodules")` dans `build/snapbox.spec` pour embarquer proprement les bibliothèques natives OpenCASCADE et VTK dans le dossier de distribution sans nécessiter d'installation ni de droits administrateur sur le poste cible.
    - Configure `console=False` pour l'application finale tout en redirigeant les exceptions non gérées vers un fichier `crash.log` à côté de `SnapBox.exe` pour faciliter le diagnostic terrain.
 
@@ -27,5 +30,6 @@ description: Contraintes d'architecture Python portable sous Windows pour SnapBo
    - Crée `.github/workflows/release.yml` déclenché sur tout push de tag `v*` (et `workflow_dispatch`) sur `windows-latest` :
      - Installe Python 3.11 et `requirements.txt`,
      - Exécute `pytest` pour valider le cœur CAO,
-     - Exécute `python build/build_portable.py` pour générer `dist/SnapBox/SnapBox.exe` et l'archive `SnapBox-win64-portable.zip`,
-     - Publie automatiquement la **GitHub Release** correspondante via `softprops/action-gh-release@v2` (ou `gh release create`) avec `SnapBox-win64-portable.zip` en pièce jointe.
+     - Exécute `python build/build_portable.py` pour générer `dist/SnapBox-<version>/SnapBox.exe` et l'archive `SnapBox-<version>-win64-portable.zip`,
+     - Vérifie que le tag (`v0.3.0`) correspond à `APP_VERSION` : sinon l'archive attendue est absente et la publication s'arrête,
+     - Publie automatiquement la **GitHub Release** correspondante via `softprops/action-gh-release@v2` (ou `gh release create`) avec l'archive de la version en pièce jointe.

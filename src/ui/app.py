@@ -137,6 +137,9 @@ def _shape_creator(win, plate: str, out: Path) -> str:
             raise RuntimeError(f"{key} : {m.creator.summary.text()}")
     m.creator._pick_standard("db9_front")
     m.creator.grab().save(str(out / "shape_creator.png"))
+    m.creator.tabs.setCurrentIndex(3)  # formes partagées : lecture du dossier de la bibliothèque, sans y écrire
+    m.creator.shared.reload()
+    m.creator.tabs.setCurrentIndex(2)
     m.creator.use.click()
     part = v.doc.assembly.part(plate)
     top = max((f for f in v.doc.provider.topology(part).face_infos() if f.kind == "plane"), key=lambda f: (round(f.normal[2], 6), f.area))
@@ -155,6 +158,19 @@ def _shape_creator(win, plate: str, out: Path) -> str:
     v.grab_image(out / "dimensions.png")
     win.ctl.select([])
     return op.describe()
+
+
+def _shared_shapes(out: Path) -> str:
+    """Forme ``.sshp`` écrite puis relue dans un dossier de travail : jamais dans la bibliothèque livrée avec l'exécutable."""
+    from ..core.library import Library
+    from ..core.shape_library import SharedShape
+    from ..core.standard_shapes import SHAPES
+
+    saved = Library(out).shapes.save(SharedShape.from_contours("Embase C14", SHAPES["iec_c14"].contours(), category="Alimentation"))
+    back = Library(out).shapes.get(saved.uuid)
+    if back is None or len(back.contours()) != 3:
+        raise RuntimeError("forme partagée non relue")
+    return f"{len(SHAPES)} formes normalisées, {back.name} relue"
 
 
 def _composed_step(win, lib, out: Path) -> str:
@@ -179,13 +195,24 @@ def _composed_step(win, lib, out: Path) -> str:
 
 
 def _export2d(win, out: Path) -> str:
+    """Plan et images calculés dans le processus séparé : c'est aussi la vérification de ``SnapBox.exe --worker``."""
     d = win.show_export2d(view="top")
     d.update_preview()
+    d.wait()
     d.grab().save(str(out / "export2d.png"))
     if d.save("svg", out / "export2d.svg") is None or d.save("dxf", out / "export2d.dxf") is None:
         raise RuntimeError(d.info.text())
+    size = d.size_label.text()
+    d.tabs.setCurrentIndex(1)
+    d.set_view("iso")
+    for style in range(d.style_box.count()):
+        d.style_box.setCurrentIndex(style)
+        d.wait()
+        d.save("png", out / f"image_{d.style_box.currentData()}.png")
+        d.wait()
+    d.grab().save(str(out / "export2d_image.png"))
     d.close()
-    return d.size_label.text()
+    return size
 
 
 def _selftest(app, win, ctl, out: Path) -> int:
@@ -264,6 +291,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
         step("déplacer / transformer", lambda: (ctl.select([fid]), win.viewport.set_tool("move"), win.viewport.apply_move((5.0, 0.0, 0.0), 2, 90.0)) and None)
         step("usinage visuel", lambda: _machine(win, plate))
         step("créateur de formes", lambda: _shape_creator(win, plate, out))
+        step("formes partagées .sshp", lambda: _shared_shapes(out))
         mass, _cog = doc.total_mass()
         lines.append(f"    masse totale : {mass:.1f} g")
         if rj:
@@ -300,7 +328,8 @@ def _selftest(app, win, ctl, out: Path) -> int:
             step("éditeur de composant", _editor)
         step("STEP composé", lambda: _composed_step(win, lib, out))
         missing = [f.name for f in (out / n for n in ("selftest.step", "selftest.svg", "selftest.dxf", "selftest.3mf", "selftest.stl",
-                                                     "selftest.glb", "selftest.csv", "selftest.sasm", "selftest.sasmz", "export2d.svg", "export2d.dxf"))
+                                                     "selftest.glb", "selftest.csv", "selftest.sasm", "selftest.sasmz", "export2d.svg", "export2d.dxf",
+                                                     "image_3d.png", "image_2d.png"))
                    if not f.exists() or f.stat().st_size == 0]
         if missing:
             raise RuntimeError(f"fichiers absents ou vides : {missing}")

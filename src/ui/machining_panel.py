@@ -35,6 +35,7 @@ from ..core.fasteners import SIZES
 from ..core.workshop import ANCHORS, EDGE_NAMES, EDGES, HOLE_MODES, NOTCHES, SHAPES
 from .icons import icon
 from .numeric import NumberSpin
+from .shape_list import SharedShapesView
 from .tool_hud import SHAPE_ICONS
 
 #: libellés courts des boutons : lisibles en entier dans un panneau étroit (libellé complet en infobulle)
@@ -237,9 +238,15 @@ class MachiningPanel(QWidget):
         v.addWidget(self.profile_label)
         self.creator_button = QPushButton("Créateur de formes…")
         self.creator_button.setIcon(icon("shape_editor"))
-        self.creator_button.setToolTip("Dessiner un contour, importer un DXF / SVG ou choisir une découpe normalisée (Sub-D, RJ45, USB, ventilateur…)")
+        self.creator_button.setToolTip("Dessiner un contour, importer un DXF / SVG ou choisir une découpe normalisée (connecteur, presse-étoupe, bouton, afficheur…)")
         self.creator_button.clicked.connect(lambda: self.mode.open_creator())
         v.addWidget(_shrinkable(self.creator_button))
+        self.shared = SharedShapesView(lambda: self.mode.ctl.library.shapes)
+        self.shared.setMinimumWidth(120)
+        self.shared.list.setFixedHeight(200)
+        self.shared.picked.connect(self.mode.use_shared)
+        self.mode.ctl.shapesChanged.connect(self.shared.follow)
+        v.addWidget(self.shared)
         self._sections.append((("profile",), w))
         self._size_layout.addWidget(w)
 
@@ -468,8 +475,10 @@ class MachiningPanel(QWidget):
                 names = [EDGE_NAMES[e].lower() for e, (axis, ref) in EDGES.items() if refs[axis] == ref]
                 for edge, (axis, ref) in EDGES.items():
                     self.edge_buttons[edge].setChecked(refs[axis] == ref)
-                self.origin_label.setText(f"Cotes depuis les arêtes {names[0]} et {names[1]} jusqu'au point : "
-                                          f"{'bord extérieur' if s.from_border else ANCHORS[anchor].lower()}.")
+                # une forme spécifique se pose par son point d'accroche, qui n'est pas toujours son milieu
+                hooked = spec.shape == "profile" and anchor == (0, 0) and max(abs(x0 + x1), abs(y0 + y1)) > 1e-3
+                point = "bord extérieur" if s.from_border else "point d'accroche de la forme" if hooked else ANCHORS[anchor].lower()
+                self.origin_label.setText(f"Cotes depuis les arêtes {names[0]} et {names[1]} jusqu'au point : {point}.")
                 self.pos_labels["x"].setText(f"X ({names[0]})")
                 self.pos_labels["y"].setText(f"Y ({names[1]})")
                 self._set(self.count, s.count)

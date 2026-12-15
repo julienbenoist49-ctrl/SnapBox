@@ -6,6 +6,7 @@ Tout événement Qt ou VTK entre par une méthode protégée (``crashlog.guarded
 from __future__ import annotations
 
 import math
+import time
 
 import vtkmodules.qt
 
@@ -33,7 +34,6 @@ from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget  # noqa:
 from vtkmodules.vtkRenderingAnnotation import vtkAxesActor  # noqa: E402
 from vtkmodules.vtkRenderingCore import (  # noqa: E402
     vtkActor,
-    vtkCellPicker,
     vtkLightKit,
     vtkPolyDataMapper,
     vtkRenderer,
@@ -55,12 +55,13 @@ from ..render.camera import (  # noqa: E402
     frame_depth,
     ray_plane,
     set_view,
+    view_segment,
     world_per_pixel,
     world_to_display,
 )
 from ..render import gl_support  # noqa: E402
 from ..render.scene import COLLISION_COLOR, DISPLAY_MODES, KEEPOUT_COLOR, SceneView, apply_background  # noqa: E402
-from ..render.vtk_utils import from_vtk_matrix, lines_polydata, text_hit  # noqa: E402
+from ..render.vtk_utils import lines_polydata, text_hit  # noqa: E402
 from .gizmo import AXES, Gizmo  # noqa: E402
 from .icons import icon  # noqa: E402
 from .machining_mode import MachiningMode  # noqa: E402
@@ -83,6 +84,10 @@ TOOL_HINTS = {
 TWO_CLICK_TOOLS = ("mate", "align_hole", "align_edge")
 #: outils où le Gizmo et les cotes aux bords restent manipulables
 GIZMO_TOOLS = ("select", "move")
+
+#: cadence maximale des images (60 par seconde) et délai d'inactivité avant l'image définitive, en ms
+FRAME_MS = 15
+SETTLE_MS = 180
 
 
 class _VtkWidget(QVTKRenderWindowInteractor):
@@ -128,8 +133,7 @@ class _VtkWidget(QVTKRenderWindowInteractor):
 
     @crashlog.guarded("Rendu 3D")
     def paintEvent(self, ev):
-        if not self.owner.closed:
-            super().paintEvent(ev)
+        self.owner.request_render(moving=self.owner.refining)  # étiquette déplacée, menu fermé : regroupé avec l'image suivante
 
     @crashlog.guarded("Redimensionnement de la vue 3D")
     def resizeEvent(self, ev):
@@ -220,9 +224,6 @@ class Viewport(QWidget):
         apply_background(self.renderer, disp.background)
 
         self.gizmo = Gizmo(self.overlay)
-        self.picker = vtkCellPicker()
-        self.picker.SetTolerance(0.0008)
-        self.picker.PickFromListOn()
 
         # marqueur de connecteur
         self.marker = vtkActor()
@@ -280,6 +281,12 @@ class Viewport(QWidget):
         self._hover_timer.setSingleShot(True)
         self._hover_timer.setInterval(25)
         self._hover_timer.timeout.connect(self._do_hover)
+        self._frame_timer = self._timer(0, self._frame)
+        self._settle_timer = self._timer(SETTLE_MS, self._settle)
+        self._detail_timer = self._timer(30, self._build_details)
+        self._frame_start = 0.0
+        self._still_wanted = False
+        self._drag_pos: tuple[float, float] | None = None  # position du pointeur à appliquer à la prochaine image
         self._build_hud()
         self._build_editors()
         self.machining = MachiningMode(self)
@@ -295,6 +302,13 @@ class Viewport(QWidget):
         self.ctl.selectionChanged.connect(self._on_selection)
         self.ctl.settingsChanged.connect(self.apply_settings)
         self._initialized = False
+
+    def _timer(self, ms: int, slot) -> QTimer:
+        t = QTimer(self)
+        t.setSingleShot(True)
+        t.setInterval(ms)
+        t.timeout.connect(slot)
+        return t
 
     # ================================================================ construction
     def _init_widgets(self) -> None:
@@ -386,10 +400,16 @@ class Viewport(QWidget):
         h.shapeChosen.connect(self._choose_shape)
         h.measureFrom.connect(lambda border: self.machining.measure_from(border))
         h.machiningApply.connect(lambda: self.machining.apply())
-        self.drag_label = QLabel(self)
-        self.drag_label.setAttribute(Qt.WA_NativeWindow)
-        self.drag_label.setStyleSheet("background:#1f2937;color:white;border-radius:4px;padding:3px 6px;font-weight:600;")
-        self.drag_label.hide()
+        # valeur du déplacement sous le pointeur : dessinée par VTK, un widget natif déplacé à chaque image coûte 4 ms
+        self.drag_text = vtkTextActor()
+        tp = self.drag_text.GetTextProperty()
+        tp.SetFontSize(int(14 * self._ratio()))
+        tp.SetBold(True)
+        tp.SetColor(1.0, 1.0, 1.0)
+        tp.SetBackgroundColor(0.12, 0.16, 0.22)
+        tp.SetBackgroundOpacity(0.92)
+        self.drag_text.SetVisibility(False)
+        self.overlay.AddActor2D(self.drag_text)
 
     def _build_editors(self) -> None:
         self.dim_edit = _DimEdit(self)
@@ -444,7 +464,7 @@ class Viewport(QWidget):
             self.hud.set_hint("Cliquez la pièce ou le groupe à déplacer")
         if tool == "drill":
             self._machine_selected_face()
-        self.render()
+        self.request_render()
 
     def exit_tool(self) -> None:
         """Flèche « Quitter » et Échap : retour à la sélection standard."""
@@ -470,15 +490,75 @@ class Viewport(QWidget):
             self.renwin.Render()
             gl_support.end_gl_init()
 
-    @crashlog.guarded("Rendu 3D")
+    @property
+    def refining(self) -> bool:
+        """Image intermédiaire à l'écran, définitive à venir."""
+        return self._ready and (self._in_gesture() or self._settle_timer.isActive())
+
+    def _in_gesture(self) -> bool:
+        return self.drag is not None or self.nav.engaged
+
+    def request_render(self, moving: bool = False) -> None:
+        """Redessine à la prochaine image (60 par seconde au plus) : dix changements d'affilée ne font qu'un rendu.
+
+        ``moving`` : image intermédiaire (navigation, glissement, survol) ; la finesse définitive revient à l'arrêt.
+        """
+        if self.closed or not self._ready:
+            return
+        self._still_wanted = self._still_wanted or not moving
+        if not self._frame_timer.isActive():
+            elapsed = (time.perf_counter() - self._frame_start) * 1000.0
+            self._frame_timer.start(max(0, int(FRAME_MS - elapsed)))
+
     def render(self) -> None:
+        """Redessine tout de suite, en pleine finesse."""
+        self._draw(False)
+
+    def flush_render(self) -> None:
+        """Dessine sans attendre l'image demandée, s'il y en a une : ce qui est testé au clic est ce qui est affiché."""
+        if self._frame_timer.isActive():
+            self._frame()
+
+    def _frame(self) -> None:
+        self._draw(self._in_gesture() or not self._still_wanted)
+
+    def _settle(self) -> None:
+        if self._in_gesture():
+            self._settle_timer.start()  # bouton encore enfoncé : rien de lourd avant le relâchement
+        else:
+            self.request_render()
+
+    @crashlog.guarded("Niveaux de détail")
+    def _build_details(self) -> None:
+        """Prépare les maillages allégés quand l'utilisateur ne fait rien, par tranches de quelques centièmes de seconde."""
         if self.closed:
             return
+        if self._in_gesture() or self._frame_timer.isActive():
+            self._detail_timer.start(60)
+        elif self.scene.build_details():
+            self._detail_timer.start(0)
+
+    @crashlog.guarded("Rendu 3D")
+    def _draw(self, moving: bool) -> None:
+        self._frame_timer.stop()
+        self._still_wanted = False
+        if self.closed:
+            return
+        self._frame_start = time.perf_counter()
+        self._apply_drag_pos()
         self._layout_overlays()
         self.gizmo.update_scale(self.renderer)
         self._update_dim_labels()
+        coarse = self.scene.prepare(moving)
         frame_depth(self.renderer, self.overlay)
+        start = time.perf_counter()
         self.renwin.Render()
+        if moving:
+            self.scene.frame_took((time.perf_counter() - start) * 1000.0)
+        if coarse:
+            self._settle_timer.start()
+        else:
+            self._settle_timer.stop()
 
     def _layout_overlays(self) -> None:
         w, h = self.renwin.GetSize()
@@ -496,7 +576,7 @@ class Viewport(QWidget):
         if self.drag is not None:
             self.drag = None
             self.gizmo.active = None
-            self.drag_label.hide()
+            self.drag_text.SetVisibility(False)
         self.press = None
         pending = self.mate_first or self.align_first or self.measure_first
         self._clear_first_click()
@@ -525,6 +605,7 @@ class Viewport(QWidget):
         if self.explode_factor > 0:
             self.scene.set_offsets(self.doc, explosion_offsets(self.doc, self.explode_factor))
         self._apply_section()
+        self._detail_timer.start()
         self._update_gizmo()
         self._update_dims()
         if self.hud_node and self._hud_rel() is None:
@@ -532,7 +613,7 @@ class Viewport(QWidget):
         if fit:
             self.fit()
         else:
-            self.render()
+            self.request_render()
 
     def _highlight_selection(self) -> None:
         """Pendant l'usinage, la pièce garde sa couleur : l'empreinte et ses cotes restent lisibles."""
@@ -566,7 +647,7 @@ class Viewport(QWidget):
             self.machining.peek(part_id, op_id)
             self._update_gizmo()
             self._update_dims()
-            self.render()
+            self.request_render()
 
     def _linked_component(self) -> str | None:
         """Une empreinte associative suit son composant : ce sont les cotes de celui-ci qui la positionnent."""
@@ -584,7 +665,7 @@ class Viewport(QWidget):
         known = body_id and part_id in asm.nodes
         self.scene.set_focus(part_id if known else None, self.doc.provider.body_faces(asm.part(part_id), body_id) if known else ())
         self._update_gizmo()
-        self.render()
+        self.request_render()
 
     @crashlog.guarded("Sélection")
     def _on_selection(self, ids: list) -> None:
@@ -601,15 +682,15 @@ class Viewport(QWidget):
             self.hud.set_hint(f"Bloc déplacé : {', '.join(names[:3])}{'…' if len(names) > 3 else ''} — {TOOL_HINTS['move']}" if names
                               else "Cliquez la pièce ou le groupe à déplacer")
             self.hud.place()
-        self.render()
+        self.request_render()
 
-    @crashlog.guarded("Synchronisation de la caméra")
     # ================================================================ caméra
+    @crashlog.guarded("Vue standard")
     def view(self, name: str) -> None:
         d, up, label, _k = STANDARD_VIEWS[name]
         set_view(self.renderer.GetActiveCamera(), d, up, self.scene.visible_bounds())
         self.ctl.status(f"Vue : {label}", 1500)
-        self.render()
+        self.request_render()
 
     def apply_cube_hit(self, hit) -> None:
         """Clic sur le ViewCube : face, arête, coin, flèche de rotation à 90° ou bouton « maison »."""
@@ -628,7 +709,7 @@ class Viewport(QWidget):
             cam.SetPosition(*tf.add(focal, tf.scale(d, distance)))
             cam.SetViewUp(*up)
             cam.OrthogonalizeViewUp()
-        self.render()
+        self.request_render()
 
     @crashlog.guarded("Cadrage de la vue")
     def fit(self, *_) -> None:
@@ -641,12 +722,12 @@ class Viewport(QWidget):
             if self.renderer.GetActiveCamera().GetDistance() < 1e-6:
                 d = STANDARD_VIEWS["iso"][0]
             set_view(cam, d, cam.GetViewUp(), b)
-        self.render()
+        self.request_render()
 
     def view_normal_to(self, normal_world: tf.Vec, xdir_world: tf.Vec, bounds=None) -> None:
         up = tf.cross(normal_world, xdir_world)
         set_view(self.renderer.GetActiveCamera(), normal_world, up, bounds or self.scene.visible_bounds())
-        self.render()
+        self.request_render()
 
     def camera_state(self) -> dict:
         cam = self.renderer.GetActiveCamera()
@@ -668,28 +749,8 @@ class Viewport(QWidget):
     # ================================================================ sélection 3D
     def pick(self, pos, ghosts: bool = False) -> dict | None:
         """Pièce et face sous le pointeur. Une pièce estompée (usinage) ne gêne pas le clic, sauf si ``ghosts``."""
-        x, y = self._display(pos)
-        self.picker.InitializePickList()
-        for pid, pa in self.scene.parts.items():
-            if pa.surface.GetVisibility() and (ghosts or pid not in self.scene.ghosted):
-                self.picker.AddPickList(pa.surface)
-        if not self.picker.Pick(x, y, 0.0, self.renderer):
-            return None
-        actor = self.picker.GetActor()
-        pid = self.scene.part_of_actor(actor)
-        if pid is None or pid not in self.doc.assembly.nodes:
-            return None
-        ds = self.picker.GetDataSet()
-        cell = self.picker.GetCellId()
-        face = -1
-        if ds is not None and cell >= 0:
-            arr = ds.GetCellData().GetArray("face_id")
-            if arr is not None:
-                face = int(arr.GetValue(cell))
-        world = tuple(self.picker.GetPickPosition())
-        m = from_vtk_matrix(actor.GetUserMatrix()) if actor.GetUserMatrix() is not None else tf.identity()
-        local = tf.apply_point(tf.inverse(m), world)
-        return {"part_id": pid, "face": face, "world": world, "local": local, "matrix": m}
+        hit = self.scene.pick(*view_segment(self.renderer, *self._display(pos)), ghosts)
+        return hit if hit is not None and hit["part_id"] in self.doc.assembly.nodes else None
 
     def _face_info(self, hit):
         """Description de la face touchée ; ``None`` sur le vide ou si la géométrie a changé entre-temps."""
@@ -752,6 +813,7 @@ class Viewport(QWidget):
         if cube is not None:
             self.press["cube"] = cube
             return
+        self.flush_render()
         if self.machining.shown is not None:  # cotes et arêtes de l'usinage : au-dessus de tout le reste
             edge = self.machining.label_at(x, y)
             reference = None if edge is not None else self.machining.edge_at(x, y)
@@ -780,11 +842,12 @@ class Viewport(QWidget):
         if buttons == Qt.NoButton and (self.drag is not None or self.press is not None or self.nav.engaged):
             self._release_lost()  # bouton relâché hors de la fenêtre (menu, boîte de dialogue)
         if self.drag is not None:
-            self._update_drag(*self._display(pos))
+            self._drag_pos = self._display(pos)  # appliqué une seule fois par image, quelle que soit la souris
+            self.request_render(moving=True)
             return
         if self.nav.engaged:
             if self.nav.move(buttons, pos):
-                self.render()
+                self.request_render(moving=True)
             return
         if self.press is not None:
             self.press["moved"] = self.press["moved"] or is_drag(self.press["pos"], pos)
@@ -813,6 +876,7 @@ class Viewport(QWidget):
             if result is None:
                 self.press = None
                 return
+            self.request_render(moving=True)  # programme l'image définitive dès que la main se pose
             if result == "gesture" or press is None:  # orbite ou panoramique : jamais de clic ni de menu
                 self.press = None
                 return
@@ -849,6 +913,7 @@ class Viewport(QWidget):
         if press.get("reference") is not None:
             self.machining.choose_edge(press["reference"])
             return
+        self.flush_render()
         hit = self.pick(pos)
         if self.tool == "mate":
             self._mate_click(hit)
@@ -867,9 +932,22 @@ class Viewport(QWidget):
                     self.ctl.select([])
                 return
             detail = self._op_selected is not None or self.scene.focus is not None
-            self.ctl.select([self._target(hit["part_id"])], add=add, again=detail and not add)
+            target = self._target(hit["part_id"])
+            body = self._body_at(hit, target) if not add and not detail else None
+            if body is not None:
+                self.ctl.bodySelected.emit(target, body.id)
+            else:
+                self.ctl.select([target], add=add, again=detail and not add)
             if hit["face"] >= 0:
                 self._pick_face(hit["part_id"], hit["face"])
+
+    def _body_at(self, hit: dict, target: str):
+        """Deuxième clic sur une pièce composée déjà sélectionnée : la sous-pièce sous le pointeur (un troisième clic
+        revient à la pièce entière). ``None`` pour une pièce simple, un groupe ou un composant figé en bloc."""
+        if self.ctl.selection != [target] or target != hit["part_id"] or hit["subpart"] < 0:
+            return None
+        part = self.doc.assembly.part(target)
+        return None if part.block else self.doc.provider.body_of_face(part, hit["face"])
 
     def _pick_face(self, part_id: str, face: int) -> None:
         self.last_face = (part_id, face)
@@ -923,7 +1001,7 @@ class Viewport(QWidget):
             self.marker.SetVisibility(False)
             changed = True
         if changed:
-            self.render()
+            self.request_render()
 
     def on_wheel(self, ev) -> None:
         steps = ev.angleDelta().y() / 120.0
@@ -931,7 +1009,7 @@ class Viewport(QWidget):
             steps = -steps
         x, y = self._display(ev.position())
         self.nav.zoom_at(x, y, 1.18 ** steps)
-        self.render()
+        self.request_render(moving=True)
 
     def _hover_machining(self, x: float, y: float) -> bool:
         """Cotes et arêtes de référence cliquables : main sous le pointeur, arête mise en évidence. Vrai si l'une est visée."""
@@ -949,7 +1027,7 @@ class Viewport(QWidget):
             self.vtk.setToolTip("Cliquez pour saisir la cote (mm)" if label is not None
                                 else f"Mesurer depuis l'arête : {EDGE_NAMES[edge].lower()}")
         elif changed:
-            self.render()
+            self.request_render()
         return over
 
     @crashlog.guarded("Survol de la vue 3D")
@@ -964,18 +1042,18 @@ class Viewport(QWidget):
         if cube is not None:
             changed |= self.scene.set_hover(None)
             if changed:
-                self.render()
+                self.request_render()
             return
         if self._hover_machining(x, y):
             changed |= self.scene.set_hover(None)
-            self.render()
+            self.request_render()
             return
         if self.tool == "drill" and self.machining.active:
             changed |= self.scene.set_hover(None)
             if not self.machining.session.placed and self.machining.follow(x, y, free=bool(self._mods() & Qt.AltModifier)):
                 return  # l'aperçu vient d'être redessiné
             if changed:
-                self.render()
+                self.request_render()
             return
         if self.gizmo.visible:
             changed |= self.gizmo.set_hover(self.gizmo.hit(self.overlay, x, y))
@@ -990,7 +1068,7 @@ class Viewport(QWidget):
             self._update_marker(hit)
             changed = True
         if changed:
-            self.render()
+            self.request_render(moving=True)
 
     # ================================================================ glisser-déposer depuis la bibliothèque
     def on_drop(self, uid: str, pos) -> None:
@@ -1095,7 +1173,7 @@ class Viewport(QWidget):
             self.first_marker.SetVisibility(True)
             self.hud.reset_options()
             self.hud.present(self.tool, f"Pièce mobile : {asm.node(node_id).name} ({ref.label.lower()}). Cliquez maintenant la référence", options=False)
-            self.render()
+            self.request_render()
             return
         node_id = self.align_first["node"]
         if part_id == node_id or part_id in asm.descendants(node_id):
@@ -1109,7 +1187,7 @@ class Viewport(QWidget):
         changed = self.ctl.run(cmd)
         if not changed and self.doc.stack.last_command is not cmd:
             self.hud.present(tool, f"Déjà aligné, ou alignement impossible. {TOOL_HINTS[tool]}", options=False)
-            self.render()
+            self.request_render()
             return
         self._alignment_done(cmd, tool)
 
@@ -1118,7 +1196,7 @@ class Viewport(QWidget):
         name = self.doc.assembly.node(cmd.moving_id).name
         note = " (la pièce a été redressée)" if getattr(cmd, "rotated", False) else ""
         self.hud.present(tool, f"{name} aligné{note}. Ajustez ci-dessus, ou cliquez une autre pièce à aligner")
-        self.render()
+        self.request_render()
 
     def _replay_alignment(self) -> None:
         """Option changée dans la mini-barre : l'alignement est rejoué depuis la position d'origine."""
@@ -1331,7 +1409,7 @@ class Viewport(QWidget):
         self.measure_first = None
         self.hud.present("measure", TOOL_HINTS["measure"], options=False)
         self.measureDone.emit(lines)
-        self.render()
+        self.request_render()
 
     # ================================================================ Gizmo
     def _selection_center(self):
@@ -1377,6 +1455,10 @@ class Viewport(QWidget):
             self.drag["p0"] = p0
         self.gizmo.active = handle
         self.gizmo.set_hover(handle)
+        self._drag_pos = None
+        for it in self.dim_items:  # les cotes seraient fausses pendant le mouvement : elles reviennent au relâchement
+            it["actor"].SetVisibility(False)
+        self.dim_actor.SetVisibility(False)
 
     def _snap(self, value: float, rotate: bool) -> float:
         mods = self._mods()
@@ -1393,6 +1475,11 @@ class Viewport(QWidget):
         from PySide6.QtWidgets import QApplication
 
         return QApplication.keyboardModifiers()
+
+    def _apply_drag_pos(self) -> None:
+        pos, self._drag_pos = self._drag_pos, None
+        if pos is not None and self.drag is not None:
+            self._update_drag(*pos)
 
     def _update_drag(self, x: float, y: float) -> None:
         dr = self.drag
@@ -1436,19 +1523,19 @@ class Viewport(QWidget):
         kind = dr["handle"][0]
         if kind != "ring":
             self.gizmo.center = tf.apply_point(delta, dr["center"])
-        self.drag_label.setText(text + "   (saisie clavier : valeur + Entrée)")
-        self.drag_label.adjustSize()
-        qp = self._qt_point((x, y))
-        self.drag_label.move(qp.x() + 18, qp.y() + 18)
-        self.drag_label.show()
-        self.drag_label.raise_()
-        self.render()
+        self.drag_text.SetInput(f" {text}   (ou tapez la valeur, puis Entrée) ")
+        left = x > 0.55 * self.renwin.GetSize()[0]  # pointeur à droite de la vue : l'étiquette passe de l'autre côté
+        tp = self.drag_text.GetTextProperty()
+        tp.SetJustificationToRight() if left else tp.SetJustificationToLeft()
+        self.drag_text.SetPosition(x - 18 if left else x + 18, max(4.0, y - 34))
+        self.drag_text.SetVisibility(True)
 
     def _finish_drag(self, cancel: bool = False) -> None:
+        self._apply_drag_pos()  # dernier mouvement reçu avant le relâchement
         dr = self.drag
         self.drag = None
         self.gizmo.active = None
-        self.drag_label.hide()
+        self.drag_text.SetVisibility(False)
         if dr is None:
             return
         if not cancel and not tf.is_close(dr["delta"], tf.identity()):
@@ -1459,7 +1546,8 @@ class Viewport(QWidget):
             if self.explode_factor > 0:
                 self.scene.set_offsets(self.doc, explosion_offsets(self.doc, self.explode_factor))
             self._update_gizmo()
-            self.render()
+            self._update_dims()
+            self.request_render()
 
     def _apply_typed(self) -> None:
         dr = self.drag
@@ -1640,8 +1728,9 @@ class Viewport(QWidget):
                 self.drag["typed"] += text
             if self.drag is not None:
                 t = self.drag["typed"]
-                self.drag_label.setText(f"Valeur : {t or '…'}   (Entrée pour appliquer, Échap pour annuler)")
-                self.drag_label.adjustSize()
+                self.drag_text.SetInput(f" Valeur : {t or '...'}   (Entrée : appliquer, Échap : annuler) ")
+                self.drag_text.SetVisibility(True)
+                self.request_render(moving=True)
             return
         views = {Qt.Key_1: "front", Qt.Key_2: "back", Qt.Key_3: "left", Qt.Key_4: "right", Qt.Key_5: "top",
                  Qt.Key_6: "bottom", Qt.Key_0: "iso"}
@@ -1679,17 +1768,17 @@ class Viewport(QWidget):
             self.mode_combo.setCurrentIndex(i)
             self.mode_combo.blockSignals(False)
         self.ctl.settings.display.display_mode = mode
-        self.render()
+        self.request_render()
 
     def _toggle_keepout(self, on: bool) -> None:
         self.scene.set_keepout_visible(self.doc, on)
-        self.render()
+        self.request_render()
 
     @crashlog.guarded("Plan de coupe")
     def _update_section(self, *_):
         if not self.closed:
             self._apply_section()
-            self.render()
+            self.request_render()
 
     def _apply_section(self) -> None:
         on = self.section_check.isChecked()
@@ -1712,7 +1801,7 @@ class Viewport(QWidget):
     def _update_explode(self, value: int) -> None:
         self.explode_factor = value / 100.0
         self.scene.set_offsets(self.doc, explosion_offsets(self.doc, self.explode_factor))
-        self.render()
+        self.request_render()
 
     def set_collision_tints(self, collisions) -> None:
         tints = {}
@@ -1724,7 +1813,7 @@ class Viewport(QWidget):
             if c.kind == "solid":
                 tints[c.a] = color
         self.scene.set_tints(tints)
-        self.render()
+        self.request_render()
 
     def grab_image(self, path) -> None:
         """Capture du rendu courant (vérifications automatiques, --selftest)."""
@@ -1745,7 +1834,8 @@ class Viewport(QWidget):
         """Arrêt du rendu : plus aucun appel VTK n'est accepté une fois le contexte OpenGL libéré."""
         if self.closed:
             return
-        self._hover_timer.stop()
+        for t in (self._hover_timer, self._frame_timer, self._settle_timer, self._detail_timer):
+            t.stop()
         self.closed = True
         try:
             self.axes_widget.SetEnabled(0)

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from ..core import bodies as bd
 from ..core import commands as C
 from ..core import crashlog
 from ..core import geometry as geo
@@ -13,9 +14,11 @@ from ..core import transform as tf
 from ..core.assembly import Group, Part
 from ..core.document import Document
 from ..core.library import Library
-from ..core.paths import get_app_root, get_cache_dir
+from ..core.meshing import MeshStore
+from ..core.paths import APP_VERSION, get_app_root, get_cache_dir
 from ..core.project import SASM_EXT, SASMZ_EXT, load_sasm, open_sasmz, pack_and_go, save_sasm
 from ..core.settings import Settings, save_settings
+from ..core.worker import Worker
 
 
 class Controller(QObject):
@@ -25,6 +28,7 @@ class Controller(QObject):
     opSelected = Signal(str, str)         # part_id, op_id
     bodySelected = Signal(str, str)       # part_id, sous-corps d'un composant composé
     libraryChanged = Signal(set)
+    shapesChanged = Signal()              # formes de découpe partagées (.sshp)
     settingsChanged = Signal()
     statusMessage = Signal(str, int)
     errorRaised = Signal(str, str)        # titre, message (boîte : fichiers, réseau)
@@ -36,9 +40,12 @@ class Controller(QObject):
         super().__init__()
         self.settings = settings
         self.library = library
-        self.document = Document(library, settings)
+        self.document = Document(library, settings, MeshStore(get_cache_dir() / "meshes"))
         self.document.listeners.append(self._on_document_event)
         self.selection: list[str] = []
+        self.worker = Worker()  # processus de calcul des exports, démarré à la première demande
+        self._body: tuple[str, str] | None = None
+        self.bodySelected.connect(lambda pid, bid: setattr(self, "_body", (pid, bid) if bid else None))
         self.autosave_timer = QTimer(self)
         self.autosave_timer.timeout.connect(self.autosave)
         self.configure_autosave()
@@ -58,7 +65,7 @@ class Controller(QObject):
     def window_title(self) -> str:
         name = self.document.path.name if self.document.path else self.document.assembly.name
         star = " *" if self.document.modified else ""
-        return f"{name}{star} — SnapBox"
+        return f"{name}{star} — SnapBox {APP_VERSION}"  # plusieurs versions peuvent être ouvertes côte à côte
 
     def status(self, text: str, ms: int = 4000) -> None:
         self.statusMessage.emit(text, ms)
@@ -126,6 +133,7 @@ class Controller(QObject):
         if ids == self.selection and not again:
             return
         self.selection = ids
+        self._body = None  # la vue ou l'arbre la redonnent juste après s'il y a lieu
         self.selectionChanged.emit(list(ids))
 
     def selected_parts(self) -> list[Part]:
@@ -139,6 +147,13 @@ class Controller(QObject):
                     seen.add(p.id)
                     out.append(p)
         return out
+
+    def current_body(self) -> tuple[str, str] | None:
+        """Sous-pièce désignée dans la vue ou l'arborescence : ``(pièce, sous-corps)``."""
+        if self._body is None or self.selection != [self._body[0]] or self._body[0] not in self.document.assembly.nodes:
+            return None
+        known = self.document.provider.bodies(self.document.assembly.part(self._body[0]))
+        return self._body if bd.leaves(known, self._body[1]) else None
 
     def primary(self) -> str | None:
         return self.selection[0] if self.selection else None
@@ -203,11 +218,13 @@ class Controller(QObject):
     # ---------------------------------------------------------------- bibliothèque
     def refresh_library(self) -> set[str]:
         changed = self.library.refresh()
+        self.library.shapes.refresh()
         if changed:
             self.document.provider.invalidate_components(changed)
             self.document.solve()
             self.document.notify("changed", None)
         self.libraryChanged.emit(changed)
+        self.shapesChanged.emit()
         n = len(self.library)
         self.status(f"Bibliothèque actualisée : {n} composant(s), {len(changed)} modifié(s)")
         return changed
@@ -220,6 +237,7 @@ class Controller(QObject):
         self.document.solve()
         self.document.notify("changed", None)
         self.libraryChanged.emit(set())
+        self.shapesChanged.emit()
 
     # ---------------------------------------------------------------- fichiers
     def new_project(self) -> None:

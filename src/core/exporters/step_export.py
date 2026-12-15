@@ -82,6 +82,9 @@ class _PartLabels:
         shape = prov.shape(part)
         if matrix is not None:
             shape = geo.transformed_copy(shape, matrix)
+        if not shape.Location().IsIdentity():
+            # XCAF prendrait une forme déjà placée pour une instance, et ses couleurs seraient perdues à l'écriture
+            shape = geo.make_compound([shape])
         lab = self.shape_tool.AddShape(shape, False)
         _set_name(lab, info.name or part.name)
         self.color_tool.SetColor(lab, _qcolor(body), XCAFDoc_ColorType.XCAFDoc_ColorSurf)

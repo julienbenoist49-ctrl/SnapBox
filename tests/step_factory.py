@@ -45,3 +45,46 @@ def write_nested_step(path) -> Path:
     writer.Transfer(doc)
     assert writer.Write(str(path)) == IFSelect_RetDone
     return Path(path)
+
+
+def write_rack_step(path, modules: int = 10) -> Path:
+    """Composant « lourd » : un châssis percé de 60 trous et ``modules`` modules, de trois solides colorés chacun."""
+    doc = TDocStd_Document(TCollection_ExtendedString("XmlOcaf"))
+    shapes, colors = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main()), XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
+
+    def solid(shape, name, rgb):
+        label = shapes.AddShape(shape, False)
+        TDataStd_Name.Set_s(label, TCollection_ExtendedString(name))
+        colors.SetColor(label, Quantity_Color(*rgb, Quantity_TOC_sRGB), XCAFDoc_ColorSurf)
+        return label
+
+    width = 20.0 * modules
+    holes = [geo.cylinder(1.5, 10.0, (6.0 + i * (width - 12.0) / 29.0, y, -4.0)) for i in range(30) for y in (4.0, 56.0)]
+    frame = solid(geo.safe_cut(geo.box(width, 60.0, 2.0), holes), "Châssis", (0.7, 0.7, 0.72))
+    board = solid(geo.box(16.0, 44.0, 1.6), "Circuit", (0.1, 0.45, 0.2))
+    body = solid(geo.safe_cut(geo.box(12.0, 20.0, 14.0), [geo.cylinder(3.0, 30.0, (6.0, 10.0, -5.0))]), "Bornier", (0.1, 0.1, 0.1))
+    knob = solid(geo.cylinder(3.5, 9.0), "Bouton", RED)
+    top = shapes.NewShape()
+    TDataStd_Name.Set_s(top, TCollection_ExtendedString("Rack"))
+    shapes.AddComponent(top, frame, TopLoc_Location())
+    for i in range(modules):
+        for label, x, y, z in ((board, 2.0, 8.0, 5.0), (body, 4.0, 12.0, 7.0), (knob, 10.0, 42.0, 7.0)):
+            shapes.AddComponent(top, label, tf.to_location(tf.translation(20.0 * i + x, y, z)))
+    shapes.UpdateAssemblies()
+    writer = STEPCAFControl_Writer()
+    writer.SetColorMode(True)
+    writer.SetNameMode(True)
+    writer.Transfer(doc)
+    assert writer.Write(str(path)) == IFSelect_RetDone
+    return Path(path)
+
+
+def import_into(library, path):
+    """Importe un STEP, le compile dans la bibliothèque et retourne sa définition."""
+    from src.core.component import ComponentDefinition
+    from src.core.step_io import import_cad
+
+    res = import_cad(path)
+    d = ComponentDefinition(name=res.name, face_colors=dict(res.face_colors), bodies=list(res.bodies))
+    library.save(d, res.shape)
+    return d

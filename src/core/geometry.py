@@ -5,7 +5,7 @@ import math
 import os
 import tempfile
 from dataclasses import dataclass, field
-from typing import Iterable, Sequence
+from typing import Callable, Iterable, Sequence
 
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
@@ -21,8 +21,7 @@ from OCP.BRepBuilderAPI import (
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet, BRepFilletAPI_MakeFillet2d
 from OCP.BRepGProp import BRepGProp
-from OCP.BRepLib import BRepLib, BRepLib_ToolTriangulatedShape
-from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.BRepLib import BRepLib
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffset
 from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeBox,
@@ -34,7 +33,6 @@ from OCP.BRepPrimAPI import (
 from OCP.BRepTools import BRepTools
 from OCP.Bnd import Bnd_Box
 from OCP.GC import GC_MakeArcOfCircle
-from OCP.GCPnts import GCPnts_TangentialDeflection
 from OCP.GeomAbs import (
     GeomAbs_Circle,
     GeomAbs_Cone,
@@ -45,13 +43,14 @@ from OCP.GeomAbs import (
     GeomAbs_Sphere,
 )
 from OCP.GProp import GProp_GProps
-from OCP.ShapeFix import ShapeFix_Face, ShapeFix_Shape
+from OCP.ShapeFix import ShapeFix_Shape
 from OCP.TopLoc import TopLoc_Location
-from OCP.TopoDS import TopoDS_Compound, TopoDS_Shape
+from OCP.TopoDS import TopoDS_Compound, TopoDS_Iterator, TopoDS_Shape
 from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt, gp_Vec
 
 from . import crashlog
 from . import transform as tf
+from .meshing import MeshData, discretize_edge, ensure_mesh, face_triangulation, tessellate  # noqa: F401
 from .occ import indexed_map, is_reversed, iter_shapes, make_list, unique_shapes
 
 Vec = tf.Vec
@@ -317,6 +316,89 @@ def cut_with_history(base: TopoDS_Shape, tools: Sequence[TopoDS_Shape]) -> tuple
     return result, fmap
 
 
+@dataclass
+class CutResult:
+    """Pièce usinée : faces du résultat -> faces d'origine, et ce qui n'a pas changé (repris par le maillage)."""
+
+    shape: TopoDS_Shape
+    face_map: dict[int, int]
+    kept: dict[int, int]  # faces des corps intacts
+    fresh: list[TopoDS_Shape]  # corps réellement recalculés
+    replaced: list[TopoDS_Shape] = field(default_factory=list)  # les mêmes corps avant usinage
+
+
+def _is_group(shape: TopoDS_Shape) -> bool:
+    return shape_type_name(shape) == "compound"
+
+
+def _bodies_of(shape: TopoDS_Shape) -> list[TopoDS_Shape]:
+    """Corps indépendants d'un composant composé (solides, coques, faces isolées), positions comprises."""
+    if not _is_group(shape):
+        return [shape]
+    out, it = [], TopoDS_Iterator(shape, True, True)
+    while it.More():
+        out += _bodies_of(it.Value())
+        it.Next()
+    return out
+
+
+def _rebuilt(shape: TopoDS_Shape, replacements: list) -> TopoDS_Shape:
+    """Même arborescence, chaque corps étant remplacé par le suivant de ``replacements`` (``None`` : inchangé)."""
+    if not _is_group(shape):
+        new = replacements.pop(0)
+        return shape if new is None else new
+    comp, builder = TopoDS_Compound(), BRep_Builder()
+    builder.MakeCompound(comp)
+    it = TopoDS_Iterator(shape, True, True)
+    while it.More():
+        builder.Add(comp, _rebuilt(it.Value(), replacements))
+        it.Next()
+    return comp
+
+
+def cut_bodies(base: TopoDS_Shape, tools: Sequence[TopoDS_Shape]) -> CutResult:
+    """Découpe limitée aux corps que les outils rencontrent.
+
+    Un coffret fournisseur compte des dizaines de solides ; un perçage n'en traverse qu'un ou deux. Les autres ne passent
+    ni par le booléen, ni par la vérification, ni par le maillage : leurs faces sont reprises telles quelles.
+    """
+    tools = [t for t in tools if t is not None and not t.IsNull()]
+    bodies = _bodies_of(base)
+    boxes = [bounds(t, False) for t in tools]
+    replacements, fresh, maps = [], [], []
+    for body in bodies:
+        b = bounds(body, False)
+        near = [t for t, box_ in zip(tools, boxes) if bounds_overlap(b, box_, 1e-3)]
+        if not near or count(body, "face") == 0:
+            replacements.append(None)
+            continue
+        shape, fmap = cut_with_history(body, near)
+        if fmap is None:
+            fmap = geometric_face_map(body, shape)
+        replacements.append(shape)
+        maps.append((body, shape, fmap))
+        if count(shape, "face"):
+            fresh.append(shape)
+    if not maps:
+        n = count(base, "face")
+        return CutResult(base, {i: i for i in range(n)}, {i: i for i in range(n)}, [])
+    intact = [b for b, r in zip(bodies, replacements) if r is None]
+    result = _rebuilt(base, replacements)
+    bmap, rmap = indexed_map(base, "face"), indexed_map(result, "face")
+    kept = {}
+    for body in intact:
+        for f in iter_shapes(body, "face"):
+            r = rmap.FindIndex(f)
+            if r > 0:
+                kept[r - 1] = bmap.FindIndex(f) - 1
+    face_map = dict(kept)
+    for body, shape, fmap in maps:
+        old, new = unique_shapes(body, "face"), unique_shapes(shape, "face")
+        for r, b in fmap.items():
+            face_map[rmap.FindIndex(new[r]) - 1] = bmap.FindIndex(old[b]) - 1
+    return CutResult(result, face_map, kept, fresh, [body for body, _shape, _fmap in maps])
+
+
 def geometric_face_map(base: TopoDS_Shape, result: TopoDS_Shape, tol: float = 1e-4) -> dict[int, int]:
     """Repli : associe les faces par support géométrique (plan ou cylindre identique)."""
     bt, rt = ShapeTopology(base), ShapeTopology(result)
@@ -575,6 +657,30 @@ def _sample_edge(edge, n: int = 12) -> list[Vec]:
     return [xyz(c.Value(f + (l - f) * i / n)) for i in range(n + 1)]
 
 
+class _LazyInfos(Sequence):
+    """Descriptions calculées à la première lecture de chacune : survoler une face n'en analyse pas 1 300 autres."""
+
+    def __init__(self, count_: int, compute: Callable[[int], object]):
+        self._items: list = [None] * count_
+        self._compute = compute
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def known(self, i: int):
+        """Description déjà calculée, sinon ``None``."""
+        return self._items[i]
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[k] for k in range(*i.indices(len(self)))]
+        item = self._items[i]
+        if item is None:
+            i %= len(self._items)
+            item = self._items[i] = self._compute(i)
+        return item
+
+
 class ShapeTopology:
     """Analyse topologique déterministe d'un solide (faces, arêtes, sommets indexés)."""
 
@@ -584,16 +690,11 @@ class ShapeTopology:
         self._edge_map = indexed_map(shape, "edge")
         self.edges = unique_shapes(shape, "edge")
         self.vertices = [xyz(BRep_Tool.Pnt_s(v)) for v in unique_shapes(shape, "vertex")]
-        self._face_infos: list[FaceInfo] | None = None
-        self._edge_infos: list[EdgeInfo] | None = None
+        self._face_infos = _LazyInfos(len(self.faces), lambda i: self._face_info(i, self.faces[i]))
+        self._edge_infos = _LazyInfos(len(self.edges), lambda i: self._edge_info(i, self.edges[i]))
 
     # -- arêtes
-    def edge_infos(self) -> list[EdgeInfo]:
-        if self._edge_infos is None:
-            infos = []
-            for i, e in enumerate(self.edges):
-                infos.append(self._edge_info(i, e))
-            self._edge_infos = infos
+    def edge_infos(self) -> Sequence[EdgeInfo]:
         return self._edge_infos
 
     def _edge_info(self, index: int, edge) -> EdgeInfo:
@@ -622,9 +723,7 @@ class ShapeTopology:
         return self._edge_map.FindIndex(edge) - 1
 
     # -- faces
-    def face_infos(self) -> list[FaceInfo]:
-        if self._face_infos is None:
-            self._face_infos = [self._face_info(i, f) for i, f in enumerate(self.faces)]
+    def face_infos(self) -> Sequence[FaceInfo]:
         return self._face_infos
 
     def face_info(self, index: int) -> FaceInfo:
@@ -716,8 +815,19 @@ class ShapeTopology:
         """Retrouve une face plane par sa géométrie (anti-TNP) : même normale, même plan."""
         n = tf.normalize(normal)
         best = None
-        for f in self.face_infos():
-            if f.kind != "plane" or tf.dot(f.normal, n) < 0.9999:
+        # le point d'origine du plan peut être loin de la face : marge pour l'écart d'angle admis (0,9999 ≈ 0,8°)
+        reach = tol + 0.015 * max(1.0, tf.norm(origin), diagonal(bounds(self.shape, False))) if self.faces else tol
+        for i, face in enumerate(self.faces):
+            surf = BRepAdaptor_Surface(face)
+            if surf.GetType() != GeomAbs_Plane:
+                continue
+            plane = surf.Plane()
+            if abs(tf.dot(xyz(plane.Axis().Direction()), n)) < 0.9999:
+                continue
+            if self._face_infos.known(i) is None and abs(tf.dot(tf.sub(xyz(plane.Location()), origin), n)) > reach:
+                continue  # plan parallèle mais éloigné : inutile de décrire la face
+            f = self._face_infos[i]
+            if tf.dot(f.normal, n) < 0.9999:
                 continue
             if abs(tf.dot(tf.sub(f.center, origin), n)) > tol:
                 continue
@@ -726,87 +836,17 @@ class ShapeTopology:
         return best
 
 
-# ------------------------------------------------------------------ maillage
-@dataclass
-class MeshData:
-    positions: list[float] = field(default_factory=list)
-    normals: list[float] = field(default_factory=list)
-    indices: list[int] = field(default_factory=list)
-    tri_faces: list[int] = field(default_factory=list)
-    edges: list[list[Vec]] = field(default_factory=list)
-    edge_ids: list[int] = field(default_factory=list)
-    face_count: int = 0
-    missing_faces: list[int] = field(default_factory=list)  # faces sans triangulation possible
-    loose_faces: set[int] = field(default_factory=set)  # faces hors de tout solide : orientation à confirmer
-
-    def flip_triangles(self, triangles: Iterable[int]) -> None:
-        """Retourne des triangles et les normales de leurs sommets."""
-        points: set[int] = set()
-        for t in triangles:
-            i = 3 * t
-            self.indices[i + 1], self.indices[i + 2] = self.indices[i + 2], self.indices[i + 1]
-            points.update(self.indices[i:i + 3])
-        for p in points:
-            for k in range(3 * p, 3 * p + 3):
-                self.normals[k] = -self.normals[k]
-
-    def without_faces(self, hidden: set[int], face_edges: Sequence[Iterable[int]]) -> "MeshData":
-        """Vue partielle sans les faces ``hidden`` ni leurs arêtes propres ; les sommets restent partagés."""
-        keep = [t for t, f in enumerate(self.tri_faces) if f not in hidden]
-        shown = {e for f, es in enumerate(face_edges) if f not in hidden for e in es}
-        owned = {e for es in face_edges for e in es}
-        edges = [(p, e) for p, e in zip(self.edges, self.edge_ids) if e in shown or e not in owned]
-        return MeshData(self.positions, self.normals, [i for t in keep for i in self.indices[3 * t:3 * t + 3]],
-                        [self.tri_faces[t] for t in keep], [p for p, _e in edges], [e for _p, e in edges], self.face_count,
-                        self.missing_faces, self.loose_faces)
-
-    @property
-    def n_points(self) -> int:
-        return len(self.positions) // 3
-
-    @property
-    def n_triangles(self) -> int:
-        return len(self.indices) // 3
-
-    def bounds(self) -> Bounds:
-        if not self.positions:
-            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-        xs, ys, zs = self.positions[0::3], self.positions[1::3], self.positions[2::3]
-        return (min(xs), min(ys), min(zs), max(xs), max(ys), max(zs))
-
-
-def ensure_mesh(shape: TopoDS_Shape, linear: float = 0.1, angular: float = 0.5) -> None:
-    BRepMesh_IncrementalMesh(shape, float(linear), False, float(angular), True)
-
-
-def _face_mesh(face, linear: float, angular: float):
-    """Triangulation d'une face et sa position. Une face que le maillage global a laissée vide est reprise seule, plus
-    finement, puis après réparation de ses contours."""
-    loc = TopLoc_Location()
-    tri = BRep_Tool.Triangulation_s(face, loc)
-    if tri is not None and tri.NbTriangles() > 0:
-        return tri, loc
-    try:
-        ensure_mesh(face, linear / 4.0, angular / 2.0)
-        tri = BRep_Tool.Triangulation_s(face, loc)
-        if tri is None or tri.NbTriangles() == 0:
-            fixer = ShapeFix_Face(face)
-            fixer.Perform()
-            fixed = fixer.Face()
-            ensure_mesh(fixed, linear, angular)
-            tri = BRep_Tool.Triangulation_s(fixed, loc)
-    except Exception as exc:
-        crashlog.log_exception("Maillage d'une face", exc, notify=False)
-        return None, loc
-    return (tri, loc) if tri is not None and tri.NbTriangles() > 0 else (None, loc)
-
-
+# ------------------------------------------------------------------ maillage (voir meshing.py)
 def unmeshable_faces(shape: TopoDS_Shape) -> list[int]:
     """Faces qu'aucune reprise ne permet de mailler (surface ou contour absents du fichier)."""
     diag = max(bounds_size(bounds(shape, False))) or 1.0
     linear = max(0.1, diag / 400.0)
     ensure_mesh(shape, linear, 0.5)
-    return [i for i, f in enumerate(unique_shapes(shape, "face")) if _face_mesh(f, linear, 0.5)[0] is None]
+    return [i for i, f in enumerate(unique_shapes(shape, "face")) if face_triangulation(f, linear, 0.5)[0] is None]
+
+
+def diagonal(b: Bounds) -> float:
+    return math.sqrt(sum(v * v for v in bounds_size(b)))
 
 
 def orient_solids(shape: TopoDS_Shape) -> int:
@@ -818,127 +858,6 @@ def orient_solids(shape: TopoDS_Shape) -> int:
         if props.Mass() < 0.0 and BRepLib.OrientClosedSolid_s(solid):
             fixed += 1
     return fixed
-
-
-def tessellate(shape: TopoDS_Shape, linear: float = 0.1, angular: float = 0.5, with_edges: bool = True) -> MeshData:
-    """Triangulation B-Rep -> tableaux à plat (sommets non partagés entre faces = arêtes vives).
-
-    Les normales viennent de la surface exacte, pas d'une moyenne des triangles : les faces d'un même cylindre ou d'un
-    congé se raccordent sans trait. Les triangles sont ensuite contrôlés solide par solide (voir :func:`_orient_mesh`).
-    """
-    ensure_mesh(shape, linear, angular)
-    mesh = MeshData()
-    faces = unique_shapes(shape, "face")
-    mesh.face_count = len(faces)
-    pos, nor, idx, tri_faces = mesh.positions, mesh.normals, mesh.indices, mesh.tri_faces
-    for fi, face in enumerate(faces):
-        tri, loc = _face_mesh(face, linear, angular)
-        if tri is None:
-            mesh.missing_faces.append(fi)
-            continue
-        trsf = None if loc.IsIdentity() else loc.Transformation()
-        base = len(pos) // 3
-        n_nodes = tri.NbNodes()
-        local_pts = []
-        for i in range(1, n_nodes + 1):
-            p = tri.Node(i)
-            if trsf is not None:
-                p = p.Transformed(trsf)
-            local_pts.append((p.X(), p.Y(), p.Z()))
-        exact = _surface_normals(face, tri, trsf)
-        acc = [[0.0, 0.0, 0.0] for _ in range(n_nodes)]
-        # une position en miroir inverse le sens des triangles, comme une face retournée
-        rev = is_reversed(face) != (trsf is not None and trsf.IsNegative())
-        for t in range(1, tri.NbTriangles() + 1):
-            a, b, c = tri.Triangle(t).Get()
-            if rev:
-                b, c = c, b
-            a -= 1
-            b -= 1
-            c -= 1
-            pa, pb, pc = local_pts[a], local_pts[b], local_pts[c]
-            n = tf.cross(tf.sub(pb, pa), tf.sub(pc, pa))
-            for k in (a, b, c):
-                acc[k][0] += n[0]
-                acc[k][1] += n[1]
-                acc[k][2] += n[2]
-            idx.extend((base + a, base + b, base + c))
-            tri_faces.append(fi)
-        for k, (p, n) in enumerate(zip(local_pts, acc)):
-            pos.extend(p)
-            e = exact[k] if exact is not None else None
-            if e is None:
-                nor.extend(tf.normalize(n))
-            else:  # même côté que les triangles, quelle que soit l'orientation de la face
-                s = 1.0 if e[0] * n[0] + e[1] * n[1] + e[2] * n[2] >= 0.0 else -1.0
-                nor.extend((s * e[0], s * e[1], s * e[2]))
-    _orient_mesh(shape, mesh)
-    if with_edges:
-        for ei, edge in enumerate(unique_shapes(shape, "edge")):
-            if BRep_Tool.Degenerated_s(edge):
-                continue
-            pts = discretize_edge(edge, linear, angular)
-            if len(pts) >= 2:
-                mesh.edges.append(pts)
-                mesh.edge_ids.append(ei)
-    return mesh
-
-
-def _surface_normals(face, tri, trsf) -> list[Vec | None] | None:
-    """Normales exactes aux nœuds de la triangulation ; ``None`` pour un plan ou si la surface ne les donne pas."""
-    try:
-        if BRepAdaptor_Surface(face).GetType() == GeomAbs_Plane:
-            return None  # la moyenne des triangles est déjà exacte
-        BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, tri)
-        if not tri.HasNormals():
-            return None
-        out: list[Vec | None] = []
-        for i in range(1, tri.NbNodes() + 1):
-            d = tri.Normal(i)
-            if trsf is not None:
-                d = d.Transformed(trsf)
-            n = (d.X(), d.Y(), d.Z())
-            out.append(n if all(math.isfinite(v) for v in n) else None)
-        return out
-    except Exception:
-        return None
-
-
-def _orient_mesh(shape: TopoDS_Shape, mesh: MeshData) -> None:
-    """Contrôle d'orientation : le maillage d'un solide fermé doit englober un volume positif, sinon il est retourné.
-
-    Les faces qui n'appartiennent à aucun solide (surfaces importées) n'ont pas de « dedans » : elles sont signalées dans
-    ``loose_faces`` et leur cohérence est rétablie au rendu par ``vtkPolyDataNormals``.
-    """
-    volumes = [0.0] * mesh.face_count
-    pos, idx = mesh.positions, mesh.indices
-    for t, f in enumerate(mesh.tri_faces):
-        a, b, c = (3 * i for i in idx[3 * t:3 * t + 3])
-        ax, ay, az, bx, by, bz, cx, cy, cz = *pos[a:a + 3], *pos[b:b + 3], *pos[c:c + 3]
-        volumes[f] += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
-    fmap = indexed_map(shape, "face")
-    owned: set[int] = set()
-    flip: set[int] = set()
-    for solid in unique_shapes(shape, "solid"):
-        faces = {fmap.FindIndex(f) - 1 for f in iter_shapes(solid, "face")}
-        if sum(volumes[f] for f in faces) < 0.0 and not faces & owned:
-            flip |= faces
-        owned |= faces
-    mesh.loose_faces = {f for f in range(mesh.face_count) if f not in owned}
-    if flip:
-        mesh.flip_triangles([t for t, f in enumerate(mesh.tri_faces) if f in flip])
-
-
-def discretize_edge(edge, linear: float = 0.1, angular: float = 0.5) -> list[Vec]:
-    curve = BRepAdaptor_Curve(edge)
-    if curve.GetType() == GeomAbs_Line:
-        return [xyz(curve.Value(curve.FirstParameter())), xyz(curve.Value(curve.LastParameter()))]
-    try:
-        disc = GCPnts_TangentialDeflection(curve, float(angular), float(linear), 2)
-        return [xyz(disc.Value(i)) for i in range(1, disc.NbPoints() + 1)]
-    except Exception:
-        f, l = curve.FirstParameter(), curve.LastParameter()
-        return [xyz(curve.Value(f + (l - f) * i / 24)) for i in range(25)]
 
 
 def line_intersections(shape: TopoDS_Shape, origin: Sequence[float], direction: Sequence[float]) -> list[float]:

@@ -50,7 +50,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: SnapBox-win64-portable
-          path: dist/SnapBox-win64-portable.zip
+          path: dist/SnapBox-*-win64-portable.zip
           if-no-files-found: error
 
       - name: Publier la release GitHub
@@ -59,9 +59,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = "${{ github.ref_name }}"
+          $zip = "dist/SnapBox-$($tag.TrimStart('v'))-win64-portable.zip"
+          if (-not (Test-Path $zip)) { throw "Le tag $tag ne correspond pas à APP_VERSION (src/core/paths.py) : $zip est absent" }
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag dist/SnapBox-win64-portable.zip --clobber
+            gh release upload $tag $zip --clobber
           } else {
-            gh release create $tag dist/SnapBox-win64-portable.zip --title "SnapBox $tag" --generate-notes
+            gh release create $tag $zip --title "SnapBox $tag" --generate-notes
           }

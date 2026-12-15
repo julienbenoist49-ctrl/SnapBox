@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .projection import Arc2D, Circle2D, Drawing, Line2D, Poly2D, Text2D
+from .drawing import Arc2D, Circle2D, Drawing, Line2D, Poly2D, Text2D
 
 LAYER_MAP = {
     "contours": "CONTOURS",

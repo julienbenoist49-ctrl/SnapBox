@@ -10,13 +10,14 @@ from OCP.TopoDS import TopoDS_Shape
 from . import bodies as bd
 from . import crashlog
 from . import geometry as geo
+from . import meshing
 from . import transform as tf
 from .assembly import Assembly, Group, Node, Part
 from .component import Anchor, CutoutProfile, KeepOutZone
 from .constraints import Extents, SupportRelation
 from .fasteners import HoleSpec, generate
 from .library import Library
-from .machining import apply_ops_with_history
+from .machining import machine
 from .materials import DEFAULT_COLOR, RGBA, material_or_default
 from .settings import Settings
 
@@ -50,28 +51,61 @@ class PartInfo:
         return self.face_colors.get(index, self.body_color)
 
 
-class GeometryProvider:
-    """Résout et met en cache la géométrie : B-Rep de base partagé, solides usinés, topologie, maillages."""
+@dataclass(frozen=True)
+class Look:
+    """Apparence d'une pièce, partagée par toutes les instances identiques : se compare par identité (``is``)."""
 
-    def __init__(self, library: Library | None = None):
+    body: RGBA
+    face_colors: dict[int, RGBA]
+    hidden: frozenset[int]
+    opaque: bool
+
+
+class _Recent(dict):
+    """Cache borné : au-delà de ``limit`` entrées, la moins récemment ajoutée est oubliée."""
+
+    def __init__(self, limit: int):
+        super().__init__()
+        self.limit = limit
+
+    def __setitem__(self, key, value) -> None:
+        super().pop(key, None)
+        super().__setitem__(key, value)
+        while len(self) > self.limit:
+            super().__delitem__(next(iter(self)))
+
+
+class GeometryProvider:
+    """Résout et met en cache la géométrie : B-Rep de base partagé, solides usinés, topologie, maillages.
+
+    Une pièce de bibliothèque non usinée s'affiche sans lire son B-Rep : maillage, encombrement et volume viennent du
+    ``.scmp``. Le B-Rep n'est chargé que pour mesurer, usiner, aimanter ou exporter.
+    """
+
+    def __init__(self, library: Library | None = None, store: meshing.MeshStore | None = None):
         self.library = library
+        self.store = store  # maillages calculés sur ce poste (fichiers importés, anciens composants)
         self.assembly: Assembly | None = None
         self._base: dict[str, TopoDS_Shape] = {}
-        self._machined: dict[str, tuple[TopoDS_Shape, list[str], dict[int, int]]] = {}
+        self._machined: dict[str, tuple[geo.CutResult, list[str]]] = _Recent(400)
         self._topology: dict[str, geo.ShapeTopology] = {}
         self._volume: dict[str, tuple[float, tf.Vec]] = {}
         self._bounds: dict[str, geo.Bounds] = {}
-        self._meshes: dict[tuple[str, float, float], geo.MeshData] = {}
+        self._meshes: dict[tuple[str, float, float], geo.MeshData] = _Recent(600)
+        self._looks: dict[tuple, Look] = _Recent(2000)
+        self._infos: dict[tuple, PartInfo] = _Recent(2000)
         self._extents: dict[tuple, Extents] = {}
         self._bodies: dict[str, list[bd.SubBody]] = {}  # arborescences déduites du B-Rep (composants sans hiérarchie)
 
     # ---------------------------------------------------------------- caches
     def invalidate(self, prefix: str | None = None) -> None:
         if prefix is None:
-            for c in (self._base, self._machined, self._topology, self._volume, self._bounds, self._extents, self._bodies):
+            for c in (self._base, self._machined, self._topology, self._volume, self._bounds, self._extents, self._bodies,
+                      self._meshes, self._looks, self._infos):
                 c.clear()
-            self._meshes.clear()
             return
+        self._looks.clear()
+        self._infos.clear()
         for cache in (self._base, self._machined, self._topology, self._volume, self._bounds, self._bodies):
             for k in [k for k in cache if k.startswith(prefix)]:
                 del cache[k]
@@ -111,39 +145,68 @@ class GeometryProvider:
         key = part.geom_key()
         hit = self._machined.get(key)
         if hit is not None:
-            return hit[0]
-        base = self.base_shape(part)
-        shape, errors, fmap = apply_ops_with_history(base, part.ops)
-        self._machined[key] = (shape, errors, fmap)
-        return shape
+            return hit[0].shape
+        result, errors = machine(self.base_shape(part), part.ops)
+        self._machined[key] = (result, errors)
+        return result.shape
+
+    @staticmethod
+    def is_machined(part: Part) -> bool:
+        return any(op.enabled for op in part.ops)
 
     def machining_errors(self, part: Part) -> list[str]:
+        if not self.is_machined(part):
+            return []
         self.shape(part)
-        return list(self._machined.get(part.geom_key(), (None, [], {}))[1])
+        return list(self._machined[part.geom_key()][1])
 
     def face_map(self, part: Part) -> dict[int, int]:
         """Faces du solide usiné -> faces du B-Rep de base (indexation déterministe)."""
         self.shape(part)
-        return self._machined[part.geom_key()][2]
+        return self._machined[part.geom_key()][0].face_map
+
+    def _on_result(self, part: Part, faces) -> frozenset[int]:
+        """Faces du B-Rep de base exprimées sur la pièce usinée."""
+        if not faces or not self.is_machined(part):
+            return frozenset(faces)
+        return frozenset(r for r, b in self.face_map(part).items() if b in faces)
+
+    def _source_stamp(self, part: Part) -> tuple:
+        """Identité de la source, version du fichier comprise : sert de clé aux caches d'apparence et d'informations."""
+        src = part.source
+        return (src.base_key(), self.library.stamp(src.component_uuid) if src.kind == "library" and self.library is not None else ())
 
     def display_colors(self, part: Part, info: "PartInfo | None" = None) -> tuple[RGBA, dict[int, RGBA]]:
         """Couleur de corps + couleurs par face exprimées sur le solide usiné."""
         info = info or self.info(part)
-        base_colors = dict(info.face_colors)
-        base_colors.update(part.face_colors)
-        if not base_colors:
-            return info.body_color, {}
+        base_colors = {**info.face_colors, **part.face_colors} if part.face_colors else info.face_colors
+        if not base_colors or not self.is_machined(part):
+            return info.body_color, base_colors
         fmap = self.face_map(part)
         return info.body_color, {r: base_colors[b] for r, b in fmap.items() if b in base_colors}
+
+    def look(self, part: Part) -> Look:
+        """Couleurs et faces masquées de l'instance. Le même objet est rendu tant que rien ne change : 300 instances
+        identiques se comparent donc en 300 tests d'identité, sans relire leurs milliers de couleurs."""
+        key = (self._source_stamp(part), part.geom_key() if part.ops else "", part.material_override, part.color_override,
+               tuple(sorted(part.face_colors.items())) if part.face_colors else (),
+               tuple(sorted(part.body_visibility.items())) if part.body_visibility else (), len(part.bodies))
+        look = self._looks.get(key)
+        if look is None:
+            body, colors = self.display_colors(part)
+            alpha = [c[3] for c in (body, *colors.values()) if len(c) > 3]
+            look = self._looks[key] = Look(tuple(body), colors, self.hidden_faces(part), min(alpha, default=1.0) > 0.999)
+        return look
 
     def bodies(self, part: Part) -> list[bd.SubBody]:
         """Sous-corps du composant (index de faces du B-Rep de base) ; liste vide pour une pièce d'un seul tenant."""
         src = part.source
-        known = part.bodies
+        known, complete = part.bodies, src.kind == "generated"
         if src.kind == "library" and self.library is not None:
             d = self.library.definition(src.component_uuid)
             known = d.bodies if d is not None else []
-        if not known and src.kind != "generated":
+            complete = d is not None and d.volume > 0.0  # manifeste récent : sa liste de corps fait foi
+        if not known and not complete:
             key = src.base_key()
             if key not in self._bodies:
                 shape = self.base_shape(part)
@@ -153,23 +216,24 @@ class GeometryProvider:
 
     def hidden_faces(self, part: Part) -> frozenset[int]:
         """Faces masquées, exprimées sur le solide usiné."""
-        hidden = bd.hidden_faces(self.bodies(part), part.body_visibility)
-        if not hidden:
-            return frozenset()
-        return frozenset(r for r, b in self.face_map(part).items() if b in hidden)
+        return self._on_result(part, bd.hidden_faces(self.bodies(part), part.body_visibility))
 
     def body_faces(self, part: Part, body_id: str) -> frozenset[int]:
         """Faces d'un sous-corps sur le solide usiné (surbrillance)."""
-        wanted = bd.faces_of(self.bodies(part), body_id)
-        return frozenset(r for r, b in self.face_map(part).items() if b in wanted)
+        return self._on_result(part, bd.faces_of(self.bodies(part), body_id))
+
+    def body_of_face(self, part: Part, face: int) -> bd.SubBody | None:
+        """Sous-corps auquel appartient une face de la pièce (usinée ou non)."""
+        base = self.face_map(part).get(face, -1) if self.is_machined(part) else face
+        return bd.body_of_face(self.bodies(part), base)
 
     def body_shape(self, part: Part, body_id: str) -> TopoDS_Shape:
         return bd.shape_of(self.base_shape(part), self.bodies(part), [body_id])
 
     def visible_mesh(self, part: Part, linear: float = 0.1, angular: float = 0.5) -> geo.MeshData:
-        mesh = self.mesh(part, linear, angular)
+        mesh = self.display_mesh(part, linear, angular)
         hidden = self.hidden_faces(part)
-        return mesh.without_faces(hidden, [i.edges for i in self.topology(part).face_infos()]) if hidden else mesh
+        return mesh.without_faces(hidden) if hidden else mesh
 
     def topology(self, part: Part) -> geo.ShapeTopology:
         key = part.geom_key()
@@ -191,17 +255,88 @@ class GeometryProvider:
         key = part.geom_key()
         v = self._volume.get(key)
         if v is None:
-            v = geo.volume_and_centroid(self.shape(part))
+            d = self._master(part)
+            if d is not None and d.volume > 0.0:
+                v = (d.volume, d.centroid)
+            elif self.is_machined(part):
+                v = self._machined_volume(part)
+            else:
+                v = geo.volume_and_centroid(self.shape(part))
             self._volume[key] = v
         return v
+
+    def _machined_volume(self, part: Part) -> tuple[float, tf.Vec]:
+        """Volume de la pièce brute, corrigé des seuls corps recalculés par l'usinage."""
+        self.shape(part)
+        result = self._machined[part.geom_key()][0]
+        total, c = self.volume(Part("", "", source=part.source))
+        moment = tf.scale(c, total)
+        for sign, pieces in ((-1.0, result.replaced), (1.0, result.fresh)):
+            for piece in pieces:
+                v, pc = geo.volume_and_centroid(piece)
+                total += sign * v
+                moment = tf.add(moment, tf.scale(pc, sign * v))
+        if total <= 1e-9:
+            return geo.volume_and_centroid(result.shape)
+        return total, tf.scale(moment, 1.0 / total)
+
+    def _master(self, part: Part):
+        """Définition de bibliothèque d'une pièce non usinée : son manifeste décrit exactement la géométrie affichée."""
+        if part.source.kind != "library" or self.library is None or self.is_machined(part):
+            return None
+        return self.library.definition(part.source.component_uuid)
 
     def local_bounds(self, part: Part) -> geo.Bounds:
         key = part.geom_key()
         b = self._bounds.get(key)
         if b is None:
-            b = geo.bounds(self.shape(part), False)
+            d = self._master(part)
+            known = d is not None and any(d.bbox)
+            b = tuple(d.bbox) if known else geo.bounds(self.shape(part), False)
             self._bounds[key] = b
         return b
+
+    def display_mesh(self, part: Part, linear: float = meshing.DISPLAY_LINEAR, angular: float = meshing.DISPLAY_ANGULAR) -> geo.MeshData:
+        """Maillage de la vue 3D : lu dans le ``.scmp`` ou le cache local, calculé en dernier recours."""
+        machined = self.is_machined(part)
+        key = part.geom_key() if machined else part.source.base_key()
+        k = (key, "display", round(linear, 4), round(angular, 4))
+        m = self._meshes.get(k)
+        if m is not None:
+            return m
+        if machined:
+            shape = self.shape(part)
+            result = self._machined[key][0]
+            base = self.base_shape(part)
+            blank = Part("", "", source=part.source)
+            m = self.display_mesh(blank, linear, angular)
+            if result.fresh:
+                flech = meshing.adaptive_deflection(geo.diagonal(self.local_bounds(blank)), linear)
+                m = meshing.patch_mesh(shape, base, m, result.kept, result.fresh, flech, angular)
+        else:
+            m = self._stored_mesh(part, linear, angular)
+        self._meshes[k] = m
+        return m
+
+    def _stored_mesh(self, part: Part, linear: float, angular: float) -> geo.MeshData:
+        src = part.source
+        reference = abs(linear - meshing.DISPLAY_LINEAR) < 1e-9 and abs(angular - meshing.DISPLAY_ANGULAR) < 1e-9
+        if src.kind == "library" and reference and self.library is not None:
+            found = self.library.mesh(src.component_uuid)
+            if found is not None:
+                return found[0]
+        store_key = ""
+        if self.store is not None and src.kind != "generated":
+            stamp = self._source_stamp(part)
+            if src.kind == "imported" or stamp[1]:
+                store_key = repr((stamp, round(linear, 4), round(angular, 4), meshing.MESH_FORMAT))
+                m = self.store.load(store_key)
+                if m is not None:
+                    return m
+        m = geo.tessellate(self.base_shape(part), meshing.adaptive_deflection(geo.diagonal(self.local_bounds(part)), linear), angular)
+        if store_key and m.n_triangles > 3000:
+            self.store.save(store_key, m, linear, angular)
+        return m
 
     def mesh(self, part: Part, linear: float = 0.1, angular: float = 0.5) -> geo.MeshData:
         k = (part.geom_key(), round(linear, 4), round(angular, 4))
@@ -213,6 +348,15 @@ class GeometryProvider:
 
     # ---------------------------------------------------------------- informations métier
     def info(self, part: Part) -> PartInfo:
+        """Informations affichées d'une pièce. L'objet est partagé entre instances : à lire, jamais à modifier."""
+        key = (self._source_stamp(part), part.name, part.material_override, part.color_override,
+               tuple(sorted(part.meta_overrides.items())) if part.meta_overrides else ())
+        info = self._infos.get(key)
+        if info is None:
+            info = self._infos[key] = self._build_info(part)
+        return info
+
+    def _build_info(self, part: Part) -> PartInfo:
         src = part.source
         if src.kind == "library":
             d = self.library.definition(src.component_uuid) if self.library is not None else None
@@ -291,13 +435,13 @@ class GeometryProvider:
 class Document:
     """Projet ouvert : modèle, géométrie, historique et notifications (indépendant de Qt)."""
 
-    def __init__(self, library: Library | None = None, settings: Settings | None = None):
+    def __init__(self, library: Library | None = None, settings: Settings | None = None, store: meshing.MeshStore | None = None):
         from .commands import CommandStack
 
         self.settings = settings or Settings()
         self.library = library
         self.assembly = Assembly()
-        self.provider = GeometryProvider(library)
+        self.provider = GeometryProvider(library, store)
         self.provider.assembly = self.assembly
         self.stack = CommandStack(self, self.settings.fabrication.undo_limit)
         self.path: Path | None = None

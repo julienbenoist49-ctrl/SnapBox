@@ -178,10 +178,17 @@ def apply_ops(base: TopoDS_Shape, ops: list[MachiningOp]) -> tuple[TopoDS_Shape,
 
 def apply_ops_with_history(base: TopoDS_Shape, ops: list[MachiningOp]) -> tuple[TopoDS_Shape, list[str], dict[int, int]]:
     """Comme :func:`apply_ops` avec la correspondance faces usinées -> faces d'origine."""
+    result, errors = machine(base, ops)
+    return result.shape, errors, result.face_map
+
+
+def machine(base: TopoDS_Shape, ops: list[MachiningOp]) -> tuple[geo.CutResult, list[str]]:
+    """Rejoue les opérations actives ; seuls les corps rencontrés par les outils sont recalculés."""
     active = [op for op in ops if op.enabled]
     identity = {i: i for i in range(geo.count(base, "face"))}
+    blank = geo.CutResult(base, identity, identity, [])
     if not active:
-        return base, [], identity
+        return blank, []
     errors: list[str] = []
     through = through_length_for(base)
     tools: list[TopoDS_Shape] = []
@@ -191,18 +198,16 @@ def apply_ops_with_history(base: TopoDS_Shape, ops: list[MachiningOp]) -> tuple[
         except Exception as exc:  # opération invalide : on la saute sans casser la pièce
             errors.append(f"{op.describe()} : {exc}")
     if not tools:
-        return base, errors, identity
+        return blank, errors
     try:
-        shape, fmap = geo.cut_with_history(base, tools)
-        if geo.count(shape, "face") == 0:
+        result = geo.cut_bodies(base, tools)
+        if geo.count(result.shape, "face") == 0:
             raise geo.GeometryError("l'usinage supprime toute la matière de la pièce")
-        if fmap is None:
-            fmap = geo.geometric_face_map(base, shape)
     except Exception as exc:  # la pièce reste affichée non usinée, l'erreur est signalée dans l'arbre
         crashlog.log_exception("Usinage", exc)
         errors.append(str(exc))
-        return base, errors, identity
-    return shape, errors, fmap
+        return blank, errors
+    return result, errors
 
 
 def ops_signature(ops: list[MachiningOp]) -> str:

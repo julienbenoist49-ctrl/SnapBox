@@ -220,7 +220,9 @@ def test_export_2d_window(tmp_path):
         from src.core.machining import hole_op
         a = g.plate(120, 80, 4, (0, 0, 0)); b = g.plate(50, 40, 6, (0, 0, 30)); ctl.select([b])
         ctl.run(C.AddOp(a, hole_op((-30, 10, 4), (0, 0, -1), (1, 0, 0), diameter=12)))
-        d = win.show_export2d([a], "top"); d.update_preview(); g.pump()
+        d = win.show_export2d([a], "top")
+        def up(): d.update_preview(); d.wait(); g.pump()
+        up()
         assert d.checked_ids() == [a] and d._extent[2] - d._extent[0] == 120 and "120.00 × 80.00" in d.size_label.text()
         from src.core.paths import get_app_root
         svg = d.save("svg", get_app_root() / "plan"); assert svg.suffix == ".svg"
@@ -230,15 +232,15 @@ def test_export_2d_window(tmp_path):
         d.layers.setChecked(False); d.save("svg", svg); assert not list(ET.parse(svg).getroot().iter(ns + "g"))
         assert d.save("dxf", get_app_root() / "plan.dxf").stat().st_size > 0
         for view in d.view_buttons:
-            if view != "face": d.set_view(view); d.update_preview(); g.pump(); assert d._drawing is not None, view
-        v.last_face = None; d.set_view("face"); d.update_preview(); assert d._drawing is None and not d.svg_button.isEnabled()
-        ctl.select([]); v.view("top"); v.fit(); bb = g.bounds(b); g.click(g.at(((bb[0] + bb[3]) / 2, (bb[1] + bb[4]) / 2, bb[5]))); g.pump(200)
+            if view != "face": d.set_view(view); up(); assert d._drawing is not None, view
+        v.last_face = None; d.set_view("face"); up(); assert d._drawing is None and not d.svg_button.isEnabled()
+        ctl.select([]); v.view("top"); v.fit(); bb = g.bounds(b); g.click(g.at(((bb[0] + bb[3]) / 2, (bb[1] + bb[4]) / 2, bb[5]))); g.pump(); d.wait()
         assert v.last_face and d._drawing is not None, "la face cliquée dans la vue 3D est prise aussitôt"
-        d.check([]); d.update_preview(); assert d._drawing is None
+        d.check([]); up(); assert d._drawing is None
         d.check(None); assert set(d.checked_ids()) == {a, b}
         ctl.select([a]); ctl.delete_selection(); g.pump(); assert d.checked_ids() == [b]
         ctl.undo(); g.pump(); assert set(d.checked_ids()) == {a, b}
-        ctl.document.modified = False; ctl.new_project(); g.pump(); d.update_preview(); assert d._drawing is None; d.close()
+        ctl.document.modified = False; ctl.new_project(); g.pump(); up(); assert d._drawing is None; d.close()
     """)
 
 
@@ -542,7 +544,7 @@ def test_component_editor_sub_parts(tmp_path):
         cut = ed._cutout_from_table(); assert [(f.shape, round(f.diameter, 3)) for f in cut.features] == [("circle", 3.0)] * 2, cut.features
         # créateur de formes : contour libre conservé par le tableau
         ed.open_creator(); g.pump(); assert len(ed.creator.canvas.sketch.contours) == 2
-        ed.creator._replace([p2.polygon([(0, 0), (20, 0), (10, 15)])]); ed.creator.recenter.setChecked(False); ed.creator.use.click(); g.pump()
+        ed.creator._replace([p2.polygon([(0, 0), (20, 0), (10, 15)])]); ed.creator.set_anchor("origin"); ed.creator.use.click(); g.pump()
         (f,) = ed._cutout_from_table().features; assert f.shape == "path" and [p[:2] for p in f.points] == [(0, 0), (20, 0), (10, -15)], f.points
         ed.f_name.setText("Coffret"); ed.compile(); g.pump()
         back = Library(g.lib.directory); back.refresh(); saved = back.definition(ed.d.uuid)
@@ -552,3 +554,111 @@ def test_component_editor_sub_parts(tmp_path):
         again.bodies_tab.items[cover.id].setSelected(True); g.pump(); assert not again.bodies_tab.buttons["delete"].isEnabled() and again.bodies_tab.buttons["hide"].isEnabled()
         again.reject(); g.pump()
     """ % str(tmp_path / "coffret.step").replace("\\", "/"))
+
+
+def test_sub_part_is_clicked_then_exported_alone(tmp_path):
+    """Composant composé : clic = la pièce, deuxième clic = la sous-pièce, puis export de cette seule sous-pièce."""
+    run(tmp_path, """
+        import os
+        from pathlib import Path
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QMenu
+        from step_factory import import_into, write_nested_step
+        from src.core import bodies as bd, geometry as geo
+        from src.core.exporters.drawing import Circle2D
+        from src.core.paths import get_app_root
+        from src.core.step_io import import_cad
+        from src.core.worker import partial_path
+        from src.ui.export_dialog import ExportDialog
+        out = get_app_root()
+        d = import_into(g.lib, write_nested_step(r"%s")); ctl.insert_library(d.uuid); other = g.plate(60, 60, 3, (200, 0, 0)); g.pump()
+        pid = next(p.id for p in g.doc.assembly.parts() if p.id != other); part = g.doc.assembly.part(pid)
+        leaves = bd.leaves(g.doc.provider.bodies(part)); cover = next(b for b in leaves if b.name.startswith("Capot")); pins = [b.id for b in leaves if b is not cover]
+        v.view("top"); v.fit(); g.pump(); ctl.select([])
+        b = g.bounds(pid); spot = g.at((b[0] + 3, b[1] + 27, b[2] + 2))  # loin du Gizmo, qui occupe le centre de la pièce sélectionnée
+        g.click(spot); assert ctl.selection == [pid] and ctl.current_body() is None, "premier clic : la pièce entière"
+        g.click(spot); assert ctl.current_body() == (pid, cover.id), ctl.current_body()
+        g.click(spot); assert ctl.selection == [pid] and ctl.current_body() is None, "troisième clic : retour à la pièce"
+        # menu de l'arborescence
+        menu = QMenu(); win.build_body_menu(menu, pid, cover.id) if hasattr(win, "build_body_menu") else win.tree.build_body_menu(menu, pid, cover.id)
+        assert any("Exporter uniquement cette sous-pièce" in a.text() for a in menu.actions()), [a.text() for a in menu.actions()]
+        # plan 2D des deux broches seulement
+        w = win.show_export2d(keep={pid: pins}, view="top"); w.update_preview(); w.wait(); g.pump()
+        assert w.parts.keep() == {pid: sorted(pins)}, w.parts.keep()
+        assert [round(e.r, 3) for e in w._drawing.entities if isinstance(e, Circle2D)] == [1.5, 1.5] and abs(w._extent[2] - w._extent[0] - 13.0) < 0.1
+        # la case d'une sous-pièce est une vraie case de l'arbre
+        row = next(i for i in w.parts._items("body") if i.text(0).startswith("Capot")); row.setCheckState(0, Qt.Checked); g.pump(); w.update_preview(); w.wait()
+        assert w.parts.keep() == {pid: None} and abs(w._extent[2] - w._extent[0] - 40.0) < 0.1
+        row.setCheckState(0, Qt.Unchecked); g.pump()
+        # images : dessin 2D et vue 3D, fond transparent ou blanc, taille exacte
+        w.tabs.setCurrentIndex(1); sizes = [w.resolution.itemText(i) for i in range(w.resolution.count())]
+        assert [t.split(" (")[0] for t in sizes[:4]] == ["1280 × 720", "1920 × 1080", "2560 × 1440", "3840 × 2160"] and len(sizes) == 5
+        w.resolution.setCurrentIndex(2)
+        for style, name in ((0, "vue"), (1, "dessin")):
+            for clear in (0, 1):
+                w.style_box.setCurrentIndex(style); w.background.setCurrentIndex(clear); w.update_preview(); w.wait(); g.pump()
+                path = out / f"{name}{clear}.png"; w.save("png", path); w.wait(); g.pump(); img = QImage(str(path))
+                assert (img.width(), img.height()) == (2560, 1440), (name, clear, img.size())
+                assert img.pixelColor(3, 3).alpha() == (0 if clear == 0 else 255) and not partial_path(path).exists(), (name, clear, img.pixelColor(3, 3).getRgb())
+                drawn = sum(img.pixelColor(x, y).alpha() > 0 and img.pixelColor(x, y).lightness() < 240 for x in range(0, 2560, 8) for y in range(0, 1440, 8))
+                assert drawn > 50, (name, clear, drawn)
+        w.resolution.setCurrentIndex(4); w.width_px.setValue(300); w.height_px.setValue(200); w.save("png", out / "petit.png"); w.wait(); g.pump()
+        assert QImage(str(out / "petit.png")).width() == 300
+        # courbes exactes : même plan ; annuler ne fige rien
+        w.tabs.setCurrentIndex(0); w.exact.setChecked(True); w.update_preview(); w.cancel(); w.wait(); g.pump(); w.exact.setChecked(False); w.update_preview(); w.wait()
+        assert w._drawing is not None; w.close()
+        # fenêtre d'export complète : STEP d'une seule sous-pièce, en arrière-plan
+        e = ExportDialog(ctl, v, win, "step", keep={pid: [cover.id]}); e.show(); g.pump()
+        e.export(path=out / "capot.step")
+        for _ in range(3000):
+            g.pump(10)
+            if e._job is None: break
+        back = import_cad(out / "capot.step"); assert abs(geo.volume_and_centroid(back.shape)[0] - 2400.0) < 1.0, "le capot, et lui seul"
+        e.reject(); g.pump()
+    """ % str(tmp_path / "coffret.step").replace("\\", "/"))
+
+
+def test_shared_shapes_from_creator_to_workshop_and_component(tmp_path):
+    """Forme enregistrée en ``.sshp``, reprise en un clic dans l'atelier, associée à un composant, partagée avec un collègue."""
+    run(tmp_path, """
+        from src.core import profile2d as p2
+        from src.core.library import Library
+        from src.core.shape_library import ShapeLibrary, SharedShape
+        from src.ui.component_editor import ComponentEditor
+        from src.ui.shape_creator import TAB_SHARED, TAB_STANDARD
+        m = v.machining; a = g.plate(160, 90, 3, (0, 0, 0)); v.view("top"); v.fit(); lib = ctl.library.shapes
+        m.open_creator(); c = m.creator; g.pump(50); assert not c.share.isEnabled() and lib.shapes() == []
+        c.tabs.setCurrentIndex(TAB_STANDARD); c.shape_filter.setText("pg 11"); g.pump(); tree = c.shapes
+        assert [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount()) if not tree.topLevelItem(i).isHidden()] == ["Presse-étoupes"]
+        c.shape_filter.clear(); c._pick_standard("button_22"); c.set_anchor("bottom_left"); g.pump()
+        assert c.store(SharedShape.from_contours("Bouton Ø22", c.contours(), c._anchor_point(), category="Boutons")) and c.shared.list.count() == 1
+        c._pick_standard("iec_c14"); assert c.store(SharedShape.from_contours("Embase C14", c.contours())) and c.shared.list.count() == 2
+        assert {p.suffix for p in lib.directory.iterdir()} == {".sshp"}
+        c.tabs.setCurrentIndex(TAB_SHARED); assert c.load_shared(lib.named("bouton ø22").uuid) and c.anchor.currentData() == "bottom_left"
+        # sommet choisi comme point d'accroche
+        c.canvas.selected = None; c.anchor.setCurrentIndex(c.anchor.findData("point")); c._on_anchor(); assert c.anchor.currentData() == "center" and "sommet" in c.summary.text()
+        c.canvas.selected = (0, 1); c.anchor.setCurrentIndex(c.anchor.findData("point")); c._on_anchor(); assert c._anchor_point() == tuple(c.canvas.sketch.vertices(0)[1][:2])
+        c.set_anchor("bottom_left"); c.use.click(); g.pump()
+        x0, _x1, y0, _y1 = p2.bounds(m.spec.profile); assert abs(x0) < 1e-6 and abs(y0) < 1e-6, "point d'accroche à l'origine"
+        # atelier : un clic dans la liste du panneau change d'outil, puis pose
+        b = g.bounds(a); g.click(g.at((b[0] + 60, b[1] + 45, b[5]))); g.pump(50); panel = win.inspector.machining; assert panel.shared.list.count() == 2
+        row = next(panel.shared.list.item(i) for i in range(2) if panel.shared.list.item(i).text() == "Embase C14"); panel.shared.list.itemClicked.emit(row); g.pump()
+        assert m.session.spec.profile_name == "Embase C14" and len(m.session.spec.profile) == 3
+        m.set_position("x", 60.0); m.set_position("y", 45.0); m.apply(); g.pump(); part = g.doc.assembly.part(a)
+        assert len(part.ops) == 1 and len(part.ops[0].features) == 3 and not g.doc.provider.machining_errors(part)
+        # un collègue ajoute une forme ; un fichier illisible n'empêche pas de la voir
+        ShapeLibrary(Library(lib.directory.parent)).save(SharedShape.from_contours("Trou collègue", [p2.circle(0, 0, 9)]))
+        (lib.directory / "abime.sshp").write_text("{", encoding="utf-8")
+        panel.shared.refresh_button.click(); g.pump(); assert panel.shared.list.count() == 3 and "abime.sshp" in panel.shared.message.text()
+        (lib.directory / "abime.sshp").unlink(); v.exit_tool()
+        # forme supprimée entre-temps : message discret, rien ne casse ; les pièces déjà usinées ne changent pas
+        uid = lib.named("Embase C14").uuid; lib.delete(uid); m.use_shared(uid); assert any("n'existe plus" in t for t in g.alerts) and len(part.ops[0].features) == 3
+        # association à un composant .scmp
+        entry = g.lib.search("Voyant")[0]; ed = ComponentEditor(g.lib, g.lib.shape(entry.uuid), g.lib.definition(entry.uuid), False, ctl, win); ed.show(); g.pump()
+        ed.open_creator(shared=True); g.pump(); k = ed.creator; assert k.tabs.currentIndex() == TAB_SHARED and k.shared.list.count() == 2
+        assert k.load_shared(lib.named("Bouton Ø22").uuid); k.use.click(); g.pump(); ed.compile(); g.pump()
+        (f,) = Library_(g.lib.directory).definition(entry.uuid).cutout.features; assert f.shape == "path" and len(f.points) == 4
+        # bibliothèque en lecture seule : on lit, on n'enregistre pas
+        m.open_creator(); c._pick_standard("sma"); ctl.library.read_only = True; c._refresh(); assert not c.share.isEnabled() and c.use.isEnabled()
+        ctl.library.read_only = False; c.close(); v.exit_tool()
+    """.replace("Library_(", "(lambda p: (lambda l: (l.refresh(), l)[1])(Library(p)))("))

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from .projection import Arc2D, Circle2D, Drawing, Line2D, Poly2D, Text2D
+from .drawing import Arc2D, Circle2D, Drawing, Line2D, Poly2D, Text2D
 
 LAYERS = [
     ("aretes_cachees", 'stroke="#6E6E6E" stroke-width="0.18" stroke-dasharray="1.6,1.0" fill="none"'),
@@ -20,8 +21,17 @@ def _f(v: float) -> str:
     return f"{v:.4f}".rstrip("0").rstrip(".") if "." in f"{v:.4f}" else f"{v:.4f}"
 
 
-def drawing_to_svg(drawing: Drawing, margin: float = 5.0, grouped: bool = True) -> str:
-    """``grouped`` : un groupe ``<g id=…>`` par nature de trait (formes groupées dans Visio), sinon des tracés isolés."""
+def _thicker(style: str, pen: float) -> str:
+    """Style dont l'épaisseur et les pointillés sont multipliés par ``pen``."""
+    def scaled(m: re.Match) -> str:
+        return f'{m[1]}="{",".join(_f(float(v) * pen) for v in m[2].split(","))}"'
+
+    return re.sub(r'(stroke-width|stroke-dasharray)="([^"]+)"', scaled, style)
+
+
+def drawing_to_svg(drawing: Drawing, margin: float = 5.0, grouped: bool = True, pen: float = 1.0) -> str:
+    """``grouped`` : un groupe ``<g id=…>`` par nature de trait (formes groupées dans Visio), sinon des tracés isolés.
+    ``pen`` : épaisseur des traits (1 = plan à l'échelle 1:1 ; plus pour une image réduite)."""
     x0, y0, x1, y1 = drawing.bounds()
     w = (x1 - x0) + 2 * margin
     h = (y1 - y0) + 2 * margin
@@ -41,6 +51,8 @@ def drawing_to_svg(drawing: Drawing, margin: float = 5.0, grouped: bool = True) 
         "<desc>Export SnapBox — échelle 1:1, unités en millimètres</desc>",
     ]
     for layer, layer_style in LAYERS:
+        if pen != 1.0:
+            layer_style = _thicker(layer_style, pen)
         if grouped:
             out.append(f'<g id="{layer}" {layer_style}>')
         style = "" if grouped else f" {layer_style}"

@@ -48,4 +48,14 @@ description: Ergonomie d'interface CAO d'assemblage sous PySide6 et VTK pour Sna
    - Vérifier toute nouvelle interaction dans `tests/test_ui_stability.py` avec de vrais événements.
 
 7. **Export 2D** :
-   - Fenêtre légère, non modale et qui suit le projet : pièces à cocher, orientation par boutons, aperçu du plan réel (celui qui sera écrit), dimensions L × H, options, enregistrement direct SVG ou DXF à l'échelle 1:1.
+   - Fenêtre légère, non modale et qui suit le projet : pièces et sous-pièces à cocher, orientation par boutons, aperçu du plan réel (celui qui sera écrit), dimensions L × H, options, enregistrement direct SVG ou DXF à l'échelle 1:1 et PNG (HD à 4K ou libre, 3D ombré ou dessin 2D, fond transparent ou blanc).
+   - Tout calcul de plus de quelques dizaines de millisecondes passe par le processus de calcul (`Job`) : barre de progression, *Annuler* toujours actif, seul le dernier aperçu demandé compte, un enregistrement n'est jamais abandonné. La fenêtre s'ouvre tout de suite, même sur 300 pièces.
+   - Les sous-pièces d'un composant ne sont créées dans l'arbre qu'à son ouverture : 300 composants composés en compteraient des milliers.
+
+8. **Fluidité (60 images par seconde, aucun « Ne répond pas »)** :
+   - Ne jamais appeler `renwin.Render()` directement depuis un événement : `request_render(moving=...)` regroupe les demandes. Pendant un geste, rien qui maille, reconstruise la scène (`sync`) ou interroge OCP ; les niveaux de détail se préparent par tranches à l'arrêt (`build_details`).
+   - Le clic sur un composant composé sélectionne la pièce, un deuxième clic la sous-pièce sous le pointeur, un troisième revient à la pièce. Dans un test, cliquer loin du centre de la pièce sélectionnée : le Gizmo y prend les clics.
+   - Vérifier toute optimisation avec `tests/test_performance.py` (vraie fenêtre, 320 composants composés).
+
+9. **Formes partagées** :
+   - Le créateur de formes enregistre en `.sshp` avec un point d'accroche visible (repère doré) ; liste à miniatures `SharedShapesView` réutilisée dans le créateur et le panneau d'usinage (un clic = outil prêt), bouton *Actualiser*, fichiers illisibles signalés sous la liste sans masquer les autres. Bibliothèque en lecture seule : *Enregistrer* grisé, la lecture reste possible.

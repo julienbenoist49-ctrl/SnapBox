@@ -1,19 +1,19 @@
-"""Créateur d'empreinte / forme spécifique : tracé 2D sur grille millimétrée, import DXF / SVG ou forme normalisée.
+"""Créateur d'empreinte / forme spécifique : tracé 2D sur grille millimétrée, import DXF / SVG, forme normalisée ou partagée.
 
 Fenêtre non modale partagée par l'atelier d'usinage et l'éditeur de composants. Elle ne découpe rien elle-même : elle émet
-``shapeReady(contours, nom)`` avec des contours fermés, définis en mm autour de l'origine. La géométrie vient de
-:mod:`src.core.profile2d`.
+``shapeReady(contours, nom)`` avec des contours fermés, en mm, le point d'accroche à l'origine. La géométrie vient de
+:mod:`src.core.profile2d`, les formes enregistrées de :mod:`src.core.shape_library`.
 """
 from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMessageBox,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -42,9 +43,11 @@ from PySide6.QtWidgets import (
 from ..core import crashlog
 from ..core import profile2d as p2
 from ..core.contour_import import ContourImportError, import_contours
+from ..core.shape_library import ShapeError, ShapeLibrary, SharedShape
 from ..core.standard_shapes import FIELDS, SHAPES
 from .icons import icon
 from .numeric import NumberSpin
+from .shape_list import ShapeCard, SharedShapesView
 
 PICK_PX = 9.0
 TOOLS = (
@@ -57,7 +60,22 @@ TOOLS = (
     ("chamfer", "Chanfrein", "chamfer", "Cliquez un sommet entre deux segments droits : il est coupé à la cote indiquée"),
 )
 HINTS = {key: hint for key, _label, _icon, hint in TOOLS}
-BLUE, RED, GREY, INK = QColor("#1a56db"), QColor("#c0362c"), QColor("#94a3b8"), QColor("#334155")
+BLUE, RED, GREY, GOLD = QColor("#1a56db"), QColor("#c0362c"), QColor("#94a3b8"), QColor("#b7791f")
+#: point d'accroche -> (libellé, position dans l'encombrement)
+ANCHORS = {
+    "center": ("Centre de la forme", (0, 0)),
+    "origin": ("Origine du tracé (0 ; 0)", None),
+    "bottom_left": ("Coin bas gauche", (-1, -1)),
+    "bottom_right": ("Coin bas droit", (1, -1)),
+    "top_left": ("Coin haut gauche", (-1, 1)),
+    "top_right": ("Coin haut droit", (1, 1)),
+    "left": ("Milieu du bord gauche", (-1, 0)),
+    "right": ("Milieu du bord droit", (1, 0)),
+    "bottom": ("Milieu du bord bas", (0, -1)),
+    "top": ("Milieu du bord haut", (0, 1)),
+    "point": ("Sommet choisi", None),
+}
+TAB_DRAW, TAB_IMPORT, TAB_STANDARD, TAB_SHARED = range(4)
 
 
 def _spin(value: float, lo: float, hi: float, step: float = 0.5, decimals: int = 2, suffix: str = " mm") -> NumberSpin:
@@ -93,6 +111,7 @@ class Canvas(QWidget):
         self.selected: tuple[int, int] | None = None
         self.pending: tuple[float, float] | None = None  # premier point d'un rectangle, d'un cercle ou fin d'un arc
         self.cursor_mm: tuple[float, float] | None = None
+        self.anchor: tuple[float, float] | None = None  # point d'accroche de la forme
         self._drag: tuple[int, int] | None = None
         self._pan: QPointF | None = None
         self._fitted = False
@@ -317,6 +336,13 @@ class Canvas(QWidget):
                     p.setBrush(BLUE if chosen else Qt.white)
                     p.drawRect(QRectF(q.x() - r, q.y() - r, 2 * r, 2 * r))
         self._draw_sizes(p)
+        if self.anchor is not None:
+            a = self.to_px(*self.anchor)
+            p.setPen(QPen(GOLD, 2.0))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(a, 6.0, 6.0)
+            p.drawLine(a - QPointF(11, 0), a + QPointF(11, 0))
+            p.drawLine(a - QPointF(0, 11), a + QPointF(0, 11))
         p.end()
 
     def _draw_grid(self, p: QPainter) -> None:
@@ -398,14 +424,18 @@ class Canvas(QWidget):
 
 
 class ShapeCreator(QDialog):
-    shapeReady = Signal(list, str)  # contours fermés (mm, origine de la forme), nom
+    shapeReady = Signal(list, str)  # contours fermés (mm, point d'accroche à l'origine), nom
+    libraryEdited = Signal()  # une forme partagée a été enregistrée ou supprimée
 
-    def __init__(self, parent=None):
+    def __init__(self, shapes: Callable[[], ShapeLibrary], parent=None):
         super().__init__(parent)
+        self._shapes = shapes  # fonction : la bibliothèque active peut changer dans les paramètres
+        self._card: SharedShape | None = None  # forme partagée affichée, pour reprendre sa fiche à l'enregistrement
+        self._point = (0.0, 0.0)
         self.setWindowTitle("Créateur d'empreinte / forme spécifique")
         self.setWindowIcon(icon("shape_editor"))
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
-        self.resize(980, 660)
+        self.resize(1100, 720)
         self._syncing = False
         self._imported: list[p2.Contour] = []
         self.canvas = Canvas()
@@ -415,6 +445,7 @@ class ShapeCreator(QDialog):
         self.tabs.addTab(self._draw_tab(), icon("shape_editor"), "Tracé")
         self.tabs.addTab(self._import_tab(), icon("import"), "DXF / SVG")
         self.tabs.addTab(self._standard_tab(), icon("shape_profile"), "Normalisées")
+        self.tabs.addTab(self._shared_tab(), icon("library"), "Partagées")
         self.tabs.currentChanged.connect(self._on_tab)
         right = QWidget()
         rv = QVBoxLayout(right)
@@ -429,7 +460,10 @@ class ShapeCreator(QDialog):
         split.addWidget(right)
         split.setStretchFactor(1, 1)
         split.setChildrenCollapsible(False)
-        split.setSizes([350, 630])
+        split.setSizes([440, 660])
+        self.tabs.setUsesScrollButtons(False)
+        self.tabs.tabBar().setElideMode(Qt.ElideNone)
+        self.tabs.setMinimumWidth(self.tabs.tabBar().sizeHint().width() + 8)
         root = QVBoxLayout(self)
         root.addWidget(split, 1)
         root.addLayout(self._footer())
@@ -450,10 +484,13 @@ class ShapeCreator(QDialog):
         self.name.setPlaceholderText("Forme spécifique")
         self.name.setMaximumWidth(260)
         row.addWidget(self.name, 1)
-        self.recenter = QCheckBox("Centrer sur l'origine")
-        self.recenter.setToolTip("Le milieu de la forme devient son point de pose (« centre de la découpe »)")
-        self.recenter.setChecked(True)
-        row.addWidget(self.recenter)
+        row.addWidget(QLabel("Point d'accroche"))
+        self.anchor = QComboBox()
+        for key, (label, _pos) in ANCHORS.items():
+            self.anchor.addItem(label, key)
+        self.anchor.setToolTip("Point de la forme posé sur la paroi (repère doré). « Sommet choisi » : cliquez d'abord un sommet avec l'outil Modifier")
+        self.anchor.activated.connect(lambda _i: self._on_anchor())
+        row.addWidget(self.anchor)
         row.addStretch(1)
         fit = QPushButton("Cadrer")
         fit.setIcon(icon("fit"))
@@ -462,6 +499,10 @@ class ShapeCreator(QDialog):
         close = QPushButton("Fermer")
         close.clicked.connect(self.close)
         row.addWidget(close)
+        self.share = QPushButton("Enregistrer la forme…")
+        self.share.setIcon(icon("save"))
+        self.share.clicked.connect(lambda: self._save_shared())
+        row.addWidget(self.share)
         self.use = QPushButton("Utiliser cette forme")
         self.use.setObjectName("primary")
         self.use.clicked.connect(self._accept_shape)
@@ -706,6 +747,8 @@ class ShapeCreator(QDialog):
             self._syncing = False
         self.file_label.setText("\n".join([path.name, *(n[:1].upper() + n[1:] for n in result.notes)]))
         self.name.setText(path.stem)
+        self._card = None
+        self.set_anchor("center")
         self._use_imported()
         return True
 
@@ -719,6 +762,11 @@ class ShapeCreator(QDialog):
     def _standard_tab(self) -> QWidget:
         w = QWidget()
         v = QVBoxLayout(w)
+        self.shape_filter = QLineEdit()
+        self.shape_filter.setPlaceholderText("Rechercher : C14, PG11, OLED, Ø 22…")
+        self.shape_filter.setClearButtonEnabled(True)
+        self.shape_filter.textChanged.connect(self._filter_standard)
+        v.addWidget(self.shape_filter)
         self.shapes = QTreeWidget()
         self.shapes.setHeaderHidden(True)
         families: dict[str, QTreeWidgetItem] = {}
@@ -732,7 +780,8 @@ class ShapeCreator(QDialog):
             it.setData(0, Qt.UserRole, shape.key)
             it.setToolTip(0, shape.label)
             families[shape.family].addChild(it)
-        self.shapes.expandAll()
+        self.shapes.itemClicked.connect(lambda it, _c: it.setExpanded(not it.isExpanded()) if it.childCount() else None)
+        self.shapes.setExpandsOnDoubleClick(False)
         self.shapes.currentItemChanged.connect(lambda it, _old: self._pick_standard(it.data(0, Qt.UserRole) if it else None))
         v.addWidget(self.shapes, 1)
         g = QGroupBox("Cotes (mm)")
@@ -751,6 +800,23 @@ class ShapeCreator(QDialog):
         self._standard: str | None = None
         self._show_fields({})
         return w
+
+    def _filter_standard(self, text: str) -> None:
+        """Compare sans espaces ni casse : « pg 11 » trouve « PG11 », « ø22 » trouve « Ø 22,5 »."""
+        def plain(t: str) -> str:
+            return t.casefold().replace(" ", "").replace(",", ".")
+
+        wanted = plain(text)
+        for i in range(self.shapes.topLevelItemCount()):
+            family = self.shapes.topLevelItem(i)
+            whole = wanted in plain(family.text(0))
+            shown = 0
+            for k in range(family.childCount()):
+                it = family.child(k)
+                it.setHidden(not (whole or wanted in plain(it.text(0))))
+                shown += not it.isHidden()
+            family.setHidden(not shown)
+            family.setExpanded(bool(wanted) and bool(shown))
 
     def _show_fields(self, params: dict) -> None:
         for key, s in self.fields.items():
@@ -771,6 +837,9 @@ class ShapeCreator(QDialog):
         self._show_fields(shape.params)
         self.note.setText(shape.note)
         self.name.setText(shape.label.split(" — ")[0])
+        self.name.setCursorPosition(0)
+        self._card = None
+        self.set_anchor("origin")  # axe du trou ou centre des fixations, pas milieu de l'encombrement
         self._apply_standard()
         self.canvas.fit()
 
@@ -783,13 +852,141 @@ class ShapeCreator(QDialog):
         except ValueError as exc:
             self._warn(str(exc)[:1].upper() + str(exc)[1:])
 
+    # ---------------------------------------------------------------- 4. formes partagées
+    def _shared_tab(self) -> QWidget:
+        w = QWidget()
+        v = QVBoxLayout(w)
+        self.shared = SharedShapesView(self._shapes, icon_size=72)
+        self.shared.picked.connect(self.load_shared)
+        self.shared.list.itemDoubleClicked.connect(lambda _it: self._accept_shape())
+        v.addWidget(self.shared, 1)
+        self.card_label = QLabel("Cliquez une forme pour la reprendre, double-cliquez pour l'utiliser aussitôt.")
+        self.card_label.setWordWrap(True)
+        self.card_label.setObjectName("hint")
+        v.addWidget(self.card_label)
+        self.delete_button = QPushButton("Supprimer des formes partagées")
+        self.delete_button.setIcon(icon("delete"))
+        self.delete_button.setEnabled(False)
+        self.delete_button.clicked.connect(lambda: self._delete_shared())
+        v.addWidget(self.delete_button)
+        return w
+
+    @crashlog.guarded("Forme partagée")
+    def load_shared(self, uid: str) -> bool:
+        shape = self._shapes().get(uid)
+        if shape is None:
+            self._warn("Cette forme n'existe plus dans le dossier partagé : actualisez la liste")
+            return False
+        self._card = shape
+        self.name.setText(shape.name)
+        self._replace(shape.contours())
+        self._point = shape.anchor
+        self.set_anchor(next((k for k in ANCHORS if k != "point" and math.dist(self._anchor_point(k), shape.anchor) < 1e-6), "point"))
+        facts = [x for x in (shape.category, shape.manufacturer, shape.reference, shape.notes) if x]
+        self.card_label.setText(" · ".join(facts) or "Aucune information enregistrée avec cette forme.")
+        self.delete_button.setEnabled(not self._shapes().read_only)
+        return True
+
+    @crashlog.guarded("Enregistrement de la forme")
+    def _save_shared(self) -> None:
+        contours = self.contours()
+        card = self._card
+        try:
+            shape = SharedShape.from_contours(self.name.text(), contours, self._anchor_point(), category=card.category if card else self._family(),
+                                              reference=card.reference if card else "", manufacturer=card.manufacturer if card else "",
+                                              notes=card.notes if card else "")
+        except ShapeError as exc:
+            self._warn(str(exc))
+            return
+        dlg = ShapeCard(shape, self._shapes(), self)
+        if dlg.exec():
+            self.store(dlg.result_shape())
+        dlg.deleteLater()
+
+    def store(self, shape: SharedShape) -> bool:
+        """Écrit la forme dans le dossier partagé et la montre dans la liste."""
+        try:
+            saved = self._shapes().save(shape)
+        except ShapeError as exc:
+            self._warn(f"{shape.name} : {exc}")
+            return False
+        self._card = saved
+        self.name.setText(saved.name)
+        self.shared.filter.clear()
+        self.shared.fill()
+        self.shared.select(saved.uuid)
+        self.delete_button.setEnabled(True)
+        self.libraryEdited.emit()
+        self.summary.setText(f"✔ « {saved.name} » est enregistrée dans {self._shapes().directory}")
+        return True
+
+    def _family(self) -> str:
+        return SHAPES[self._standard].family if self.tabs.currentIndex() == TAB_STANDARD and self._standard else ""
+
+    @crashlog.guarded("Suppression de la forme")
+    def _delete_shared(self) -> None:
+        uid = self.shared.current()
+        shape = self._shapes().get(uid) if uid else None
+        if shape is None:
+            return
+        box = QMessageBox(QMessageBox.Question, "Formes partagées", f"Supprimer « {shape.name} » du dossier partagé ?\n\n"
+                          "Les pièces et composants qui l'utilisent déjà ne changent pas.", parent=self)
+        yes = box.addButton("Supprimer", QMessageBox.DestructiveRole)
+        box.addButton("Annuler", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        try:
+            self._shapes().delete(uid)
+        except ShapeError as exc:
+            self._warn(f"{shape.name} : {exc}")
+            return
+        self._card = None
+        self.delete_button.setEnabled(False)
+        self.shared.fill()
+        self.libraryEdited.emit()
+
+    # ---------------------------------------------------------------- point d'accroche
+    def set_anchor(self, key: str) -> None:
+        self.anchor.setItemText(self.anchor.findData("point"), f"Point {self._point[0]:g} ; {self._point[1]:g}" if key == "point" else ANCHORS["point"][0])
+        self.anchor.setCurrentIndex(self.anchor.findData(key))
+        self._show_anchor()
+
+    def _on_anchor(self) -> None:
+        if self.anchor.currentData() == "point":
+            ref = self.canvas.selected
+            if ref is None:
+                self.set_anchor("center")
+                self._warn("Choisissez d'abord un sommet, dans la liste ou sur le dessin")
+                return
+            self._point = tuple(self.canvas.sketch.vertices(ref[0])[ref[1]][:2])
+        self.set_anchor(self.anchor.currentData())
+
+    def _anchor_point(self, key: str | None = None) -> tuple[float, float]:
+        key = key or self.anchor.currentData()
+        if key == "point":
+            return self._point
+        pos = ANCHORS[key][1]
+        contours = self.contours()
+        if pos is None or not contours:
+            return 0.0, 0.0
+        x0, x1, y0, y1 = p2.bounds(contours)
+        return (x0 + x1 + pos[0] * (x1 - x0)) / 2.0, (y0 + y1 + pos[1] * (y1 - y0)) / 2.0
+
+    def _show_anchor(self) -> None:
+        self.canvas.anchor = self._anchor_point() if self.contours() else None
+        self.canvas.update()
+
     # ---------------------------------------------------------------- état commun
-    def start(self, contours=(), name: str = "", recenter: bool = True) -> None:
-        """Ouvre la fenêtre sur une forme existante (ou vide)."""
+    def start(self, contours=(), name: str = "", anchor: str = "center", tab: int | None = None) -> None:
+        """Ouvre la fenêtre sur une forme existante (ou vide), éventuellement sur un onglet donné."""
         self.canvas.sketch = p2.Sketch(contours or ())
         self.canvas.selected = self.canvas.pending = None
+        self._card = None
         self.name.setText(name)
-        self.recenter.setChecked(recenter)
+        self.set_anchor(anchor)
+        if tab is not None:
+            self.tabs.setCurrentIndex(tab)
         self._refresh()
         self.show()
         self.raise_()
@@ -838,6 +1035,11 @@ class ShapeCreator(QDialog):
         contours = self.contours()
         problems = p2.errors(contours)
         self.use.setEnabled(not problems)
+        read_only = self._shapes().read_only
+        self.share.setEnabled(not problems and not read_only)
+        self.share.setToolTip("Bibliothèque ouverte en lecture seule" if read_only else
+                              "Ajoute la forme au dossier partagé : réutilisable en un clic, par vous et vos collègues")
+        self._show_anchor()
         if not contours:
             self.summary.setText("Aucun contour fermé pour l'instant.")
             return
@@ -857,8 +1059,9 @@ class ShapeCreator(QDialog):
         if problems:
             self._warn(" ; ".join(problems))
             return
-        if self.recenter.isChecked():
-            contours = p2.centered(contours)
+        x, y = self._anchor_point()
+        if x or y:
+            contours = [p2.transformed(c, -x, -y) for c in contours]
         self.shapeReady.emit(contours, self.name.text().strip() or "Forme spécifique")
         self.close()
 

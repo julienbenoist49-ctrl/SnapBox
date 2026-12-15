@@ -15,9 +15,11 @@ from pathlib import Path
 from OCP.TopoDS import TopoDS_Shape
 
 from . import geometry as geo
-from .bodies import hidden_faces
+from . import meshing
+from .bodies import from_shape, hidden_faces
 from .component import ComponentDefinition, now_iso
-from .scmp import SCMP_EXT, ScmpError, read_manifest, read_shape, read_thumbnail, write_scmp
+from .shape_library import ShapeLibrary
+from .scmp import SCMP_EXT, ScmpError, display_mesh, read_manifest, read_mesh, read_shape, read_thumbnail, write_scmp
 
 
 class LibraryError(RuntimeError):
@@ -56,7 +58,9 @@ class Library:
         self.extra_dirs: list[Path] = []
         self._entries: dict[str, LibraryEntry] = {}
         self._shape_cache: dict[str, tuple[tuple[float, int], TopoDS_Shape]] = {}
+        self._mesh_cache: dict[str, tuple[tuple[float, int], tuple | None]] = {}
         self.errors: list[str] = []
+        self.shapes = ShapeLibrary(self)  # formes de découpe partagées (.sshp)
 
     # ---------------------------------------------------------------- construction
     @classmethod
@@ -111,6 +115,8 @@ class Library:
         for uid in set(self._entries) - set(found):
             self._shape_cache.pop(uid, None)
         self._entries = found
+        for uid in [u for u, (stamp, _m) in self._mesh_cache.items() if u not in found or found[u].stamp != stamp]:
+            del self._mesh_cache[uid]
         return changed
 
     def entries(self) -> list[LibraryEntry]:
@@ -139,6 +145,25 @@ class Library:
         shape = read_shape(entry.path)
         self._shape_cache[uid] = (entry.stamp, shape)
         return shape
+
+    def stamp(self, uid: str) -> tuple:
+        """Version exacte du fichier : change dès qu'un collègue recompile le composant."""
+        e = self._entries.get(uid)
+        return (e.stamp, e.definition.revision) if e else ()
+
+    def mesh(self, uid: str) -> tuple[meshing.MeshData, bytes | None] | None:
+        """Maillage enregistré dans le ``.scmp`` et ses couleurs ; ``None`` pour un composant d'une version antérieure."""
+        entry = self._entries.get(uid)
+        if entry is None:
+            return None
+        cached = self._mesh_cache.get(uid)
+        if cached is None or cached[0] != entry.stamp:
+            try:
+                cached = (entry.stamp, read_mesh(entry.path))
+            except ScmpError:
+                return None
+            self._mesh_cache[uid] = cached
+        return cached[1]
 
     def thumbnail(self, uid: str) -> bytes | None:
         entry = self._entries.get(uid)
@@ -170,7 +195,8 @@ class Library:
             return existing.path
         return self.directory / f"{slugify(definition.name)}_{definition.uuid[:8]}{SCMP_EXT}"
 
-    def save(self, definition: ComponentDefinition, shape: TopoDS_Shape, thumbnail: bytes | None = None, bump: bool = True) -> Path:
+    def save(self, definition: ComponentDefinition, shape: TopoDS_Shape, thumbnail: bytes | None = None, bump: bool = True,
+             mesh: meshing.MeshData | None = None) -> Path:
         """Compile un composant en ``.scmp`` (écriture atomique) dans la bibliothèque active."""
         self._check_writable()
         definition = definition.copy()
@@ -178,23 +204,29 @@ class Library:
             definition.revision = self._entries[definition.uuid].definition.revision + 1
         definition.modified = now_iso()
         definition.bbox = tuple(round(v, 4) for v in geo.precise_bounds(shape))
+        definition.volume, definition.centroid = geo.volume_and_centroid(shape)
+        if not definition.bodies and geo.count(shape, "solid") > 1:
+            definition.bodies = from_shape(shape)  # l'arborescence s'affiche ensuite sans relire le B-Rep
+        mesh = mesh or display_mesh(shape)  # calculé une seule fois : miniature et affichage
         if thumbnail is None:
-            thumbnail = make_thumbnail(shape, definition)
-        path = write_scmp(self.path_for(definition), definition, shape, thumbnail)
+            thumbnail = make_thumbnail(shape, definition, mesh=mesh)
+        path = write_scmp(self.path_for(definition), definition, shape, thumbnail, mesh)
         st = path.stat()
         self._entries[definition.uuid] = LibraryEntry(definition.uuid, path, definition, st.st_mtime, st.st_size, "main")
         self._shape_cache[definition.uuid] = ((st.st_mtime, st.st_size), shape)
+        self._mesh_cache.pop(definition.uuid, None)
         return path
 
     def update_definition(self, definition: ComponentDefinition) -> Path:
         """Met à jour métadonnées/couleurs/ancres sans toucher à la géométrie immuable."""
-        shape = self.shape(definition.uuid)
-        return self.save(definition, shape, thumbnail=None)
+        shape, known = self.shape(definition.uuid), self.mesh(definition.uuid)
+        return self.save(definition, shape, thumbnail=None, mesh=known[0] if known else None)
 
     def delete(self, uid: str) -> None:
         self._check_writable()
         entry = self._entries.pop(uid, None)
         self._shape_cache.pop(uid, None)
+        self._mesh_cache.pop(uid, None)
         if entry is not None and entry.origin == "main":
             try:
                 entry.path.unlink()
@@ -206,16 +238,17 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode("ascii").lower()
 
 
-def make_thumbnail(shape: TopoDS_Shape, definition: ComponentDefinition, size: int = 128) -> bytes | None:
+def make_thumbnail(shape: TopoDS_Shape, definition: ComponentDefinition, size: int = 128,
+                   mesh: meshing.MeshData | None = None) -> bytes | None:
     from .thumbnail import render_mesh_png
 
     try:
-        b = geo.bounds(shape, False)
-        diag = max(geo.bounds_size(b)) or 1.0
-        mesh = geo.tessellate(shape, max(0.05, diag / 150.0), 0.6, with_edges=False)
+        mesh = mesh or display_mesh(shape)
         hidden = hidden_faces(definition.bodies)
         if hidden and len(hidden) < mesh.face_count:
-            mesh = mesh.without_faces(hidden, [])
+            mesh = mesh.without_faces(hidden)
+        if mesh.n_triangles > 6000:  # une miniature n'a que 256 pixels de calcul
+            mesh = meshing.simplified(mesh, 128)
         return render_mesh_png(mesh, definition.face_color, size)
     except Exception:
         return None

@@ -124,6 +124,19 @@ def display_ray(renderer, x: float, y: float) -> tuple[tf.Vec, tf.Vec]:
     return p0, tf.normalize(tf.sub(p1, p0))
 
 
+def view_segment(renderer, x: float, y: float) -> tuple[tf.Vec, tf.Vec]:
+    """Segment traversant toute la scène sous un pixel (sélection 3D)."""
+    ends = []
+    for depth in (0.0, 1.0):
+        renderer.SetDisplayPoint(x, y, depth)
+        renderer.DisplayToWorld()
+        w = renderer.GetWorldPoint()
+        ends.append((w[0] / w[3], w[1] / w[3], w[2] / w[3]))
+    span = tf.sub(ends[1], ends[0])
+    before = span if renderer.GetActiveCamera().GetParallelProjection() else (0.0, 0.0, 0.0)  # jamais derrière l'œil
+    return tf.sub(ends[0], before), tf.add(ends[1], span)
+
+
 def ray_plane(origin, direction, plane_point, plane_normal):
     denom = tf.dot(direction, plane_normal)
     if abs(denom) < 1e-9:

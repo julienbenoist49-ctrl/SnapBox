@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir : dist/SnapBox/SnapBox.exe (sans console, toutes les DLL dans _internal/).
+"""PyInstaller --onedir : SnapBox.exe sans console, toutes les DLL dans _internal/ (dossier final : dist/SnapBox-<version>).
 
 Construit par ``python build/build_portable.py`` (ne pas lancer depuis un autre dossier que la racine du dépôt).
 """
@@ -29,6 +29,8 @@ vtk_hidden = [m for m in collect_submodules("vtkmodules", filter=lambda name: (
 
 hiddenimports = vtk_hidden + [
     "PySide6.QtSvg", "PySide6.QtSvgWidgets", "PySide6.QtOpenGL", "PySide6.QtOpenGLWidgets",
+    # processus de calcul (SnapBox.exe --worker) : importés à la demande, l'analyse statique ne les voit pas toujours
+    "src.core.worker", "src.core.tasks", "multiprocessing.connection",
 ]
 
 EXCLUDES = [

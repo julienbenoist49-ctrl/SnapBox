@@ -479,10 +479,18 @@ class ComponentEditor(QDialog):
         dele.clicked.connect(lambda: (self.c_table.removeRow(self.c_table.currentRow()), self._cutout_changed()))
         row.addWidget(dele)
         v.addLayout(row)
-        shape = QPushButton("Créateur de formes (tracé, DXF / SVG, formes normalisées)…")
+        row = QHBoxLayout()
+        shape = QPushButton("Créateur de formes…")
+        shape.setToolTip("Tracé, import DXF / SVG, formes normalisées")
         shape.setIcon(icon("shape_editor"))
-        shape.clicked.connect(self.open_creator)
-        v.addWidget(shape)
+        shape.clicked.connect(lambda: self.open_creator())
+        shared = QPushButton("Formes partagées…")
+        shared.setToolTip("Associe à ce composant une forme .sshp du dossier partagé")
+        shared.setIcon(icon("library"))
+        shared.clicked.connect(lambda: self.open_creator(shared=True))
+        row.addWidget(shape)
+        row.addWidget(shared)
+        v.addLayout(row)
         auto = QPushButton("Générer depuis les sous-pièces qui traversent l'appui")
         auto.setToolTip("Contour réel des corps cochés « Empreinte » dans l'onglet Sous-pièces, sinon de tous les corps visibles")
         auto.setIcon(icon("footprint"))
@@ -598,7 +606,7 @@ class ComponentEditor(QDialog):
     def _show_mesh(self) -> None:
         """Affiche les corps visibles seulement ; l'identifiant de face des triangles reste celui du B-Rep complet."""
         hidden = bd.hidden_faces(self.d.bodies)
-        self.shown = self.mesh.without_faces(hidden, [i.edges for i in self.topo.face_infos()]) if hidden else self.mesh
+        self.shown = self.mesh.without_faces(hidden) if hidden else self.mesh
         self.polydata = mesh_polydata(self.shown)
         self.mapper.SetInputData(self.polydata)
         self.edges_mapper.SetInputData(edges_polydata(self.shown))
@@ -968,16 +976,18 @@ class ComponentEditor(QDialog):
         self._cutout_changed()
 
     @crashlog.guarded("Créateur de formes")
-    def open_creator(self, _checked: bool = False) -> None:
+    def open_creator(self, shared: bool = False) -> None:
         """Le créateur montre la découpe vue de face (y vers le haut) ; le plan de découpe regarde dans l'autre sens."""
-        from .shape_creator import ShapeCreator
+        from .shape_creator import TAB_SHARED, ShapeCreator
 
         if self.creator is None:
-            self.creator = ShapeCreator(self)
+            self.creator = ShapeCreator(lambda: self.library.shapes, self)
+            if self.ctl is not None:
+                self.creator.libraryEdited.connect(self.ctl.shapesChanged)
             self.creator.shapeReady.connect(lambda contours, _name: self._set_features(p2.to_features(contours, mirror_y=True)))
         cut = self._cutout_from_table()
         current = [p2.transformed(p2.from_feature(f), mirror_y=True) for f in cut.features] if self.c_enable.isChecked() else []
-        self.creator.start(current, self.f_name.text(), recenter=not current)
+        self.creator.start(current, self.f_name.text(), "origin" if current else "center", TAB_SHARED if shared else None)
 
     def _holes_from_face(self) -> None:
         info = self._selected_planar()

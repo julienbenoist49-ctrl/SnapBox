@@ -45,6 +45,11 @@ def main(argv: list[str] | None = None) -> int:
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
     _install_crash_log()
+    args = sys.argv[1:] if argv is None else argv
+    if args[:1] == ["--worker"]:  # processus de calcul des exports : ni fenêtre, ni paramètres
+        from src.core.worker import serve
+
+        return serve(args[1])
     from src.ui.app import run
 
     return run(argv)

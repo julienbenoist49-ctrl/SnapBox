@@ -245,15 +245,24 @@ class MachiningMode(QObject):
         self._commit_peek("Point coté de l'usinage")
         self.update()
 
-    def open_creator(self) -> None:
+    def open_creator(self, tab: int | None = None) -> None:
         """Créateur de formes : la forme validée devient l'outil de découpe courant."""
         from .shape_creator import ShapeCreator
 
         spec = self.session.spec if self.session is not None else self.spec
         if self.creator is None:
-            self.creator = ShapeCreator(self.vp.window())
+            self.creator = ShapeCreator(lambda: self.ctl.library.shapes, self.vp.window())
             self.creator.shapeReady.connect(self._use_shape)
-        self.creator.start(spec.profile, spec.profile_name)
+            self.creator.libraryEdited.connect(self.ctl.shapesChanged)
+        self.creator.start(spec.profile, spec.profile_name, "origin" if spec.profile else "center", tab)
+
+    def use_shared(self, uid: str) -> None:
+        """Forme partagée choisie en un clic dans le panneau."""
+        shape = self.ctl.library.shapes.get(uid)
+        if shape is None:
+            self.ctl.alert("Cette forme n'existe plus dans le dossier partagé : actualisez la liste")
+            return
+        self._use_shape(shape.placed(), shape.name)
 
     @crashlog.guarded("Forme spécifique")
     def _use_shape(self, contours, name: str) -> None:
@@ -454,7 +463,7 @@ class MachiningMode(QObject):
         if s is None:
             self._hide()
             self.changed.emit()
-            self.vp.render()
+            self.vp.request_render()
             return
         editing = s is self.session
         m = self.doc.assembly.world(s.part_id)
@@ -488,7 +497,7 @@ class MachiningMode(QObject):
             self._label_points[d["edge"]] = tf.apply_point(m, tuple((a + b) / 2.0 for a, b in zip(d["start"], d["end"])))
         self.update_labels()
         self.changed.emit()
-        self.vp.render()
+        self.vp.request_render()
 
     def _tick(self, m: tf.Mat, d: dict) -> float:
         return 5.0 * world_per_pixel(self.vp.renderer, tf.apply_point(m, d["start"])) * self.vp._ratio()

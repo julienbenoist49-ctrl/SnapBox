@@ -191,8 +191,8 @@ class MainWindow(QMainWindow):
           checkable=True)
         A("collisions", "Collisions", "collision", self.check_collisions, "F7", "Contrôle des collisions et zones Keep-Out")
         A("export", "Exporter", "export", lambda: self.export(), "Ctrl+E", "Exporter (STEP, SVG, DXF, 3MF, STL, GLB, PNG, BOM)")
-        A("export2d", "Export 2D (SVG / DXF)…", "export2d", lambda: self.show_export2d(), "Ctrl+Shift+E",
-          "Plan 2D à l'échelle 1:1 avec aperçu : pièces, orientation, cotes", short="Plan 2D")
+        A("export2d", "Export 2D (SVG / DXF / PNG)…", "export2d", lambda: self.show_export2d(), "Ctrl+Shift+E",
+          "Plan 2D à l'échelle 1:1 ou image PNG, avec aperçu : pièces, sous-pièces, orientation, cotes", short="Plan 2D")
         A("undo", "Annuler", "undo", c.undo, "Ctrl+Z")
         A("redo", "Rétablir", "redo", c.redo, "Ctrl+Y")
         A("settings", "Paramètres", "settings", self.show_settings, "Ctrl+,", "Paramètres généraux")
@@ -710,20 +710,23 @@ class MainWindow(QMainWindow):
         if c.isValid():
             self.ctl.run(C.SetColor(list(self.ctl.selection), (c.redF(), c.greenF(), c.blueF(), c.alphaF())))
 
-    def export(self, preset: str | None = None, ids: list[str] | None = None) -> None:
+    def export(self, preset: str | None = None, ids: list[str] | None = None, keep: dict | None = None) -> None:
+        """``ids`` : pièces ou groupes ; ``keep`` : pièces et sous-pièces (voir ``core.exporters.subset``)."""
         if preset in FORMATS_2D:
-            self.show_export2d(ids)
+            self.show_export2d(ids, keep=keep, output=preset)
             return
-        dlg = ExportDialog(self.ctl, self.viewport, self, preset, ids)
-        dlg.export2dRequested.connect(lambda chosen: self.show_export2d(chosen or None))
+        dlg = ExportDialog(self.ctl, self.viewport, self, preset, ids, keep)
+        dlg.export2dRequested.connect(lambda chosen, fmt: self.show_export2d(keep=chosen, output=fmt))
         dlg.exec()
         dlg.deleteLater()
+        if self.export2d is None or not self.export2d.isVisible():
+            self.ctl.worker.stop()  # rend sa mémoire ; il redémarre à la prochaine demande
 
-    def show_export2d(self, ids: list[str] | None = None, view: str | None = None) -> Export2DDialog:
+    def show_export2d(self, ids: list[str] | None = None, view: str | None = None, keep: dict | None = None, output: str | None = None) -> Export2DDialog:
         """Fenêtre non modale : on peut choisir une face ou masquer une pièce pendant qu'elle est ouverte."""
         if self.export2d is None:
-            self.export2d = Export2DDialog(self.ctl, self.viewport, self, ids)
-        self.export2d.start(ids, view)
+            self.export2d = Export2DDialog(self.ctl, self.viewport, self)
+        self.export2d.start(ids, view, keep, output)
         self.export2d.show()
         self.export2d.raise_()
         self.export2d.activateWindow()
@@ -785,8 +788,11 @@ class MainWindow(QMainWindow):
         self._add_block_actions(menu, sel)
         if len(sel) == 1 and isinstance(asm.nodes[sel[0]], Part) and asm.nodes[sel[0]].source.kind == "library":
             menu.addAction(icon("library"), "Éditer le modèle maître…", lambda: self.edit_master(asm.part(sel[0]).source.component_uuid))
+        body = c.current_body()
+        if body is not None:
+            self._add_body_export(menu, *body)
         menu.addAction(icon("export"), "Exporter cette pièce usinée (STEP / IGES / BREP / 3MF / STL)…", lambda: self.export("step", sel))
-        menu.addAction(icon("export2d"), "Export 2D de la sélection (SVG / DXF)…", lambda: self.show_export2d(sel))
+        menu.addAction(icon("export2d"), "Export 2D de la sélection (SVG / DXF / PNG)…", lambda: self.show_export2d(sel))
         menu.addSeparator()
         menu.addAction(self.actions["delete"])
 
@@ -802,24 +808,33 @@ class MainWindow(QMainWindow):
         if any(p.block for p in parts):
             menu.addAction(icon("body_assembly"), "Inspecter les sous-éléments", lambda: self.ctl.run(C.SetBlock(ids, False, label="Inspecter les sous-éléments")))
 
+    def _add_body_export(self, menu: QMenu, part_id: str, body_id: str) -> None:
+        menu.addAction(icon("export"), "Exporter uniquement cette sous-pièce (STEP / SVG / DXF / STL)…",
+                       lambda: self.export("step", keep={part_id: [body_id]}))
+
     def body_menu(self, part_id: str, body_id: str, pos: QPoint) -> None:
-        """Clic droit sur un sous-élément : l'afficher, le masquer, l'isoler ; le modèle maître n'est pas modifié."""
+        if part_id in self.ctl.document.assembly.nodes:
+            menu = QMenu(self)
+            self.build_body_menu(menu, part_id, body_id)
+            menu.exec(pos)
+
+    def build_body_menu(self, menu: QMenu, part_id: str, body_id: str) -> None:
+        """Clic droit sur un sous-élément : l'afficher, le masquer, l'isoler, l'exporter ; le modèle maître n'est pas modifié."""
         doc = self.ctl.document
-        if part_id not in doc.assembly.nodes:
-            return
         part = doc.assembly.part(part_id)
         tops = [b.id for b in doc.provider.bodies(part) if not b.parent]
-        menu = QMenu(self)
         if body_id:
             menu.addAction(icon("eye"), "Afficher", lambda: self.ctl.run(C.SetBodiesVisible(part_id, [body_id], True)))
             menu.addAction(icon("eye_off"), "Masquer", lambda: self.ctl.run(C.SetBodiesVisible(part_id, [body_id], False)))
             menu.addAction("Isoler ce sous-élément", lambda: self._isolate_body(part_id, tops, body_id))
         menu.addAction("Tout afficher", lambda: self.ctl.run(C.SetBodiesVisible(part_id, tops, True)))
         menu.addSeparator()
+        if body_id:
+            self._add_body_export(menu, part_id, body_id)
+            menu.addSeparator()
         self._add_block_actions(menu, [part_id])
         if part.source.kind == "library":
             menu.addAction(icon("library"), "Éditer le modèle maître…", lambda: self.edit_master(part.source.component_uuid))
-        menu.exec(pos)
 
     def _isolate_body(self, part_id: str, tops: list[str], body_id: str) -> None:
         self.ctl.run(C.SetBodiesVisible(part_id, tops, False), quiet=True)
@@ -899,5 +914,6 @@ class MainWindow(QMainWindow):
             if w is not None:
                 w.close()
         crashlog.set_notifier(None)
+        self.ctl.worker.stop()
         self.viewport.shutdown()
         ev.accept()

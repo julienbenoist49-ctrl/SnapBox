@@ -10,9 +10,9 @@ SnapBox n'est pas un modeleur généraliste. Il couvre trois métiers :
 
 ## Installation (version portable)
 
-1. Télécharger `SnapBox-win64-portable.zip` depuis la page [Releases](../../releases).
+1. Télécharger l'archive `SnapBox-<version>-win64-portable.zip` depuis la page [Releases](../../releases).
 2. Décompresser l'archive où vous voulez (bureau, clé USB, partage réseau).
-3. Lancer `SnapBox\SnapBox.exe`.
+3. Lancer `SnapBox-<version>\SnapBox.exe`. Le numéro de version est dans le titre de la fenêtre et dans *Aide ▸ À propos*.
 
 Les fichiers de l'application restent dans son dossier :
 
@@ -48,12 +48,15 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
    - Un clic pose l'empreinte, les champs du panneau droit l'ajustent (distances aux bords, point coté, répétition), `Entrée` valide.
    - Cliquer une arête (*Gauche*, *Droite*, *Haut*, *Bas*) pour mesurer depuis elle, et choisir *Centre de la découpe* ou *Bord extérieur de la découpe*.
    - Cliquer une cote dans la vue pour saisir sa valeur. C'est aussi possible plus tard : sélectionner l'usinage dans l'arborescence suffit à réafficher ses cotes.
-   - *Formes* ouvre le **créateur d'empreinte** : tracé sur grille millimétrée, import d'un contour DXF ou SVG à l'échelle 1:1, ou forme normalisée (Sub-D 9/15/25, RJ45, USB-B, USB-C, trou en D, ventilateurs 40, 60 et 80 mm).
+   - *Formes* ouvre le **créateur d'empreinte** : tracé sur grille millimétrée, import d'un contour DXF ou SVG à l'échelle 1:1, ou forme normalisée : Sub-D 9/15/25, RJ45, USB-B, USB-C, embases IEC C14 et C20 à visser, porte-fusible 5 × 20, presse-étoupes PG 7 à PG 21 et M12 à M32, boutons, voyants et arrêts d'urgence Ø 16, 22,5 et 30 (ergot anti-rotation), afficheurs LCD 16 × 2 et 20 × 4, OLED 0,96" et 1,3", XLR, SpeakON, BNC, SMA, trou en D, ventilateurs 40, 60 et 80 mm. Ces cotes sont usuelles : vérifiez-les sur la fiche technique de votre composant avant d'usiner.
+   - Le **point d'accroche** (repère doré) est le point de la forme posé sur la paroi : centre, origine du tracé, coin, milieu d'un bord ou sommet choisi.
+   - *Enregistrer la forme…* la range dans les **formes partagées** (fichier `.sshp` du dossier `shapes\` de la bibliothèque, donc partagé avec les collègues si la bibliothèque est sur le réseau). Elle se réutilise ensuite en un clic dans le panneau d'usinage ; *Actualiser* montre celles des collègues. Dans l'éditeur de composant, *Formes partagées…* l'associe comme empreinte de découpe.
    - Chaque opération reste éditable dans l'arborescence, sous la pièce.
 7. **Contrôle** : *Collisions* (`F7`) surligne les collisions solides en rouge et les intrusions dans les zones Keep-Out en orange.
 8. **Barres d'outils** : les six barres se déplacent, s'ancrent sur les quatre bords ou flottent. Clic droit sur une barre pour en masquer une ou réinitialiser la disposition, qui est mémorisée.
-9. **Exports** (`Ctrl+E`) : une seule fenêtre pour les formats 3D, l'image et la nomenclature, sur tout le projet ou sur la sélection.
-10. **Plans SVG et DXF** (`Ctrl+Maj+E`) : cocher les pièces, choisir l'orientation, vérifier l'aperçu et ses dimensions, puis enregistrer à l'échelle 1:1.
+9. **Exports** (`Ctrl+E`) : une seule fenêtre pour les formats 3D, l'image et la nomenclature, sur tout le projet, sur la sélection ou sur des sous-pièces cochées. Les exports longs tournent en arrière-plan, avec une barre de progression et *Annuler* : SnapBox reste utilisable.
+10. **Plans SVG, DXF et images PNG** (`Ctrl+Maj+E`) : cocher les pièces ou sous-pièces, choisir l'orientation, vérifier l'aperçu et ses dimensions, puis enregistrer à l'échelle 1:1. *Haute précision courbes exactes* n'est utile que pour des ellipses ou des courbes libres, et peut être beaucoup plus lent. L'onglet *Image PNG* produit une image de 1280 × 720 à 3840 × 2160 (ou de taille libre), en vue 3D ombrée ou en dessin technique, sur fond transparent ou blanc.
+11. **Sous-pièce d'un composant** : un premier clic sélectionne le composant, un deuxième la sous-pièce sous le pointeur. Clic droit : *Exporter uniquement cette sous-pièce (STEP / SVG / DXF / STL)…*.
 
 ### Bibliothèque partagée sur le réseau
 
@@ -129,7 +132,8 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 
 | Extension | Contenu |
 |---|---|
-| `.scmp` | Composant compilé : ZIP avec `manifest.json` (`schema_version` 1), géométrie B-Rep immuable et miniature PNG |
+| `.scmp` | Composant compilé : ZIP avec `manifest.json` (`schema_version` 1), géométrie B-Rep immuable, miniature PNG et maillage d'affichage précalculé |
+| `.sshp` | Forme de découpe partagée : JSON (`schema_version` 1) avec contour principal, perçages annexes, point d'accroche et métadonnées |
 | `.sasm` | Projet : JSON (`schema_version` 1) avec hiérarchie, matrices, relations et cotes aux bords, couleurs, historique d'usinage |
 | `.sasmz` | Pack & Go : le `.sasm` et une copie des `.scmp` utilisés, pour partager un projet complet |
 
@@ -167,7 +171,10 @@ uv pip install --python .venv\Scripts\python.exe -r requirements-dev.txt
 .venv\Scripts\python.exe build\build_portable.py
 ```
 
-La dernière commande produit `dist\SnapBox\SnapBox.exe` et `dist\SnapBox-win64-portable.zip`, puis lance l'auto-test de l'exécutable. Vos fichiers déjà présents dans `dist\SnapBox` (bibliothèque, réglages, sauvegardes, modèles) ne sont ni modifiés ni mis dans l'archive. Si SnapBox est ouvert pendant la compilation, la nouvelle version attend dans `dist\nouveau` : fermez l'application, puis relancez le script avec `--install-only`.
+La dernière commande produit `dist\SnapBox-<version>\SnapBox.exe` et `dist\SnapBox-<version>-win64-portable.zip`, le numéro venant de `APP_VERSION` dans `src\core\paths.py`, puis lance l'auto-test de l'exécutable.
+
+- Chaque version a son propre dossier ; les précédentes restent en place et utilisables. Une version déjà publiée n'est jamais écrasée : augmentez `APP_VERSION` avant de compiler, ou utilisez `--replace` pour refaire la version courante (seul le programme est remplacé).
+- La nouvelle version reçoit une copie de la bibliothèque, des réglages et des sauvegardes de la version utilisée en dernier. Les fichiers d'origine ne sont pas modifiés, et l'archive n'en contient aucun.
 
 `python -m src.main --selftest` construit l'interface et assemble une démo. Il usine, contrôle les collisions et produit tous les exports, puis quitte avec le code 0 si tout est correct.
 
@@ -178,10 +185,10 @@ src/core/      moteur géométrique (OCP), formats, bibliothèque, assemblage, u
 src/render/    rendu VTK (scène instanciée, caméra, rendu PNG hors écran)
 src/ui/        interface PySide6 (fenêtre principale, viewport, arborescence, inspecteur, dialogues)
 assets/        palettes MatLib et tables de normes ISO
-tests/         suite pytest (géométrie, formats, booléens, assemblage, exports, rendu, auto-test GUI)
+tests/         suite pytest (géométrie, formats, booléens, assemblage, exports, rendu, interface, banc de fluidité sur 320 pièces)
 build/         spec PyInstaller et script de build portable
 ```
 
 ### Publication
 
-Un tag `v*` déclenche `.github/workflows/release.yml` sur `windows-latest`. Le workflow lance les tests, construit l'exécutable portable avec son auto-test, puis publie `SnapBox-win64-portable.zip` dans la release GitHub.
+Un tag `v*` déclenche `.github/workflows/release.yml` sur `windows-latest`. Le workflow lance les tests, construit l'exécutable portable avec son auto-test, puis publie `SnapBox-<version>-win64-portable.zip` dans la release GitHub. Le tag doit correspondre à `APP_VERSION` (`v0.3.0` pour `0.3.0`).

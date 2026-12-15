@@ -1,4 +1,4 @@
-"""Export PNG haute résolution hors écran (Full HD / 4K, fond transparent ou blanc)."""
+"""Export PNG haute résolution hors écran (jusqu'à la 4K et au-delà, fond transparent ou blanc)."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,10 +8,9 @@ from vtkmodules.vtkRenderingCore import vtkRenderer, vtkRenderWindow, vtkWindowT
 from vtkmodules.vtkRenderingOpenGL2 import vtkOpenGLRenderer  # noqa: F401
 
 from . import gl_support
+from ..core import transform as tf
 from .camera import STANDARD_VIEWS, frame_depth, set_view
 from .scene import SceneView, apply_background
-
-RESOLUTIONS = {"Full HD (1920×1080)": (1920, 1080), "4K (3840×2160)": (3840, 2160), "HD (1280×720)": (1280, 720)}
 
 
 def _light_kit(renderer) -> None:
@@ -25,33 +24,34 @@ def _light_kit(renderer) -> None:
 def render_png(document, path: Path | str, width: int = 1920, height: int = 1080, transparent: bool = False,
                background: str = "studio_white", view: str = "iso", camera_state: dict | None = None,
                mode: str = "shaded_edges", offsets: dict | None = None, linear: float = 0.05,
-               angular: float = 0.3, ids: list[str] | None = None) -> Path:
+               angular: float = 0.3, ids: list[str] | None = None, direction: tf.Vec | None = None, up: tf.Vec | None = None) -> Path:
+    """Vue standard ``view``, ou ``direction`` (vers l'observateur) et ``up`` libres, cadrée au plus juste ; ``camera_state`` reprend
+    exactement le point de vue du viewport."""
     path = Path(path)
     ren = vtkRenderer()
     win = vtkRenderWindow()
     win.SetOffScreenRendering(1)
     win.SetAlphaBitPlanes(1)
-    win.SetMultiSamples(0 if transparent else gl_support.multisamples(8))
     win.AddRenderer(ren)
     win.SetSize(int(width), int(height))
-    if transparent:
-        ren.SetUseDepthPeeling(1)
     apply_background(ren, background, transparent)
     _light_kit(ren)
-    scene = SceneView(ren)
+    scene = SceneView(ren, detail=False)
     scene.linear, scene.angular = linear, angular
     scene.sync(document)
     if ids is not None:
         keep = set()
         for nid in ids:
             keep.update(p.id for p in document.assembly.parts_under(nid))
-        for pid, pa in scene.parts.items():
-            if pid not in keep:
-                pa.surface.SetVisibility(False)
-                pa.edges.SetVisibility(False)
+        for pid in [p for p in scene.parts if p not in keep]:
+            scene.hide_part(pid)
     if offsets:
         scene.set_offsets(document, offsets)
     scene.set_mode(mode, document)
+    # le pelage des transparences et l'anticrénelage s'excluent : on ne renonce au second que pour des pièces translucides
+    peel = transparent and not all(pa.plain for pa in scene.parts.values())
+    ren.SetUseDepthPeeling(peel)
+    win.SetMultiSamples(0 if peel else gl_support.multisamples(8))
     scale = max(1.0, height / 1080.0)
     for pa in scene.parts.values():
         pa.edges.GetProperty().SetLineWidth(1.3 * scale)
@@ -67,14 +67,15 @@ def render_png(document, path: Path | str, width: int = 1920, height: int = 1080
             cam.SetViewAngle(camera_state["angle"])
     else:
         cam.SetParallelProjection(True)
-        direction, up, _label, _key = STANDARD_VIEWS.get(view, STANDARD_VIEWS["iso"])
+        if direction is None:
+            direction, up, _label, _key = STANDARD_VIEWS.get(view, STANDARD_VIEWS["iso"])
         bounds = scene.visible_bounds()
-        set_view(cam, direction, up, bounds, margin=1.05)
+        set_view(cam, direction, up, bounds)
         if bounds:
-            # cadrage serré selon le rapport largeur/hauteur
-            ren.ResetCamera(bounds)
-            cam.SetParallelProjection(True)
-            set_view(cam, direction, up, bounds, margin=0.9 if width >= height else 1.1)
+            top, right = cam.GetViewUp(), tf.cross(cam.GetViewUp(), tf.normalize(direction))
+            half = [0.5 * sum(abs(a[i]) * (bounds[2 * i + 1] - bounds[2 * i]) for i in range(3)) for a in (right, top)]
+            cam.SetParallelScale(1.06 * max(half[1], half[0] * height / width, 1.0))
+    scene.prepare()
     frame_depth(ren)
     win.Render()
     w2i = vtkWindowToImageFilter()

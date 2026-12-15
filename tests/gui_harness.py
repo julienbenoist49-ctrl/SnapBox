@@ -67,6 +67,7 @@ class Gui:
     def pump(self, ms: int = 0) -> None:
         for _ in range(3):
             self.app.processEvents()
+            self.v.flush_render() if hasattr(self, "v") else None  # l'image programmée est dessinée
         if ms:
             from PySide6.QtTest import QTest
 

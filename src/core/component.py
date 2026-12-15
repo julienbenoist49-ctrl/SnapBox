@@ -190,6 +190,8 @@ class ComponentDefinition:
     source_file: str = ""
     tags: list[str] = field(default_factory=list)
     bodies: list[SubBody] = field(default_factory=list)  # arborescence interne d'un STEP composé
+    volume: float = 0.0  # mm³, calculé à la compilation (masse affichée sans relire le B-Rep)
+    centroid: tf.Vec = (0.0, 0.0, 0.0)
 
     @property
     def dimensions(self) -> tf.Vec:
@@ -223,6 +225,8 @@ class ComponentDefinition:
             "keepout": self.keepout.to_dict() if self.keepout else None,
             "bbox_mm": list(self.bbox),
             "dimensions_mm": list(self.dimensions),
+            "volume_mm3": self.volume,
+            "centroid_mm": list(self.centroid),
             "revision": self.revision,
             "created": self.created,
             "modified": self.modified,
@@ -259,6 +263,8 @@ class ComponentDefinition:
             source_file=data.get("source_file", ""),
             tags=list(data.get("tags", [])),
             bodies=[SubBody.from_dict(b) for b in data.get("bodies") or []],
+            volume=float(data.get("volume_mm3", 0.0)),
+            centroid=_v(data.get("centroid_mm")),
         )
 
     def copy(self) -> "ComponentDefinition":

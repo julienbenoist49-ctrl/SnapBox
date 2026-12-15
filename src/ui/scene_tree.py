@@ -100,9 +100,11 @@ class SceneTree(QWidget):
         self._opened: set[str] = set()  # dossiers « Sous-éléments » dépliés (repliés au départ)
         self._sub: dict[tuple[str, str, str], QTreeWidgetItem] = {}
         self._current: tuple[str, str, str] | None = None  # usinage ou sous-corps désigné : (genre, pièce, identifiant)
-        self.ctl.documentChanged.connect(lambda _p: self.rebuild())
+        self._shown: tuple | None = None  # contenu affiché : l'arbre n'est refait que s'il change
+        self.ctl.documentChanged.connect(lambda _p: self.refresh())
         self.ctl.documentReset.connect(self.rebuild)
         self.ctl.selectionChanged.connect(self._on_external_selection)
+        self.ctl.bodySelected.connect(self._on_external_body)
         self.ctl.libraryChanged.connect(lambda _c: self.rebuild())
         self.rebuild()
 
@@ -113,8 +115,29 @@ class SceneTree(QWidget):
 
     # ---------------------------------------------------------------- construction
     @crashlog.guarded("Arborescence")
+    def refresh(self) -> None:
+        """Après une commande : déplacer une pièce ne change rien à l'arbre, inutile de recréer ses centaines de lignes."""
+        if self._shown is None or self._content() != self._shown:
+            self.rebuild()
+
+    def _content(self) -> tuple:
+        asm, prov = self.ctl.document.assembly, self.ctl.document.provider
+
+        def describe(nid: str) -> tuple:
+            n = asm.nodes[nid]
+            base = (nid, n.name, n.visible, n.constraint.describe() if n.constraint is not None else "")
+            if isinstance(n, Group):
+                return (*base, tuple(describe(c) for c in n.children))
+            ops = tuple((op.id, op.describe(), op.enabled, op.linked_instance) for op in n.ops)
+            errors = tuple(prov.machining_errors(n)) if ops else ()
+            return (*base, id(prov.info(n)), n.block, tuple(sorted(n.body_visibility.items())), ops, errors)
+
+        return (id(asm), *(describe(r) for r in asm.roots))
+
+    @crashlog.guarded("Arborescence")
     def rebuild(self) -> None:
         self._updating = True
+        self._shown = None
         try:
             scroll = self.tree.verticalScrollBar().value()
             self.tree.clear()
@@ -145,6 +168,7 @@ class SceneTree(QWidget):
             self._sync_selection(self.ctl.selection)
             self._apply_filter(self.filter.text())
             self.tree.verticalScrollBar().setValue(scroll)
+            self._shown = self._content()
         finally:
             self._updating = False
 
@@ -316,6 +340,20 @@ class SceneTree(QWidget):
         if not self._selecting:
             self._current = None
         self._sync_selection(ids)
+
+    @crashlog.guarded("Sous-pièce désignée dans la vue 3D")
+    def _on_external_body(self, part_id: str, body_id: str) -> None:
+        """Sous-pièce cliquée dans la vue : son dossier s'ouvre et elle y est sélectionnée."""
+        target = ("body", part_id, body_id)
+        if not body_id or self._current == target or part_id not in self._items:
+            return
+        item = self._items[part_id]
+        folder = next((item.child(i) for i in range(item.childCount()) if item.child(i).data(0, ROLE_KIND) == "bodies"), None)
+        if folder is None:
+            return
+        folder.setExpanded(True)
+        self._current = target
+        self._sync_selection([part_id])
 
     @crashlog.guarded("Sélection dans l'arborescence")
     def _sync_selection(self, ids) -> None:

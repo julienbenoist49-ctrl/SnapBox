@@ -1,18 +1,38 @@
-"""Projection orthogonale 2D exacte (``HLRBRep_Algo``) commune aux exports SVG et DXF."""
+"""Projection orthogonale 2D commune aux exports SVG, DXF et image.
+
+Deux moteurs : ``HLRBRep_PolyAlgo`` (par défaut, sur le maillage : quelques dixièmes de seconde pour un modèle fournisseur) et
+``HLRBRep_Algo`` (« haute précision », courbes exactes : jusqu'à cent fois plus lent). Avec le premier, les cercles vus de face
+et les droites restent exacts : ils sont relus sur le B-Rep par :mod:`.linework` ; seules les ellipses et les splines sont
+approchées, à ``LINEAR`` millimètre près.
+"""
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Callable, Sequence
 
-from OCP.BRepAdaptor import BRepAdaptor_Curve
-from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
+from OCP.BRep import BRep_Tool
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line, GeomAbs_Sphere
 from OCP.HLRAlgo import HLRAlgo_Projector
-from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
+from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape, HLRBRep_PolyAlgo, HLRBRep_PolyHLRToShape
+from OCP.TopExp import TopExp
+from OCP.TopLoc import TopLoc_Location
 
 from .. import geometry as geo
 from .. import transform as tf
-from ..occ import iter_shapes
+from ..occ import iter_shapes, unique_shapes
+from .drawing import Arc2D, Circle2D, Drawing, Line2D, Poly2D, Text2D
+from .linework import Linework
+from .occlusion import Frame, Rect, Screen, Skin, buried, stacks
+
+__all__ = ["VIEWS", "Arc2D", "Circle2D", "Drawing", "Line2D", "Poly2D", "Text2D", "add_axes", "add_dimensions", "project_document",
+           "project_parts", "project_shapes", "view_for"]
+
+#: finesse du maillage projeté par le moteur rapide
+LINEAR = 0.05
+ANGULAR = 0.5
+
+Progress = Callable[[float, str], None]
 
 SQ3 = 1.0 / math.sqrt(3.0)
 SQ2 = 1.0 / math.sqrt(2.0)
@@ -27,88 +47,6 @@ VIEWS: dict[str, tuple[tf.Vec, tf.Vec, str]] = {
     "right": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), "Droite"),
     "iso": ((SQ3, -SQ3, SQ3), (SQ2, SQ2, 0.0), "Isométrique"),
 }
-
-
-@dataclass
-class Line2D:
-    x1: float
-    y1: float
-    x2: float
-    y2: float
-    layer: str
-
-
-@dataclass
-class Circle2D:
-    cx: float
-    cy: float
-    r: float
-    layer: str
-
-
-@dataclass
-class Arc2D:
-    cx: float
-    cy: float
-    r: float
-    a0: float  # degrés, sens trigonométrique
-    a1: float
-    layer: str
-
-
-@dataclass
-class Poly2D:
-    points: list[tuple[float, float]]
-    layer: str
-
-
-@dataclass
-class Text2D:
-    x: float
-    y: float
-    text: str
-    height: float
-    layer: str
-    anchor: str = "middle"
-
-
-@dataclass
-class Drawing:
-    title: str = ""
-    entities: list = field(default_factory=list)
-
-    def bounds(self, annotations: bool = True) -> tuple[float, float, float, float]:
-        """Étendue du dessin ; sans ``annotations``, celle des pièces seules (ni croix d'axes, ni cotes)."""
-        xs: list[float] = []
-        ys: list[float] = []
-        for e in self.entities:
-            if not annotations and e.layer in ("axes", "cotes"):
-                continue
-            if isinstance(e, Line2D):
-                xs += [e.x1, e.x2]
-                ys += [e.y1, e.y2]
-            elif isinstance(e, Circle2D):
-                xs += [e.cx - e.r, e.cx + e.r]
-                ys += [e.cy - e.r, e.cy + e.r]
-            elif isinstance(e, Arc2D):  # seulement la portion tracée : un arc rentrant ne déborde pas de la pièce
-                sweep = (e.a1 - e.a0) % 360.0
-                angles = [e.a0, e.a1] + [q for q in (0.0, 90.0, 180.0, 270.0) if (q - e.a0) % 360.0 < sweep]
-                xs += [e.cx + e.r * math.cos(math.radians(a)) for a in angles]
-                ys += [e.cy + e.r * math.sin(math.radians(a)) for a in angles]
-            elif isinstance(e, Poly2D):
-                xs += [p[0] for p in e.points]
-                ys += [p[1] for p in e.points]
-            elif isinstance(e, Text2D):  # largeur estimée : une cote ne doit pas sortir de la feuille
-                w = 0.6 * e.height * len(e.text)
-                left = e.x - {"start": 0.0, "middle": 0.5, "end": 1.0}[e.anchor] * w
-                xs += [left, left + w]
-                ys += [e.y, e.y + e.height]
-        if not xs:
-            return (0.0, 0.0, 0.0, 0.0)
-        return (min(xs), min(ys), max(xs), max(ys))
-
-    def layer(self, name: str) -> list:
-        return [e for e in self.entities if e.layer == name]
 
 
 def _edges(compound):
@@ -145,52 +83,119 @@ def _classify(edge, layer: str, out: list, circle_layer: str | None) -> None:
         out.append(Poly2D([(p[0], p[1]) for p in pts], layer))
 
 
+def _quiet(_fraction: float, _text: str) -> None:
+    pass
+
+
 def project_shapes(shapes: Sequence, view_dir: Sequence[float], xdir: Sequence[float], hidden: bool = True,
-                   smooth: bool = False, title: str = "") -> Drawing:
-    algo = HLRBRep_Algo()
-    count = 0
-    for s in shapes:
-        if s is not None and not s.IsNull():
-            algo.Add(s)
-            count += 1
+                   smooth: bool = False, title: str = "", exact: bool = False, progress: Progress | None = None) -> Drawing:
+    """``exact`` : courbes analytiques du B-Rep, lent ; sinon projection du maillage, cercles et droites exacts."""
+    progress = progress or _quiet
     drawing = Drawing(title)
-    if count == 0:
+    shapes = [s for s in shapes if s is not None and not s.IsNull()]
+    if not shapes:
         return drawing
-    x, _y, z = tf.orthonormal_frame(view_dir, xdir)
-    algo.Projector(HLRAlgo_Projector(geo.ax2((0.0, 0.0, 0.0), z, x)))
-    algo.Update()
-    algo.Hide()
-    hlr = HLRBRep_HLRToShape(algo)
-    visible = [hlr.VCompound(), hlr.OutLineVCompound()]
-    if smooth:
-        visible.append(hlr.Rg1LineVCompound())
-    for comp in visible:
-        for e in _edges(comp):
-            _classify(e, "contours", drawing.entities, "percages")
-    if hidden:
-        for comp in (hlr.HCompound(), hlr.OutLineHCompound()):
-            for e in _edges(comp):
-                _classify(e, "aretes_cachees", drawing.entities, "aretes_cachees")
-    drawing.entities = _without_duplicates(drawing.entities)
+    x, y, z = tf.orthonormal_frame(view_dir, xdir)
+    projector = HLRAlgo_Projector(geo.ax2((0.0, 0.0, 0.0), z, x))
+    work = _project_exact(shapes, projector, hidden, smooth, progress) if exact else _project_mesh(shapes, projector, (x, y, z), hidden, smooth, progress)
+    drawing.entities = work.entities(lambda f: progress(0.85 + 0.15 * f, "Mise au propre des traits"))
+    progress(1.0, "Terminé")
     return drawing
 
 
-def _without_duplicates(entities: list) -> list:
-    """Un trait n'est tracé qu'une fois : une arête cachée exactement sous une arête visible disparaît (découpe laser,
-    Visio). Les arêtes visibles sont listées en premier et l'emportent."""
-    seen, out = set(), []
-    for e in entities:
-        if isinstance(e, Line2D):
-            key = ("l", *sorted(((round(e.x1, 3), round(e.y1, 3)), (round(e.x2, 3), round(e.y2, 3)))))
-        elif isinstance(e, Circle2D):
-            key = ("c", round(e.cx, 3), round(e.cy, 3), round(e.r, 3))
-        elif isinstance(e, Arc2D):
-            key = ("a", round(e.cx, 3), round(e.cy, 3), round(e.r, 3), round(e.a0, 2), round(e.a1, 2))
-        else:
-            key = None
-        if key is None or key not in seen:
-            out.append(e)
-        seen.add(key)
+def _project_exact(shapes: list, projector: HLRAlgo_Projector, hidden: bool, smooth: bool, progress: Progress) -> Linework:
+    algo = HLRBRep_Algo()
+    for s in shapes:
+        algo.Add(s)
+    algo.Projector(projector)
+    progress(0.05, "Projection exacte des courbes, sans étape intermédiaire")
+    algo.Update()
+    algo.Hide()
+    progress(0.6, "Extraction des traits")
+    hlr = HLRBRep_HLRToShape(algo)
+    work = Linework()
+    for under, comps in ((False, [hlr.VCompound(), hlr.OutLineVCompound(), *([hlr.Rg1LineVCompound()] if smooth else [])]),
+                         (True, [hlr.HCompound(), hlr.OutLineHCompound()] if hidden else [])):
+        found: list = []
+        for comp in comps:
+            for e in _edges(comp):
+                _classify(e, "aretes_cachees" if under else "contours", found, "aretes_cachees" if under else "percages")
+        for e in found:
+            work.add_entity(e, under)
+    return work
+
+
+def _project_mesh(shapes: list, projector: HLRAlgo_Projector, frame: Frame, hidden: bool, smooth: bool, progress: Progress) -> Linework:
+    circles: list[tuple[float, float, float]] = []
+    known: dict = {}
+    sources: dict = {}
+    shells: list[tuple[Rect, float, object]] = []
+    screens: list[Screen] = []
+    for i, s in enumerate(shapes):
+        progress(0.35 * i / len(shapes), f"Maillage des pièces ({i + 1}/{len(shapes)})")
+        geo.ensure_mesh(s, LINEAR, ANGULAR)
+        circles += _round_edges(s, frame, known)
+        skin = sources.get(s.TShape())
+        if skin is None:
+            skin = sources[s.TShape()] = Skin(s.Located(TopLoc_Location()), LINEAR, ANGULAR)
+        boxes, panels = skin.placed(tf.from_gp_trsf(s.Location().Transformation()), frame)
+        shells += [(rect, z, shell.Moved(s.Location())) for (rect, z), shell in zip(boxes, skin.shells)]
+        screens += panels
+    rects = [b[0] for b in shells]
+    extent = math.hypot(max(r[2] for r in rects) - min(r[0] for r in rects), max(r[3] for r in rects) - min(r[1] for r in rects)) if rects else 0.0
+    work = Linework(circles, ANGULAR, LINEAR, extent)
+    if not hidden:
+        progress(0.35, "Recherche des pièces entièrement cachées")
+        shells = [s for s in shells if not buried(s[0], s[1], screens)]
+    groups = stacks([s[0] for s in shells])
+    total = sum(len(g) ** 2 for g in groups)
+    done = 0
+    for group in groups:
+        progress(0.4 + 0.45 * done / total, "Projection et arêtes cachées")
+        done += len(group) ** 2
+        algo = HLRBRep_PolyAlgo()
+        for i in group:
+            algo.Load(shells[i][2])
+        algo.Projector(projector)
+        algo.Update()
+        hlr = HLRBRep_PolyHLRToShape()
+        hlr.Update(algo)
+        for under, comps in ((False, [hlr.VCompound(), hlr.OutLineVCompound(), *([hlr.Rg1LineVCompound()] if smooth else [])]),
+                             (True, [hlr.HCompound(), hlr.OutLineHCompound()] if hidden else [])):
+            for comp in comps:
+                for e in _edges(comp):
+                    p, q = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(e)), BRep_Tool.Pnt_s(TopExp.LastVertex_s(e))
+                    work.add_segment((p.X(), p.Y(), q.X(), q.Y()), under)
+    return work
+
+
+def _round_edges(shape, frame: Frame, known: dict) -> list[tuple[float, float, float]]:
+    """Cercles du modèle vus de face, et silhouettes des sphères : ``(cx, cy, r)`` sur la feuille."""
+    x, y, z = frame
+    key = shape.TShape()
+    local = known.get(key)
+    if local is None:  # relevé une seule fois par géométrie, les instances ne diffèrent que par leur position
+        local = known[key] = []
+        bare = shape.Located(TopLoc_Location())
+        for e in unique_shapes(bare, "edge"):
+            if BRep_Tool.Degenerated_s(e):
+                continue
+            c = BRepAdaptor_Curve(e)
+            if c.GetType() == GeomAbs_Circle:
+                circ = c.Circle()
+                o, d = circ.Location(), circ.Axis().Direction()
+                local.append(((o.X(), o.Y(), o.Z()), (d.X(), d.Y(), d.Z()), circ.Radius()))
+        for f in unique_shapes(bare, "face"):
+            s = BRepAdaptor_Surface(f, False)
+            if s.GetType() == GeomAbs_Sphere:
+                o = s.Sphere().Location()
+                local.append(((o.X(), o.Y(), o.Z()), None, s.Sphere().Radius()))
+    M = tf.from_gp_trsf(shape.Location().Transformation())
+    out = []
+    for o, d, r in local:
+        if d is None or abs(abs(tf.dot(tf.apply_vector(M, d), z)) - 1.0) < 1e-7:
+            c = tf.apply_point(M, o)
+            out.append((tf.dot(c, x), tf.dot(c, y), r))
     return out
 
 
@@ -240,15 +245,20 @@ def view_for(name: str) -> tuple[tf.Vec, tf.Vec, str]:
         raise ValueError(f"vue inconnue : {name}") from exc
 
 
-def project_parts(document, part_ids: Sequence[str], view_dir, xdir, hidden: bool = True, title: str = "") -> Drawing:
-    """Projette exactement les pièces demandées (même masquées dans la vue 3D), sans axes ni cotes."""
+def project_parts(document, part_ids: Sequence[str], view_dir, xdir, hidden: bool = True, title: str = "", exact: bool = False,
+                  progress: Progress | None = None) -> Drawing:
+    """Projette les pièces demandées (même masquées dans la vue 3D), sans axes ni cotes."""
     asm = document.assembly
-    shapes = [document.provider.world_shape(asm, asm.part(pid)) for pid in part_ids]
-    return project_shapes(shapes, view_dir, xdir, hidden, title=title)
+    shapes = []
+    for i, pid in enumerate(part_ids):
+        if progress is not None:
+            progress(0.0, f"Lecture des pièces ({i + 1}/{len(part_ids)})")
+        shapes.append(document.provider.world_shape(asm, asm.part(pid)))
+    return project_shapes(shapes, view_dir, xdir, hidden, title=title, exact=exact, progress=progress)
 
 
 def project_document(document, view: str = "front", ids: list[str] | None = None, hidden: bool = True,
-                     axes: bool = True, dimensions: bool = False, view_dir=None, xdir=None, title: str = "") -> Drawing:
+                     axes: bool = True, dimensions: bool = False, view_dir=None, xdir=None, title: str = "", exact: bool = False) -> Drawing:
     """Projette les pièces visibles (ou sélectionnées) du document selon une vue."""
     from .mesh_export import export_parts_list
 
@@ -259,7 +269,7 @@ def project_document(document, view: str = "front", ids: list[str] | None = None
         view_dir, xdir, label = view_for(view)
     else:
         label = title or "Vue personnalisée"
-    drawing = project_shapes(shapes, view_dir, xdir, hidden, title=title or label)
+    drawing = project_shapes(shapes, view_dir, xdir, hidden, title=title or label, exact=exact)
     if axes:
         add_axes(drawing)
     if dimensions:

@@ -338,12 +338,12 @@ class Assembly:
             d["machining"] = [op.to_dict() for op in n.ops]
         return d
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, embedded: bool = True) -> dict[str, Any]:
         return {
             "name": self.name,
             "metadata": dict(self.metadata),
             "nodes": [self.node_to_dict(r) for r in self.roots],
-            "embedded_shapes": {k: base64.b64encode(zlib.compress(v, 6)).decode("ascii") for k, v in self.embedded.items()},
+            "embedded_shapes": {k: base64.b64encode(zlib.compress(v, 6)).decode("ascii") for k, v in self.embedded.items()} if embedded else {},
         }
 
     def _load_node(self, d: dict[str, Any], parent: str | None) -> None:
@@ -384,9 +384,7 @@ class Assembly:
 
     def snapshot(self) -> str:
         """État complet (sans géométrie) pour l'historique Annuler/Rétablir."""
-        data = self.to_dict()
-        data.pop("embedded_shapes", None)
-        return json.dumps(data, sort_keys=True)
+        return json.dumps(self.to_dict(embedded=False), sort_keys=True)
 
     def restore(self, snap: str) -> None:
         data = json.loads(snap)

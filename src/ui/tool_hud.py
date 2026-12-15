@@ -199,7 +199,8 @@ class ToolHud(QFrame):
             self.shape_group.addButton(b)
             self.shape_buttons[code] = b
             h.addWidget(b)
-        h.addWidget(QLabel("Cotes :"))
+        self.ref_label = QLabel("Cotes :")
+        h.addWidget(self.ref_label)
         self.ref_center = _button("Centre", "ref_center", "Coter le centre de la découpe", lambda: self.measureFrom.emit(False), checkable=True)
         self.ref_border = _button("Bord ext.", "ref_border", "Coter le bord extérieur de la découpe, côté arête de référence",
                                   lambda: self.measureFrom.emit(True), checkable=True)
@@ -231,6 +232,9 @@ class ToolHud(QFrame):
         if not self.isVisible():
             return
         available = max(260, self.parentWidget().width() - reserved_right - 8)
+        self._shorten(False)
+        if not self.pages["drill"].isHidden() and self.pages["drill"].sizeHint().width() > available - 20:
+            self._shorten(True)
         for w in self.pages.values():  # réglages sur une seconde ligne quand la vue est étroite : jamais tronqués
             if not w.isHidden():
                 head = self.back.sizeHint().width() + self.title.sizeHint().width() + 40
@@ -245,6 +249,12 @@ class ToolHud(QFrame):
         centered = (self.parentWidget().width() - width) // 2
         self.move(max(8, min(centered, available + 8 - width)), 8)
         self.raise_()
+
+    def _shorten(self, compact: bool) -> None:
+        """Vue étroite : les boutons de cotes gardent leur icône et leur bulle d'aide, « Valider » reste entier."""
+        self.ref_label.setVisible(not compact)
+        for b in (self.ref_center, self.ref_border):
+            b.setToolButtonStyle(Qt.ToolButtonIconOnly if compact else Qt.ToolButtonTextBesideIcon)
 
     def reset_options(self) -> None:
         for w in (self.hole_invert, self.hole_face, self.hole_offset, self.edge_offset):

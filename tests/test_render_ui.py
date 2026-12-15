@@ -189,8 +189,9 @@ def export_all():
         d = ExportDialog(ctl, win.viewport, win, code, None); d.show(); app.processEvents()
         d.update_preview(); app.processEvents()
         if code in FORMATS_2D:  # ces formats ouvrent la fenêtre d'export 2D
-            d.export2dRequested.connect(lambda ids: win.show_export2d(ids or None)); d.export(); app.processEvents()
-            assert win.export2d.isVisible(); win.export2d.update_preview(); assert win.export2d._drawing is not None; win.export2d.close()
+            d.export2dRequested.connect(lambda keep, fmt: win.show_export2d(keep=keep, output=fmt)); d.export(); app.processEvents()
+            e = win.export2d; assert e.isVisible() and e.image_mode == (code == "png"); e.update_preview(); e.wait()
+            assert (e._shot if code == "png" else e._drawing) is not None, (code, e.info.text()); e.close()
         d.close()
 attempt("visserie/platines/rails", lambda: [D.PartsDialog(ctl.settings, win, t).close() for t in range(3)])
 attempt("perçage", drill)
