@@ -1,4 +1,5 @@
-"""Snap & Slide : glissement guidé sur paroi, rail DIN et baie 19", juxtaposition, crans 1U et décrochage."""
+"""Aimant auto (ex-Snap & Slide) : glissement guidé sur paroi, rail DIN et baie 19", juxtaposition, alignement sur les
+voisines, zones de contact, flèches du rail, crans 1U et décrochage."""
 from __future__ import annotations
 
 import time
@@ -89,6 +90,40 @@ def test_rail_module_clips_slides_and_juxtaposes():
     assert tf.get_translation(res.world)[0] == pytest.approx(91.0), "ne quitte pas le rail par le bout"
     res = s.follow(down(80.0, 10.0))
     assert res.attached and tf.get_translation(res.world)[1] == pytest.approx(0.0), "traction de 10 mm : reste clipsé"
+
+
+def test_rail_arrows_show_the_free_sliding_directions():
+    s = rail_session()
+    res = grab_rail(s, -30.0)
+    assert len(res.arrows) == 6 and not res.zones, "libre des deux côtés : deux flèches (tige + 2 traits de pointe)"
+    for a, b in res.arrows:
+        assert a[2] == pytest.approx(7.9) and b[2] == pytest.approx(7.9), "posées sur la face du rail"
+    shafts = [(a, b) for a, b in res.arrows if a[1] == b[1] == 0.0]
+    assert sorted(round(b[0]) for _a, b in shafts) == [-54, -6], "longueur 15 mm de part et d'autre du module de 18 mm"
+    res = s.follow(down(29.0))
+    assert res.contacts and len(res.arrows) == 3, "collé au voisin : plus de flèche de ce côté"
+    assert max(b[0] for _a, b in res.arrows) < 23.0
+    (q,) = res.zones
+    assert {round(p[0], 6) for p in q} == {41.0} and {p[2] for p in q} == {7.5, 67.5}, "face de contact : 80 × 60 mm en X = 41"
+    assert {p[1] for p in q} == {-40.0, 40.0}
+    res = s.follow(down(400.0))
+    assert len(res.arrows) == 3 and min(b[0] for _a, b in res.arrows) < 70.0, "bout du rail : flèche vers l'intérieur seulement"
+
+
+def test_contact_zones_on_a_wall_and_in_a_rack():
+    b = (-10.0, -5.0, 0.0, 10.0, 5.0, 8.0)
+    mover = ss.Mover("surface_2d", ss.default_frame("surface_2d", b), b)
+    items = [ss.Item("wall", tf.identity(), (-100.0, -50.0, -3.0, 100.0, 50.0, 0.0)),
+             ss.Item("tall", tf.translation(0.0, 30.0, 0.0), (-10.0, -5.0, 0.0, 10.0, 5.0, 20.0))]
+    s = ss.SlideSession(mover, items, tf.identity())
+    s.attach(ss.plane_guide("wall", 5, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (-100.0, 100.0, -50.0, 50.0)),
+             tf.identity(), down(0.0))
+    res = s.follow(down(2.0, 22.0))
+    assert tf.get_translation(res.world) == pytest.approx((0.0, 20.0, 0.0)), "collé dessous, centré sur la voisine"
+    (q,) = res.zones
+    assert {p[1] for p in q} == {25.0} and {p[2] for p in q} == {0.0, 8.0}, "hauteur commune : 8 mm (la plus basse)"
+    assert {p[0] for p in q} == {-10.0, 10.0}
+    assert not s.follow(down(2.0, -20.0)).zones, "loin de tout : aucune zone"
 
 
 def test_rail_pull_detaches_and_reattaches_only_after_leaving():
@@ -184,7 +219,10 @@ def test_surface_slide_detach_and_relation():
     guide = ss.plane_guide("wall", 5, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), (-100.0, 100.0, -50.0, 50.0))
     s.attach(guide, tf.identity(), down(0.0))
     res = s.follow(down(8.0, 1.0))
-    assert tf.get_translation(res.world) == pytest.approx((10.0, 1.0, 0.0)) and res.contacts, "collé au voyant voisin"
+    assert tf.get_translation(res.world) == pytest.approx((10.0, 0.0, 0.0)) and res.contacts, "collé au voyant, arêtes alignées"
+    assert "aligné sur la voisine" in res.text
+    res = s.follow(down(8.0, 6.0))
+    assert tf.get_translation(res.world) == pytest.approx((10.0, 6.0, 0.0)), "6 mm d'écart : collé sans être aligné"
     res = s.follow(down(95.0, 0.0))
     assert tf.get_translation(res.world)[0] == pytest.approx(90.0), "ne sort pas de la face"
     rel = s.relation("edge")

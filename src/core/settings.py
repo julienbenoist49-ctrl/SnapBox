@@ -21,11 +21,13 @@ class AssemblySettings:
     rotate_step: float = 15.0
     edge_dim_mode: str = "center"  # "center" | "edge"
     magnet_radius_px: int = 14
-    snap_slide: bool = True  # Snap & Slide (G) : glissement guidé sur paroi, rail DIN ou baie
+    snap_slide: bool = True  # Aimant auto (G, ex-Snap & Slide) : glissement guidé sur paroi, rail DIN ou baie
     slide_gap: float = 0.0  # jeu entre deux modules juxtaposés, mm
     rack_u_snap: bool = True  # crans de 1U (44,45 mm) dans une baie 19"
-    snap_edges_first: bool = False  # Snap & Slide : arêtes avant trous (comme Alt maintenue)
+    snap_edges_first: bool = False  # Aimant auto : arêtes avant trous (comme Alt maintenue)
     live_dims: bool = True  # bouton Cotes : cotes X / Y / Z et écart au voisin pendant le glissement
+    gizmo_rotation: bool = False  # Gizmo épuré : arcs de rotation seulement sur demande (R ou bouton « Rotation »)
+    gizmo_planes: bool = False  # poignées planaires XY / XZ / YZ (Paramètres ▸ Assemblage)
 
 
 @dataclass

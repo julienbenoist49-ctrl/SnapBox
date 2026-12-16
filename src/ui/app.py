@@ -213,7 +213,7 @@ def _shared_shapes(out: Path) -> str:
 
 
 def _snap_slide(win, ctl, uid: str) -> str:
-    """Snap & Slide : rail DIN généré, deux modules déposés dessus, puis le second glissé contre le premier."""
+    """Aimant auto : rail DIN généré, deux modules déposés dessus, puis le second glissé contre le premier."""
     from PySide6.QtCore import QPointF
 
     from ..core import transform as tf
@@ -247,11 +247,13 @@ def _snap_slide(win, ctl, uid: str) -> str:
         for x in (0.0, -20.0, (a[0] + a[3]) / 2.0 + 2.0):
             v.slider.update(*v._display(point(x)))
         worst = max(v.slider.frame_ms)
+        if not (v.slider.zone.GetVisibility() and v.slider.arrows.GetVisibility()):
+            raise RuntimeError("zone de contact verte ou flèches du rail absentes")
         v.slider.finish()
         a, b = (doc.provider.node_world_bounds(doc.assembly, pid) for pid in ids)
         if abs(b[0] - a[3]) > 0.05 or not isinstance(doc.assembly.node(ids[1]).constraint, SupportRelation):
             raise RuntimeError(f"juxtaposition manquée : {a[3]:.2f} / {b[0]:.2f}")
-        return f"2 modules juxtaposés sur le rail, {worst:.2f} ms par image au plus"
+        return f"2 modules juxtaposés sur le rail (zone verte et flèches), {worst:.2f} ms par image au plus"
     finally:
         definition.mount_rules = old
 
@@ -376,7 +378,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
         step("créateur de formes", lambda: _shape_creator(win, plate, out))
         step("formes partagées .sshp", lambda: _shared_shapes(out))
         if rj:
-            step("Snap & Slide rail DIN", lambda: _snap_slide(win, ctl, rj))
+            step("Aimant auto rail DIN", lambda: _snap_slide(win, ctl, rj))
         mass, _cog = doc.total_mass()
         lines.append(f"    masse totale : {mass:.1f} g")
         if rj:

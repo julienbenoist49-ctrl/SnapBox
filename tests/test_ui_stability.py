@@ -90,12 +90,125 @@ def test_caliper_points_edges_and_faces(tmp_path):
         assert v.measure_first is None and v.measure_text.GetVisibility() and "d = " in text, text
         assert abs(float(text.split("=")[1].split("mm")[0]) - (120 ** 2 + 80 ** 2) ** 0.5) < 0.01, text
         assert any("ΔX = 120.000" in s for s in lines[-1]), lines[-1]
+        assert not win.measure_dialog.isVisible(), "plus de fenêtre au milieu de la vue : tout est dans le bandeau"
+        hud = v.hud; assert hud.isVisible() and hud.pages["measure"].isVisible() and hud.title.text() == "Pied à coulisse"
+        assert hud.measure_values.text().startswith("d = 144.22   ΔX = 120.00   ΔY = 80.00   ΔZ = 0.00"), hud.measure_values.text()
+        assert text.splitlines()[1].strip() == "ΔX 120.00   ΔY 80.00   ΔZ 0.00", text
+        assert v.measure_axes[0].GetVisibility() and v.measure_axes[1].GetVisibility() and not v.measure_axes[2].GetVisibility()
+        assert hud.measure_copy.isEnabled() and hud.measure_copy.text() == "Copier les mesures"
+        hud.measure_copy.click(); g.pump()
+        assert QApplication.clipboard().text().splitlines()[0] == "d = 144.222 mm" and hud.measure_copy.text() == "Copié !"
+        g.pump(1700); assert hud.measure_copy.text() == "Copier les mesures"
         g.click(g.at((b[0] + 30, b[1] + 0.15, b[5]))); g.pump()
         assert v.measure_first.kind == "edge" and v.measure_text.GetInput().strip() == "L = 120.00 mm", v.measure_text.GetInput()
+        assert hud.measure_values.text().startswith("L = 120.00") and not any(a.GetVisibility() for a in v.measure_axes)
         ctl.select([a]); ctl.delete_selection(); g.pump(); cb = g.bounds(c)
         g.click(g.at(((cb[0] + cb[3]) / 2, (cb[1] + cb[4]) / 2, cb[5]))); g.pump(); g.hover(QPoint(300, 300))
         g.click(g.at(((cb[0] + cb[3]) / 2, (cb[1] + cb[4]) / 2, cb[5]))); g.pump()
-        v.exit_tool(); assert not v.measure_text.GetVisibility()
+        v.exit_tool(); assert not v.measure_text.GetVisibility() and not any(a.GetVisibility() for a in v.measure_axes)
+    """)
+
+
+def test_master_rebase_tab_unlocks_and_keeps_instances_in_place(tmp_path):
+    """Onglet Recalage : libre pour un composant absent du projet ; posé, il se déverrouille (aucune instance figée) ou se
+    recale avec mise à jour à la validation (instance figée) ; après compilation, aucune instance n'a bougé, Annuler compris."""
+    run(tmp_path, """
+        from PySide6.QtCore import QTimer
+        from src.ui.component_editor import ComponentEditor
+        uid = g.lib.search("RJ45")[0].uuid
+        free_uid = g.lib.search("voyant")[0].uuid
+        ed = ComponentEditor(g.lib, g.lib.shape(free_uid), g.lib.definition(free_uid), False, ctl, win); ed.show(); g.pump(30)
+        assert ed.tabs.isTabEnabled(1) and ed.tabs.tabToolTip(1) == "Réorienter les axes et replacer l'origine X/Y/Z du composant"
+        assert ed.rebase_banner.isHidden() and ed.align_content.isEnabled(), "absent du projet : recalage libre"
+        ed.reject(); g.pump()
+        plate = g.plate(160, 100, 3, (0, 0, 0))
+        topo = g.doc.provider.topology(g.doc.assembly.part(plate))
+        top = max((f for f in topo.face_infos() if f.kind == "plane"), key=lambda f: (round(f.normal[2], 6), f.area))
+        seated = ctl.insert_library(uid, tf.translation(0, 0, 30)); g.pump()
+        anchor = next(a for a in g.doc.provider.info(g.doc.assembly.part(seated)).anchors if a.kind == "mount")
+        x = top.xdir or tf.any_perpendicular(top.normal)
+        ctl.run(C.MateNodes(seated, (anchor.origin, anchor.normal, anchor.xdir), plate, (top.center, top.normal, x),
+                            support=(top.center, top.normal, x, top.uv_bounds)))
+        ctl.run(C.SetRelation(seated, {"du": 30.0, "dv": 25.0}))
+        free = ctl.insert_library(uid, tf.chain(tf.translation(150, 40, 0), tf.rot_z(30.0))); g.pump()
+        before = {n: g.bounds(n) for n in (seated, free)}
+        lw = win.show_library(); g.pump()
+        seen = {}
+        def drive(steps):
+            ed = QApplication.activeModalWidget()
+            try:
+                assert isinstance(ed, ComponentEditor), ed
+                seen["tab"] = ed.tabs.isTabEnabled(1)
+                seen["banner"] = not ed.rebase_banner.isHidden()
+                seen["locked"] = not ed.align_content.isEnabled()
+                seen["button"] = ed.rebase_button.text()
+                seen["text"] = ed.rebase_text.text()
+                ed.rebase_button.click()
+                seen["unlocked"] = ed.align_content.isEnabled() and ed.rebase_button.isHidden()
+                steps(ed)
+                ed.compile()
+            except Exception as exc:
+                seen["error"] = repr(exc); ed.reject()
+        QTimer.singleShot(150, lambda: drive(lambda ed: (ed._rotate(0, 90), ed._origin_center())))
+        lw.open_editor_for(uid); g.pump(50)
+        assert "error" not in seen, seen
+        assert seen["tab"] and seen["banner"] and seen["locked"] and seen["unlocked"], seen
+        assert seen["button"] == "Déverrouiller le recalage" and "posé 2 fois" in seen["text"], seen
+        for n in (seated, free):
+            assert all(abs(p - q) < 1e-6 for p, q in zip(g.bounds(n), before[n])), (n, g.bounds(n), before[n])
+        assert g.doc.assembly.node(seated).constraint.target == plate
+        # annuler / rétablir : les états de l'historique connaissent le recalage, rien ne saute
+        ctl.undo(); g.pump(); assert all(abs(p - q) < 1e-6 for p, q in zip(g.bounds(seated), before[seated]))
+        assert free not in g.doc.assembly.nodes
+        ctl.redo(); g.pump(); assert all(abs(p - q) < 1e-6 for p, q in zip(g.bounds(free), before[free]))
+        # instance figée : recalage proposé avec mise à jour à la validation ; elle ne bouge pas
+        ctl.select([free]); win.actions["lock"].trigger(); g.pump(); assert g.doc.assembly.node(free).locked
+        seen.clear()
+        QTimer.singleShot(150, lambda: drive(lambda ed: ed._rotate(2, -90)))
+        lw.open_editor_for(uid); g.pump(50)
+        assert "error" not in seen, seen
+        assert seen["button"] == "Recaler, puis mettre à jour les instances après validation" and "1 instance(s) figée(s)" in seen["text"], seen
+        for n in (seated, free):
+            assert all(abs(p - q) < 1e-6 for p, q in zip(g.bounds(n), before[n])), n
+        assert g.doc.assembly.node(free).locked
+        lw.close(); g.pump()
+        assert not g.crash_log()
+    """)
+
+
+def test_clean_gizmo_rotation_toggle_and_quarter_turns(tmp_path):
+    """Gizmo épuré : flèches seules ; R ou « Rotation (R) » ajoute les arcs (mémorisé) ; −90° / +90° pivotent d'un clic ;
+    les poignées planaires reviennent par les Paramètres."""
+    run(tmp_path, """
+        a = g.plate(120, 80, 4, (0, 0, 0)); v.view("iso"); v.fit(); ctl.select([a]); v.set_tool("move"); g.pump()
+        vis = lambda kind: [act.GetVisibility() for (k, _i), act in v.gizmo.actors.items() if k == kind]
+        assert all(vis("axis")) and not any(vis("ring")) and not any(vis("plane")), "par défaut : flèches X / Y / Z seules"
+        hud = v.hud; assert hud.pages["move"].isVisible() and not hud.rot_toggle.isChecked() and not hud.rot_box.isVisible()
+        # aucun arc ne prend la souris tant qu'il est masqué
+        c = v.gizmo.center; s = v.gizmo.size; r = v.gizmo.ring_points_local(2, 0.72)[5]
+        from src.render.camera import world_to_display
+        d = world_to_display(v.overlay, tf.add(c, tf.scale(r, s)))
+        assert v.gizmo.hit(v.overlay, d[0], d[1]) != ("ring", 2)
+        g.key(Qt.Key_R, "r"); g.pump()
+        assert all(vis("ring")) and ctl.settings.assembly.gizmo_rotation and hud.rot_toggle.isChecked() and hud.rot_box.isVisible()
+        assert v.gizmo.hit(v.overlay, d[0], d[1]) == ("ring", 2), "arc Z affiché : il se saisit"
+        hud.rot_toggle.click(); g.pump()
+        assert not any(vis("ring")) and not ctl.settings.assembly.gizmo_rotation
+        # quart de tour : les dimensions au sol s'échangent, la pièce reste sur place
+        b0 = g.bounds(a); hud.turn_plus.click(); g.pump(); b1 = g.bounds(a)
+        assert abs((b1[3] - b1[0]) - (b0[4] - b0[1])) < 1e-6 and abs((b1[4] - b1[1]) - (b0[3] - b0[0])) < 1e-6
+        assert g.doc.stack.undo_label == "Pivoter de +90°"
+        hud.turn_minus.click(); g.pump(); assert all(abs(x - y) < 1e-6 for x, y in zip(g.bounds(a), b0))
+        win.actions["rot_plus"].trigger(); g.pump(); assert g.doc.stack.undo_label == "Pivoter de +90°"
+        ctl.select([]); g.pump(); n = len(g.alerts); hud.turn_plus.click(); g.pump(); assert len(g.alerts) == n + 1, "rien de sélectionné"
+        # poignées planaires : option des Paramètres
+        st = ctl.settings; st.assembly.gizmo_planes = True; ctl.apply_settings(st); ctl.select([a]); g.pump()
+        assert all(vis("plane")) and not any(vis("ring"))
+        # angle saisi : visible seulement avec la rotation, axe choisi par bouton
+        hud.rot_toggle.click(); g.pump(); hud.move_axis.button(2).click(); hud.move_angle.setValue(90.0)
+        b0 = g.bounds(a); hud.move_apply.click(); g.pump(); b1 = g.bounds(a)
+        assert abs((b1[3] - b1[0]) - (b0[4] - b0[1])) < 1e-6, "rotation de 90° autour de Z saisie dans la mini-barre"
+        assert not g.crash_log()
     """)
 
 
@@ -868,10 +981,9 @@ def test_detected_din_clip_screw_in_hole_and_live_dims(tmp_path):
         v.slider.drag_move(uid, QPointF(g.at((60, 0, top)))); g.pump()
         assert v.slider.ghost.GetVisibility() and "Cotes" not in v.drag_text.GetInput() and not v.slider.dims.GetVisibility()
         v.slider.drag_leave(); win.actions["dims"].trigger(); assert ctl.settings.assembly.live_dims
-        btn = win.toolbars["assembly"].widgetForAction(win.actions["snap_slide"])
-        assert isinstance(btn, QToolButton) and btn.popupMode() == QToolButton.MenuButtonPopup
-        win.edges_first_action.setChecked(True); assert ctl.settings.assembly.snap_edges_first
-        win.edges_first_action.setChecked(False); assert not ctl.settings.assembly.snap_edges_first
+        btn = win.toolbars["assembly"].widgetForAction(win.actions["snap_slide"])  # Aimant auto : un clic, aucun sous-menu
+        assert isinstance(btn, QToolButton) and btn.menu() is None and btn.popupMode() != QToolButton.MenuButtonPopup
+        assert win.actions["snap_slide"].text() == "Aimant auto" and not hasattr(win, "edges_first_action")
         # vis M3 glissée près d'un trou du bloc : centrée dedans, sous la tête sur la face
         shape = geo.safe_cut(geo.box(100.0, 60.0, 20.0, (-50.0, -30.0, 0.0)), [geo.cylinder(1.7, 30.0, (x, 15.0, -5.0)) for x in (-30.0, 30.0)])
         det = detect(shape); assert det.rules == ["face", "holes", "edges"]
@@ -889,3 +1001,59 @@ def test_detected_din_clip_screw_in_hole_and_live_dims(tmp_path):
         assert abs(t[0] + 30.0) < 1e-6 and abs(t[1] - 215.0) < 1e-6 and abs(t[2] - 20.0) < 1e-6, t
         assert not g.crash_log()
     """)
+
+
+def test_lock_button_freezes_parts_against_every_gesture(tmp_path):
+    """Cadenas Figer / Déverrouiller (L) : une pièce figée ne glisse plus, n'a plus de Gizmo, refuse flèches, ±90° et
+    déplacement saisi ; l'arborescence et l'inspecteur le montrent ; un clic la libère."""
+    run(tmp_path, """
+        from PySide6.QtTest import QTest
+        from PySide6.QtWidgets import QPushButton
+        from src.core.constraints import SupportRelation
+        lock = win.actions["lock"]
+        assert not lock.isEnabled(), "rien de sélectionné : cadenas grisé"
+        bar = win.toolbars["assembly"]
+        acts = [a for a in bar.actions() if not a.isSeparator()]
+        assert acts.index(win.actions["lock"]) == acts.index(win.actions["snap_slide"]) + 1, "cadenas à côté de l'Aimant auto"
+        rail = ctl.insert_generated("din_rail", {"profile": "TH35-7.5", "length": 300}); g.pump()
+        uid = g.lib.search("voyant")[0].uuid; g.lib.definition(uid).mount_behavior = "rail_1d"
+        v.view("top"); v.fit(); g.pump(); top = g.bounds(rail)[5]
+        m = v.slider.drop(uid, QPointF(g.at((-40, 0, top)))) and ctl.selection[0]
+        assert isinstance(g.doc.assembly.node(m).constraint, SupportRelation)
+        v.set_tool("move"); g.pump()
+        assert lock.isEnabled() and not lock.isChecked() and v.gizmo.visible
+        QTest.keyClick(win, Qt.Key_L); g.pump()
+        assert g.doc.assembly.node(m).locked and lock.isChecked() and lock.text() == "Déverrouiller"
+        assert g.doc.stack.undo_label == "Figer"
+        assert not v.gizmo.visible and not any(a.GetVisibility() for a in v.gizmo.actors.values()), "pièce figée : pas de Gizmo"
+        item = win.tree._items[m]
+        assert "Figée" in item.toolTip(1)
+        win.inspector.refresh(); g.pump()
+        btn = win.inspector.findChild(QPushButton, "lockButton"); assert btn is not None and btn.text() == "Déverrouiller"
+        before = g.doc.assembly.world(m); w = g.bounds(m); c = ((w[0] + w[3]) / 2, (w[1] + w[4]) / 2, w[5])
+        n_alerts = len(g.alerts)
+        g.drag(g.at(c), g.at((c[0] + 60, c[1], c[2])), steps=10)  # glisser le long du rail
+        assert tf.is_close(g.doc.assembly.world(m), before, 1e-9) and not v.slider.active
+        assert len(g.alerts) > n_alerts and "figée" in g.alerts[-1]
+        g.drag(g.at(c), g.at((c[0], c[1] + 50, c[2])), steps=10)  # tirer hors du rail
+        assert isinstance(g.doc.assembly.node(m).constraint, SupportRelation) and g.doc.assembly.node(m).constraint.target == rail
+        g.key(Qt.Key_Right); win.actions["rot_plus"].trigger(); g.pump()
+        v.apply_move((5.0, 0.0, 0.0), 2, 0.0); g.pump()
+        assert tf.is_close(g.doc.assembly.world(m), before, 1e-9) and g.doc.stack.undo_label == "Figer"
+        # le rail bouge : le module figé le suit
+        ctl.select([rail]); g.pump(); assert not lock.isChecked()
+        ctl.run(C.MoveBy([rail], tf.translation(0, 30, 0))); g.pump()
+        assert abs(tf.get_translation(g.doc.assembly.world(m))[1] - tf.get_translation(before)[1] - 30) < 1e-6
+        # projet enregistré puis rouvert : toujours figée
+        path = str(Path(r"%TMP%") / "fige.sasm"); ctl.save_project(Path(path)); ctl.open_project(Path(path)); g.pump()
+        assert g.doc.assembly.node(m).locked and "Figée" in win.tree._items[m].toolTip(1)
+        # un clic sur le cadenas la libère
+        ctl.select([m]); g.pump(); assert lock.isChecked()
+        lock.trigger(); g.pump()
+        assert not g.doc.assembly.node(m).locked and not lock.isChecked() and lock.text() == "Figer"
+        w = g.bounds(m); c = ((w[0] + w[3]) / 2, (w[1] + w[4]) / 2, w[5]); x0 = c[0]
+        g.drag(g.at(c), g.at((c[0] + 40, c[1], c[2])), steps=10)
+        assert g.bounds(m)[0] > w[0] + 20, "libre : elle coulisse de nouveau sur le rail"
+        win.actions["rot_minus"].trigger(); g.pump(); assert g.doc.stack.undo_label == "Pivoter de -90°"
+        assert not g.crash_log()
+    """.replace("%TMP%", str(tmp_path).replace("\\", "/")))

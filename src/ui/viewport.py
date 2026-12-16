@@ -63,7 +63,7 @@ from ..render.camera import (  # noqa: E402
 from ..render import gl_support  # noqa: E402
 from ..render.scene import COLLISION_COLOR, DISPLAY_MODES, KEEPOUT_COLOR, SceneView, apply_background  # noqa: E402
 from ..render.vtk_utils import lines_polydata, text_hit  # noqa: E402
-from .gizmo import AXES, Gizmo  # noqa: E402
+from .gizmo import AXES, AXIS_COLORS, Gizmo  # noqa: E402
 from .icons import icon  # noqa: E402
 from .machining_mode import MachiningMode  # noqa: E402
 from .mouse_profiles import is_drag  # noqa: E402
@@ -73,8 +73,8 @@ from .tool_hud import ToolHud  # noqa: E402
 from .viewcube import ViewCube, describe, rotated_view, view_for  # noqa: E402
 
 TOOL_HINTS = {
-    "select": "Clic : sélectionner · Maj+clic : multi-sélection · Glisser une pièce : Snap & Slide (G) · Gizmo · S / Espace : menu rapide",
-    "move": "Glissez une flèche, un carré ou un arc, ou saisissez les valeurs. Clic : choisir une autre pièce ou un groupe",
+    "select": "Clic : sélectionner · Maj+clic : multi-sélection · Glisser une pièce : Aimant auto (G) · L : figer · S / Espace : menu rapide",
+    "move": "Glissez une flèche ou saisissez ΔX ΔY ΔZ · R : rotation · −90° / +90° : quart de tour · Clic : une autre pièce ou un groupe",
     "mate": "Clic 1 : connecteur de la pièce à déplacer. Clic 2 : connecteur cible",
     "align_hole": "Clic 1 : trou ou cylindre de la pièce à déplacer. Clic 2 : trou ou cylindre de référence",
     "align_edge": "Clic 1 : bord ou face latérale de la pièce à déplacer. Clic 2 : bord ou face de référence",
@@ -282,6 +282,20 @@ class Viewport(QWidget):
         self.measure_text.SetVisibility(False)
         self.overlay.AddActor2D(self.measure_text)
         self.measure_mid: tf.Vec | None = None
+        self.measure_axes: list[vtkActor] = []  # projections ΔX / ΔY / ΔZ, couleurs des axes (rouge, vert, bleu)
+        for k in range(3):
+            a = vtkActor()
+            m = vtkPolyDataMapper()
+            m.SetInputData(lines_polydata([((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))]))
+            a.SetMapper(m)
+            p = a.GetProperty()
+            p.SetColor(*AXIS_COLORS[k])
+            p.SetLineWidth(1.6)
+            p.SetOpacity(0.85)
+            p.LightingOff()
+            a.SetVisibility(False)
+            self.overlay.AddActor(a)
+            self.measure_axes.append(a)
 
         self._init_widgets()
 
@@ -417,6 +431,8 @@ class Viewport(QWidget):
         h.mateOffset.connect(self.hud_set_offset)
         h.mateDetach.connect(self.hud_detach)
         h.moveApplied.connect(self.apply_move)
+        h.rotationToggled.connect(self.set_gizmo_rotation)
+        h.quarterTurn.connect(lambda deg: self.ctl.quarter_turn(deg))
         h.holeOptions.connect(self._replay_alignment)
         h.edgeOptions.connect(self._replay_alignment)
         h.shapeChosen.connect(self._choose_shape)
@@ -467,8 +483,7 @@ class Viewport(QWidget):
         self.tool = tool
         self.machining.stop()
         if tool != "measure":
-            self.measure_actor.SetVisibility(False)
-            self.measure_text.SetVisibility(False)
+            self._show_measure([], None, None)
         self.tool_label.setText(TOOL_HINTS[tool] if tool == "select" else "")  # sinon la consigne est dans la mini-barre
         self.ctl.status("", 0)
         self._hand = False
@@ -479,7 +494,9 @@ class Viewport(QWidget):
             self.hud.hide()
         else:
             self.hud.reset_options()
-            self.hud.present(tool, TOOL_HINTS[tool], options=tool in ("move", "drill"))
+            self.hud.set_rotation(bool(self.ctl.settings.assembly.gizmo_rotation))
+            self.hud.set_measure("", "")
+            self.hud.present(tool, TOOL_HINTS[tool], options=tool in ("move", "drill", "measure"))
         self._update_gizmo()
         self._update_dims()
         self.toolChanged.emit(tool)
@@ -1465,10 +1482,16 @@ class Viewport(QWidget):
             self.marker.GetProperty().SetColor(1.0, 0.82, 0.0)
         self.tool_label.setText(e.describe if e is not None else "")
 
-    def _show_measure(self, segs: list, label: str | None, anchor) -> None:
+    def _show_measure(self, segs: list, label: str | None, anchor, axes=()) -> None:
+        """Segment mesuré, étiquette (une ou deux lignes) et projections ΔX / ΔY / ΔZ en rouge, vert et bleu."""
         self.measure_actor.SetVisibility(bool(segs))
         if segs:
             self.measure_mapper.SetInputData(lines_polydata(segs))
+        for k, actor in enumerate(self.measure_axes):
+            mine = [seg for i, seg in axes if i == k]
+            actor.SetVisibility(bool(mine))
+            if mine:
+                actor.GetMapper().SetInputData(lines_polydata(mine))
         self.measure_mid = anchor
         self.measure_text.SetVisibility(bool(label) and anchor is not None)
         if label:
@@ -1484,10 +1507,12 @@ class Viewport(QWidget):
             self.measure_first = e
             res = caliper.single(e)
             anchor = tf.scale(tf.add(*res.segment), 0.5) if res is not None else e.point
-            self._show_measure(self._measure_segments(e), res.label if res is not None else None, anchor)
+            label, banner, copied = caliper.readout(res) if res is not None else (None, "", "")
+            self._show_measure(self._measure_segments(e), label, anchor, self._measure_axes(res))
             if res is not None:
                 self.measureDone.emit(res.lines)
-            self.hud.present("measure", f"A : {e.describe}. Cliquez l'entité B", options=False)
+            self.hud.present("measure", f"A : {e.describe}. Cliquez l'entité B", options=True)
+            self.hud.set_measure(banner, copied)
             self.request_render()
             return
         a, self.measure_first = self.measure_first, None
@@ -1500,13 +1525,24 @@ class Viewport(QWidget):
             res = caliper.between(a, e, min_distance)
         except Exception as exc:  # pièce A supprimée entre les deux clics, géométrie dégénérée
             crashlog.log_exception("Mesure", exc)
-            self.hud.present("measure", TOOL_HINTS["measure"], options=False)
+            self.hud.present("measure", TOOL_HINTS["measure"], options=True)
+            self.hud.set_measure("", "")
             return
         segs = [res.segment] + self._measure_segments(a) + self._measure_segments(e)
-        self._show_measure(segs, res.label, tf.scale(tf.add(*res.segment), 0.5))
-        self.hud.present("measure", TOOL_HINTS["measure"], options=False)
+        label, banner, copied = caliper.readout(res)
+        self._show_measure(segs, label, tf.scale(tf.add(*res.segment), 0.5), self._measure_axes(res))
+        self.hud.present("measure", TOOL_HINTS["measure"], options=True)
+        self.hud.set_measure(banner, copied)
         self.measureDone.emit(res.lines)
         self.request_render()
+
+    @staticmethod
+    def _measure_axes(res) -> list:
+        """Projections colorées, seulement quand la mesure n'est pas déjà parallèle à un axe."""
+        if res is None or not res.has_delta:
+            return []
+        axes = caliper.projections(*res.segment)
+        return axes if len(axes) >= 2 else []
 
     # ================================================================ Gizmo
     def _selection_center(self):
@@ -1518,8 +1554,19 @@ class Viewport(QWidget):
         b = geo.bounds_union(filter(None, (self.doc.provider.node_world_bounds(self.doc.assembly, i) for i in ids)))
         return geo.bounds_center(b) if b else None
 
+    def set_gizmo_rotation(self, on: bool) -> None:
+        """Bouton « Rotation » de la mini-barre ou touche R : arcs de rotation du Gizmo et saisie d'un angle."""
+        self.ctl.set_gizmo_rotation(on)
+        self.hud.set_rotation(bool(on))
+        self._update_gizmo()
+        self.request_render()
+
     def _update_gizmo(self) -> None:
+        a = self.ctl.settings.assembly
+        self.gizmo.show_rotation, self.gizmo.show_planes = bool(a.gizmo_rotation), bool(a.gizmo_planes)
         center = self._selection_center() if self.tool in GIZMO_TOOLS and self.machining.peeked is None else None
+        if center is not None and self.doc.assembly.frozen_in(self.ctl.selection):
+            center = None  # pièce figée (cadenas) : aucune poignée à saisir par erreur
         self.gizmo.show(center)
         self.gizmo.update_scale(self.renderer)
 
@@ -1562,6 +1609,11 @@ class Viewport(QWidget):
         node = press.pop("slide")
         self.press = None
         if node not in self.doc.assembly.nodes:
+            return
+        if self.doc.assembly.frozen_in([node]):
+            if self.ctl.selection != [node]:
+                self.ctl.select([node])
+            self.ctl.alert(f"« {self.doc.assembly.node(node).name} » est figée : cliquez le cadenas (Figer, L) pour la libérer")
             return
         if self.ctl.selection != [node]:
             self.ctl.select([node])
@@ -1663,7 +1715,10 @@ class Viewport(QWidget):
             return
         if not cancel and not tf.is_close(dr["delta"], tf.identity()):
             label = "Pivoter" if dr["handle"][0] == "ring" else "Déplacer"
-            self.ctl.run(C.MoveBy(dr["ids"], dr["delta"], label=label))
+            if not self.ctl.run(C.MoveBy(dr["ids"], dr["delta"], label=label)):
+                self.scene.update_matrices(self.doc)  # refusé (pièce figée…) : l'aperçu revient en place
+                self._update_gizmo()
+                self.request_render()
         else:
             self.scene.update_matrices(self.doc)
             if self.explode_factor > 0:
@@ -1874,6 +1929,8 @@ class Viewport(QWidget):
             self.floatingMenuRequested.emit(QCursor.pos())
         elif key == Qt.Key_R and self.hud_node:
             self.hud_rotate()
+        elif key == Qt.Key_R and not ev.modifiers() and self.tool in GIZMO_TOOLS:
+            self.set_gizmo_rotation(not self.ctl.settings.assembly.gizmo_rotation)
         elif key in (Qt.Key_Return, Qt.Key_Enter) and self.tool == "drill":
             self.machining.apply()
         elif key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down) and self.tool in GIZMO_TOOLS:

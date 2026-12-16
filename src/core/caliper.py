@@ -60,10 +60,42 @@ class Result:
     delta: tf.Vec
     lines: list[str]
     label: str  # étiquette 3D
+    key: str = "d"  # grandeur principale : d (distance), L (longueur), Ø ou R (cercle, arc)
+    value: float | None = None  # sa valeur quand ce n'est pas ``distance`` (diamètre, rayon)
+    has_delta: bool = True  # ΔX / ΔY / ΔZ ont un sens (pas pour un cercle)
 
     @property
     def segment(self) -> tuple[tf.Vec, tf.Vec]:
         return self.point_a, self.point_b
+
+
+AXIS_NAMES = ("ΔX", "ΔY", "ΔZ")
+
+
+def projections(a: tf.Vec, b: tf.Vec, eps: float = 1e-6) -> list[tuple[int, tuple[tf.Vec, tf.Vec]]]:
+    """Lignes de projection de ``a`` à ``b`` : escalier selon X, puis Y, puis Z ; (indice d'axe, segment) par écart non nul."""
+    out, p = [], tuple(a)
+    for k in range(3):
+        if abs(b[k] - p[k]) <= eps:
+            continue
+        q = tuple(b[k] if i == k else p[i] for i in range(3))
+        out.append((k, (p, q)))
+        p = q
+    return out
+
+
+def readout(res: Result) -> tuple[str, str, str]:
+    """(étiquette 3D, bandeau d'une ligne, texte copié une valeur par ligne) : grandeur principale puis ΔX, ΔY, ΔZ.
+    L'étiquette 3D ajoute une seconde ligne ΔX / ΔY / ΔZ dès que la mesure n'est pas parallèle à un axe."""
+    v = res.distance if res.value is None else res.value
+    deltas = list(zip(AXIS_NAMES, res.delta)) if res.has_delta else []
+    head = f"{res.key} = " if res.key in ("d", "L") else f"{res.key} "
+    banner = "   ".join([f"{head}{v:.2f}"] + [f"{k} = {x:.2f}" for k, x in deltas]) + " mm"
+    copied = "\n".join([f"{head}{v:.3f} mm"] + [f"{k} = {x:.3f} mm" for k, x in deltas])
+    label = res.label
+    if sum(abs(x) > 1e-6 for _k, x in deltas) >= 2:
+        label += "\n" + "   ".join(f"{k} {x:.2f}" for k, x in deltas)
+    return label, banner, copied
 
 
 # ---------------------------------------------------------------- géométrie élémentaire
@@ -197,15 +229,17 @@ def single(e: Entity) -> Result | None:
         if not e.full_circle:
             lines.append(f"Longueur de l'arc : {e.length:.3f} mm")
         label = f"Ø {2 * e.radius:.2f} mm" if e.full_circle else f"R {e.radius:.2f} mm"
+        key, value = ("Ø", 2 * e.radius) if e.full_circle else ("R", e.radius)
     else:
         lines.append(f"Longueur : {e.length:.3f} mm")
         label = f"L = {e.length:.2f} mm"
+        key, value = "L", None
     a, b = (e.start, e.end) if e.start is not None and e.end is not None else (e.point, e.point)
     delta = tf.sub(b, a)
     if e.edge_kind == "line":
         lines.append(_fmt_delta(delta))
     lines.append("Cliquez une seconde entité pour mesurer la distance.")
-    return Result(e.length, a, b, delta, lines, label)
+    return Result(e.length, a, b, delta, lines, label, key, value, e.edge_kind == "line")
 
 
 def _anchor_point(e: Entity) -> tf.Vec | None:

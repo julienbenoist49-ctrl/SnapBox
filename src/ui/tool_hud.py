@@ -4,10 +4,10 @@ La barre ne contient aucune logique : elle émet des signaux que le Viewport tra
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
-    QComboBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
@@ -26,7 +26,7 @@ from .numeric import NumberSpin
 TITLES = {
     "select": "Sélection",
     "move": "Déplacer / Transformer",
-    "mate": "Aimant",
+    "mate": "Aimant 2 clics",
     "align_hole": "Trou sur trou",
     "align_edge": "Bord sur bord",
     "drill": "Usinage / Perçage",
@@ -68,6 +68,8 @@ class ToolHud(QFrame):
     mateOffset = Signal(float)
     mateDetach = Signal()
     moveApplied = Signal(tuple, int, float)  # translation (mm), axe de rotation, angle (°)
+    rotationToggled = Signal(bool)  # Gizmo : afficher les arcs de rotation (R)
+    quarterTurn = Signal(float)  # −90° / +90° autour de la verticale
     holeOptions = Signal()
     edgeOptions = Signal()
     shapeChosen = Signal(str)
@@ -96,6 +98,7 @@ class ToolHud(QFrame):
             "align_hole": self._hole_page(),
             "align_edge": self._edge_page(),
             "drill": self._machining_page(),
+            "measure": self._measure_page(),
         }
         self.row, self.second = row, QHBoxLayout()
         for w in self.pages.values():
@@ -132,6 +135,7 @@ class ToolHud(QFrame):
         return w
 
     def _move_page(self) -> QWidget:
+        """Épurée : ΔX / ΔY / ΔZ et quart de tour ; l'angle libre n'apparaît qu'avec « Rotation (R) »."""
         w, h = self._row()
         self.move_spins = []
         for axis in "XYZ":
@@ -140,26 +144,57 @@ class ToolHud(QFrame):
             s.setToolTip(f"Translation relative selon {axis}")
             self.move_spins.append(s)
             h.addWidget(s)
-        self.move_axis = QComboBox()
-        self.move_axis.addItems(["Rot. X", "Rot. Y", "Rot. Z"])
-        self.move_axis.setCurrentIndex(2)
-        self.move_axis.setToolTip("Axe de rotation (autour du centre de la sélection)")
+        self.rot_box, rb = self._row()
+        self.move_axis = QButtonGroup(self)  # axe de rotation : trois boutons, jamais de liste déroulante
+        for i, axis in enumerate("XYZ"):
+            b = QToolButton()
+            b.setText(axis)
+            b.setCheckable(True)
+            b.setToolTip(f"Rotation autour de {axis} (centre de la sélection)")
+            self.move_axis.addButton(b, i)
+            rb.addWidget(b)
+        self.move_axis.button(2).setChecked(True)
         self.move_angle = _spin(" °", -360, 360, 70)
         self.move_angle.setSingleStep(15.0)
-        h.addWidget(self.move_axis)
-        h.addWidget(self.move_angle)
+        self.move_angle.setToolTip("Angle de rotation")
+        rb.addWidget(self.move_angle)
+        self.rot_box.setVisible(False)
+        h.addWidget(self.rot_box)
         self.move_apply = QPushButton("Appliquer")
         self.move_apply.setObjectName("primary")
         self.move_apply.setToolTip("Déplace toute la sélection d'un bloc")
         self.move_apply.clicked.connect(self._emit_move)
         h.addWidget(self.move_apply)
+        self.rot_toggle = _button("Rotation (R)", "rotate", "Afficher la rotation : arcs du Gizmo et saisie d'un angle (R)", checkable=True)
+        self.rot_toggle.setObjectName("rotationToggle")
+        self.rot_toggle.toggled.connect(self._on_rotation_toggled)
+        h.addWidget(self.rot_toggle)
+        self.turn_minus = _button("−90°", "rot_cw", "Pivoter de −90° autour de la verticale (sens horaire vu de dessus)",
+                                  lambda: self.quarterTurn.emit(-90.0))
+        self.turn_plus = _button("+90°", "rot_ccw", "Pivoter de +90° autour de la verticale (sens trigonométrique vu de dessus)",
+                                 lambda: self.quarterTurn.emit(90.0))
+        h.addWidget(self.turn_minus)
+        h.addWidget(self.turn_plus)
         return w
+
+    def _on_rotation_toggled(self, on: bool) -> None:
+        self.rot_box.setVisible(on)
+        self.place()
+        self.rotationToggled.emit(on)
+
+    def set_rotation(self, on: bool) -> None:
+        """Reflète le réglage sans renvoyer le signal."""
+        self.rot_toggle.blockSignals(True)
+        self.rot_toggle.setChecked(on)
+        self.rot_toggle.blockSignals(False)
+        self.rot_box.setVisible(on)
+        self.place()
 
     def _emit_move(self) -> None:
         for s in (*self.move_spins, self.move_angle):
             s.interpretText()  # valeur tapée mais pas encore validée
         delta = tuple(s.value() for s in self.move_spins)
-        axis, angle = self.move_axis.currentIndex(), self.move_angle.value()
+        axis, angle = max(0, self.move_axis.checkedId()), self.move_angle.value()
         for s in (*self.move_spins, self.move_angle):  # valeurs relatives : remises à zéro une fois appliquées
             s.setValue(0.0)
         self.moveApplied.emit(delta, axis, angle)
@@ -212,6 +247,42 @@ class ToolHud(QFrame):
         self.machining_apply.clicked.connect(self.machiningApply.emit)
         h.addWidget(self.machining_apply)
         return w
+
+    def _measure_page(self) -> QWidget:
+        """Pied à coulisse : valeurs en direct dans le bandeau et copie en un clic (plus de fenêtre au milieu de la vue)."""
+        w, h = self._row()
+        self.measure_values = QLabel("")
+        self.measure_values.setObjectName("measureValues")
+        self.measure_values.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.measure_values.setStyleSheet("font-weight:600;")
+        h.addWidget(self.measure_values)
+        self.measure_copy = _button("Copier les mesures", "copy", "Copier d, ΔX, ΔY et ΔZ dans le presse-papiers (une valeur par ligne)",
+                                    self._copy_measure)
+        self.measure_copy.setObjectName("copyMeasures")
+        h.addWidget(self.measure_copy)
+        self._measure_clip = ""
+        self._copied = QTimer(self)
+        self._copied.setSingleShot(True)
+        self._copied.setInterval(1500)
+        self._copied.timeout.connect(lambda: self.measure_copy.setText("Copier les mesures"))
+        self.set_measure("", "")
+        return w
+
+    def set_measure(self, banner: str, copied: str) -> None:
+        """Valeurs de la dernière mesure (vides : consigne) et texte que « Copier les mesures » met au presse-papiers."""
+        self._measure_clip = copied
+        self.measure_values.setText(banner or "d · ΔX · ΔY · ΔZ : mesurez une arête ou deux entités")
+        self._copied.stop()
+        self.measure_copy.setText("Copier les mesures")
+        self.measure_copy.setEnabled(bool(copied))
+        self.place()
+
+    def _copy_measure(self) -> None:
+        if not self._measure_clip:
+            return
+        QApplication.clipboard().setText(self._measure_clip)
+        self.measure_copy.setText("Copié !")
+        self._copied.start()
 
     # ---------------------------------------------------------------- affichage
     def present(self, tool: str, hint: str, options: bool = True, title: str | None = None) -> None:

@@ -1,4 +1,7 @@
-"""Snap & Slide dans la vue 3D : glissement guidé à la souris, aperçu du dépôt d'un composant de la bibliothèque.
+"""Aimant auto (ex-Snap & Slide) dans la vue 3D : glissement guidé à la souris, aperçu du dépôt d'un composant.
+
+Retour visuel : zone de contact en vert clair translucide, arête ou trou visé en vert, flèches vertes de coulissement sur
+un rail DIN, cotes en direct en cyan.
 
 La logique (guides, juxtaposition, crans U) est dans :mod:`src.core.snapslide` ; ce module ne fait que relier la souris,
 le lancer de rayon et l'affichage. Une image de glissement ne fait ni maillage ni ``sync`` : la session a lu les boîtes
@@ -20,12 +23,15 @@ from ..core import transform as tf
 from ..core.assembly import Part
 from ..core.constraints import SupportRelation
 from ..render.camera import display_ray, view_segment
-from ..render.vtk_utils import lines_polydata, to_vtk_matrix
+from ..render.vtk_utils import lines_polydata, quads_polydata, to_vtk_matrix
 
 CONTACT_COLOR = (0.10, 0.78, 0.30)  # contacts et cible aimantée (arête, cercle du trou)
 GHOST_COLOR = (0.95, 0.62, 0.05)
 DIM_COLOR = (0.0, 0.72, 0.92)  # cotes en direct (famille cyan : cotes et mesures)
+ZONE_COLOR = (0.45, 0.92, 0.50)  # face de contact entre deux volumes : vert clair translucide
+ARROW_COLOR = (0.05, 0.66, 0.22)  # rail DIN : sens de coulissement
 _EMPTY = [((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))]
+_NO_QUAD = [((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))]
 
 
 def _box_edges(b) -> list:
@@ -48,6 +54,10 @@ class SnapSlide:
         self.contact = self._actor(CONTACT_COLOR, 5.0)
         self.ghost = self._actor(GHOST_COLOR, 2.0)
         self.dims = self._actor(DIM_COLOR, 2.0)
+        self.arrows = self._actor(ARROW_COLOR, 4.0)
+        self.zone = self._actor(ZONE_COLOR, 1.0)
+        self.zone.GetMapper().SetInputData(quads_polydata(_NO_QUAD))
+        self.zone.GetProperty().SetOpacity(0.42)
         self._holes: dict[tuple, list] = {}  # trous des faces survolées pendant le geste
 
     def _actor(self, color, width: float) -> vtkActor:
@@ -104,7 +114,7 @@ class SnapSlide:
                 topo = self.doc.provider.topology(self.doc.assembly.part(part_id))
                 self._holes[key] = face_holes(topo, face)
             except Exception as exc:
-                crashlog.log_exception("Snap & Slide : trous de la face", exc, notify=False)
+                crashlog.log_exception("Aimant auto : trous de la face", exc, notify=False)
                 self._holes[key] = []
         return self._holes[key]
 
@@ -117,7 +127,7 @@ class SnapSlide:
             fi = self.doc.provider.topology(node).find_coplanar_face(origin, normal)
             return self._face_holes(part_id, fi.index) if fi is not None else []
         except Exception as exc:
-            crashlog.log_exception("Snap & Slide : trous de la face support", exc, notify=False)
+            crashlog.log_exception("Aimant auto : trous de la face support", exc, notify=False)
             return []
 
     def _items(self) -> list[ss.Item]:
@@ -226,6 +236,10 @@ class SnapSlide:
         lines = list(res.contacts) + list(res.targets)
         self.contact.GetMapper().SetInputData(lines_polydata(lines or _EMPTY))
         self.contact.SetVisibility(bool(lines))
+        self.zone.GetMapper().SetInputData(quads_polydata(res.zones or _NO_QUAD))
+        self.zone.SetVisibility(bool(res.zones))
+        self.arrows.GetMapper().SetInputData(lines_polydata(res.arrows or _EMPTY))
+        self.arrows.SetVisibility(bool(res.arrows))
         text, dims = res.text, []
         if res.attached and self.ctl.settings.assembly.live_dims:
             more, dims = s.live_dims()
@@ -265,6 +279,8 @@ class SnapSlide:
         dt.SetVisibility(bool(text))
 
     def _hide(self) -> None:
+        self.zone.SetVisibility(False)
+        self.arrows.SetVisibility(False)
         self.contact.SetVisibility(False)
         self.ghost.SetVisibility(False)
         self.dims.SetVisibility(False)
@@ -302,7 +318,9 @@ class SnapSlide:
             self.view.request_render()
             return
         label = s.label() if s.guide is not None else "Glisser (libre)"
-        self.ctl.run(C.SlidePlace(node_id, s.world, self.relation_dict(s, node_id), label=f"Snap & Slide : {label.lower()}"))
+        if not self.ctl.run(C.SlidePlace(node_id, s.world, self.relation_dict(s, node_id), label=f"Aimant auto : {label.lower()}")):
+            self.view.scene.update_matrices(self.doc)  # refusé : l'aperçu revient à la position enregistrée
+            self.view.request_render()
 
     # ================================================================ glisser-déposer depuis la bibliothèque
     def drag_move(self, uid: str, pos) -> None:

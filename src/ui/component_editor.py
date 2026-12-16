@@ -279,9 +279,8 @@ class ComponentEditor(QDialog):
         self.tabs.addTab(self._anchor_tab(), "Ancres")
         self.tabs.addTab(self._cutout_tab(), "Empreinte")
         self.tabs.addTab(self._keepout_tab(), "Keep-Out")
-        if not is_new:
-            self.tabs.setTabEnabled(1, False)
-            self.tabs.setTabToolTip(1, "La géométrie d'un modèle maître est immuable (instances existantes).")
+        self.tabs.setTabToolTip(1, "Réorienter les axes et replacer l'origine X/Y/Z du composant")
+        self._lock_rebase()
         rv.addWidget(self.tabs, 1)
         row = QHBoxLayout()
         self.target = QLabel()
@@ -358,7 +357,7 @@ class ComponentEditor(QDialog):
         self.f_density = _spin(1.0, 0.01, 30.0, 3, " g/cm³")
         self.f_tags = QLineEdit()
         self.f_tags.setPlaceholderText("mots-clés séparés par des virgules")
-        rules_box = QWidget()  # Snap & Slide : règles cumulables, aucune cochée = libre (Gizmo et aimants seulement)
+        rules_box = QWidget()  # Aimant auto : règles cumulables, aucune cochée = libre (Gizmo et aimants seulement)
         rb = QVBoxLayout(rules_box)
         rb.setContentsMargins(0, 0, 0, 0)
         rb.setSpacing(2)
@@ -395,9 +394,28 @@ class ComponentEditor(QDialog):
 
     def _align_tab(self) -> QWidget:
         w = QWidget()
-        v = QVBoxLayout(w)
-        v.addWidget(QLabel("Redéfinissez le repère local (0,0,0) et l'orientation avant compilation.\n"
-                           "Convention : la face d'appui du composant repose sur le plan Z = 0, normale −Z."))
+        outer = QVBoxLayout(w)
+        # composant déjà posé dans le projet ouvert : bandeau qui propose de déverrouiller (voir _lock_rebase)
+        self.rebase_banner = QGroupBox("Composant utilisé dans le projet ouvert")
+        bl = QVBoxLayout(self.rebase_banner)
+        self.rebase_text = QLabel("")
+        self.rebase_text.setWordWrap(True)
+        bl.addWidget(self.rebase_text)
+        self.rebase_button = QPushButton("Déverrouiller le recalage")
+        self.rebase_button.setObjectName("primary")
+        self.rebase_button.setIcon(icon("unlock", "#ffffff"))
+        self.rebase_button.clicked.connect(self._unlock_rebase)
+        bl.addWidget(self.rebase_button)
+        self.rebase_banner.hide()
+        outer.addWidget(self.rebase_banner)
+        self.align_content = QWidget()
+        v = QVBoxLayout(self.align_content)
+        v.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.align_content)
+        intro = QLabel("Réorientez les axes et replacez l'origine X/Y/Z du composant.\n"
+                       "Convention : la face d'appui du composant repose sur le plan Z = 0, normale −Z.")
+        intro.setWordWrap(True)
+        v.addWidget(intro)
         g = QGroupBox("Origine")
         gl = QVBoxLayout(g)
         for text, fn in (("Centrer l'origine sur la base (dessous de l'encombrement)", self._origin_base),
@@ -416,11 +434,48 @@ class ComponentEditor(QDialog):
                 b.clicked.connect(lambda _c=False, a=i, d=ang: self._rotate(a, d))
                 grid.addWidget(b, i, j)
         v.addWidget(g)
-        reset = QPushButton("Annuler le recalage (géométrie importée)")
+        reset = QPushButton("Annuler le recalage (géométrie d'origine)")
         reset.clicked.connect(self._reset_geometry)
         v.addWidget(reset)
-        v.addStretch(1)
+        outer.addStretch(1)
         return w
+
+    def project_instances(self) -> tuple[int, int]:
+        """(instances de ce modèle maître dans le projet ouvert, dont figées par le cadenas)."""
+        if self.is_new or self.ctl is None:
+            return 0, 0
+        asm = self.ctl.document.assembly
+        ids = [p.id for p in asm.parts() if p.source.kind == "library" and p.source.component_uuid == self.d.uuid]
+        return len(ids), sum(1 for i in ids if asm.is_frozen(i))
+
+    def _lock_rebase(self) -> None:
+        """Recalage libre si le composant n'est pas posé dans le projet ; sinon, proposé : déverrouiller (aucune instance
+        figée) ou recaler puis mettre à jour les instances à la validation. Les instances ne bougent jamais."""
+        n, frozen = self.project_instances()
+        self.rebase_unlocked = n == 0
+        self.align_content.setEnabled(n == 0)
+        self.rebase_banner.setVisible(n > 0)
+        if n == 0:
+            return
+        if frozen:
+            self.rebase_text.setText(
+                f"Ce composant est posé {n} fois dans le projet ouvert, dont {frozen} instance(s) figée(s) par le cadenas. "
+                "Le recalage ne les déplacera pas : après validation (« Compiler »), toutes les instances sont mises à jour "
+                "et restent exactement à leur place.")
+            self.rebase_button.setText("Recaler, puis mettre à jour les instances après validation")
+        else:
+            self.rebase_text.setText(
+                f"Ce composant est posé {n} fois dans le projet ouvert, et aucune instance n'est figée : vous pouvez "
+                "déverrouiller le recalage. À la compilation, les instances restent exactement à leur place.")
+            self.rebase_button.setText("Déverrouiller le recalage")
+
+    def _unlock_rebase(self) -> None:
+        n, _frozen = self.project_instances()
+        self.rebase_unlocked = True
+        self.align_content.setEnabled(True)
+        self.rebase_button.hide()
+        self.rebase_text.setText(f"Recalage déverrouillé. À la compilation, les {n} instance(s) du projet sont mises à jour "
+                                 "sans bouger, Annuler / Rétablir compris.")
 
     def _color_tab(self) -> QWidget:
         w = QWidget()
@@ -502,7 +557,7 @@ class ComponentEditor(QDialog):
         self.anchor_list.currentRowChanged.connect(self._load_anchor)
         v.addWidget(self.anchor_list)
         row = QHBoxLayout()
-        v.addWidget(QLabel("Vert : appui et clip rail DIN · bleu : trous et axes (Snap & Slide les centre sur les trous de la face)."))
+        v.addWidget(QLabel("Vert : appui et clip rail DIN · bleu : trous et axes (l'Aimant auto les centre sur les trous de la face)."))
         for text, fn in (("Sur la face sélectionnée", self._anchor_from_face), ("Au connecteur cliqué", self._anchor_from_pick),
                          ("Appui à la base", self._anchor_base), ("Détecter", lambda: self._detect()), ("Supprimer", self._anchor_delete)):
             b = QPushButton(text)

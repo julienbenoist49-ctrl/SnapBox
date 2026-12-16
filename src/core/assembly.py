@@ -69,6 +69,7 @@ class Node:
     local: tf.Mat = field(default_factory=tf.identity)
     visible: bool = True
     constraint: Relation | None = None
+    locked: bool = False  # figée (cadenas) : ni déplacement, ni décrochage, tant qu'elle n'est pas déverrouillée
 
     @property
     def is_group(self) -> bool:
@@ -258,6 +259,7 @@ class Assembly:
             id_map[nid] = dst.id
             if suffix and nid == node_id:
                 dst.name = src.name + suffix
+            dst.locked = False  # une copie est faite pour être placée ailleurs
             if isinstance(dst, Group):
                 kids = list(dst.children)
                 dst.children = []
@@ -281,6 +283,24 @@ class Assembly:
                     if op.linked_instance in id_map:
                         op.linked_instance = id_map[op.linked_instance]
         return root, id_map
+
+    def is_frozen(self, node_id: str) -> bool:
+        """Figée elle-même ou par un sous-assemblage figé qui la contient."""
+        return any(self.nodes[i].locked for i in (node_id, *self.ancestors(node_id)) if i in self.nodes)
+
+    def frozen_nodes(self) -> list[str]:
+        return [i for i in self.nodes if self.is_frozen(i)]
+
+    def frozen_in(self, ids) -> list[str]:
+        """Nœuds figés qu'un déplacement d'un bloc de ``ids`` emporterait (eux, leurs ancêtres ou leurs enfants)."""
+        out: list[str] = []
+        for i in ids:
+            if i not in self.nodes:
+                continue
+            for j in (i, *self.descendants(i)):
+                if self.is_frozen(j) and j not in out:
+                    out.append(j)
+        return out
 
     def constrained_nodes(self) -> list[Node]:
         return [self.nodes[i] for i in self.walk() if self.nodes[i].constraint is not None]
@@ -313,6 +333,8 @@ class Assembly:
         n = self.nodes[node_id]
         d: dict[str, Any] = {"id": n.id, "name": n.name, "transform": tf.to_list(n.local), "visible": n.visible}
         d["constraint"] = n.constraint.to_dict() if n.constraint is not None else None
+        if n.locked:
+            d["locked"] = True  # clé ignorée par les versions antérieures : le projet reste lisible (schema_version 1)
         if isinstance(n, Group):
             d["type"] = "group"
             d["expanded"] = n.expanded
@@ -351,7 +373,7 @@ class Assembly:
         if d.get("type") == "group":
             g = Group(d["id"], d.get("name", "Sous-assemblage"), None, local, bool(d.get("visible", True)),
                       constraint=relation_from_dict(d.get("constraint")), children=[],
-                      expanded=bool(d.get("expanded", True)))
+                      expanded=bool(d.get("expanded", True)), locked=bool(d.get("locked", False)))
             self.add(g, parent)
             for c in d.get("children", []):
                 self._load_node(c, g.id)
@@ -369,6 +391,7 @@ class Assembly:
                 body_visibility={str(k): bool(v) for k, v in (d.get("body_visibility") or {}).items()},
                 block=bool(d.get("block", False)),
                 constraint=relation_from_dict(d.get("constraint")),
+                locked=bool(d.get("locked", False)),
             )
             self.add(p, parent)
 

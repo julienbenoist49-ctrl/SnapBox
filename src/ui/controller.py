@@ -326,11 +326,11 @@ class Controller(QObject):
             pass
 
     def set_snap_slide(self, on: bool) -> None:
-        """Bouton Snap & Slide (G) : mémorisé dans ``settings.json``."""
+        """Bouton Aimant auto (G, ex-Snap & Slide) : mémorisé dans ``settings.json``."""
         self.settings.assembly.snap_slide = bool(on)
         self._save_settings()
-        self.status("Snap & Slide actif : glissez une pièce vers une paroi, un rail DIN ou une baie" if on
-                    else "Snap & Slide coupé : placement libre, Gizmo et aimants", 5000)
+        self.status("Aimant auto actif : glissez une pièce, elle se colle à ses voisines ou se cale sur le rail ; cadenas (L) pour la figer"
+                    if on else "Aimant auto coupé : placement libre, Gizmo et aimant 2 clics", 5000)
 
     def set_live_dims(self, on: bool) -> None:
         """Bouton Cotes (C) : cotes X / Y / Z et écart au voisin pendant le glissement, mémorisé."""
@@ -339,11 +339,31 @@ class Controller(QObject):
         self.status("Cotes en direct : distances aux bords et à la voisine la plus proche pendant le glissement" if on
                     else "Cotes en direct masquées (les cotes aux bords d'une pièce sélectionnée restent modifiables)", 5000)
 
-    def set_edges_first(self, on: bool) -> None:
-        """Sous-option de Snap & Slide : arêtes avant trous, comme Alt maintenue."""
-        self.settings.assembly.snap_edges_first = bool(on)
+    def rebase_component(self, uid: str, m) -> int:
+        """Modèle maître ``uid`` recalé (nouvelle géométrie = ``m`` · ancienne) : ses instances, ce qui est posé dessus et tout
+        l'historique Annuler / Rétablir sont réexprimés pour que rien ne bouge. Retourne le nombre d'instances."""
+        doc = self.document
+        n = C.rebase_instances(doc.assembly, uid, m)
+        if n:
+            doc.stack.rewrite(lambda a: C.rebase_instances(a, uid, m))
+            doc.modified = True
+        return n
+
+    def set_gizmo_rotation(self, on: bool) -> None:
+        """Gizmo épuré : arcs de rotation affichés sur demande (R ou « Rotation »), mémorisé."""
+        self.settings.assembly.gizmo_rotation = bool(on)
         self._save_settings()
-        self.status("Snap & Slide : arêtes d'abord" if on else "Snap & Slide : trou > arête > face (Alt : arêtes d'abord)", 5000)
+        self.status("Gizmo : arcs de rotation affichés (R pour les masquer)" if on else "Gizmo : flèches de translation seules (R : rotation)",
+                    4000)
+
+    def quarter_turn(self, degrees: float) -> bool:
+        """−90° / +90° autour de la verticale ; une pièce posée reste sur sa paroi, une pièce aimantée tourne sur son aimant."""
+        asm = self.document.assembly
+        ids = asm.top_level([s for s in self.selection if s in asm.nodes])
+        if not ids:
+            self.alert("Pivoter : sélectionnez d'abord la pièce ou le groupe")
+            return False
+        return self.run(C.QuarterTurn(ids, float(degrees)))
 
     def apply_settings(self, settings: Settings) -> None:
         self.settings = settings

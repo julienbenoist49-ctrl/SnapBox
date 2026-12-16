@@ -50,8 +50,8 @@ TOOL_ACTIONS = ("move", "mate", "align_hole", "align_edge", "drill", "measure")
 TOOLBARS: tuple[tuple[str, str, tuple], ...] = (
     ("project", "Fichier && Projet", ("new", "open", "save", "import_cad", "pack", None, "undo", "redo", None, "settings")),
     ("library", "Bibliothèque && Générateurs", ("library", "fastener", "plate", "din")),
-    ("assembly", "Assemblage && Aimantation", ("exit_tool", "move", "mate", "snap_slide", "dims", None, "duplicate", "pattern", "group", "ungroup", None,
-                                              "detach", "explode")),
+    ("assembly", "Assemblage && Aimantation", ("exit_tool", "move", "snap_slide", "lock", "mate", "dims", None, "duplicate", "pattern", "group",
+                                              "ungroup", None, "detach", "explode")),
     ("align", "Alignement Direct", ("align_hole", "align_edge", "center_x", "center_y", "distribute", "mirror")),
     ("machining", "Usinage && Mesure", ("drill", "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions")),
     ("display", "Affichage, Coupe && Exports", ("mode_shaded_edges", "mode_wireframe", "mode_xray", "section", "fit", "color", None,
@@ -102,6 +102,7 @@ class MainWindow(QMainWindow):
         self._create_toolbars()
         self._create_status()
         self._connect()
+        self._sync_lock_action()
         self._restore_state()
         QTimer.singleShot(0, self._post_show)
 
@@ -149,21 +150,25 @@ class MainWindow(QMainWindow):
         A("exit_tool", "Retour", "back", self.viewport.exit_tool, None, "Quitter l'outil actif et revenir à la sélection (Échap)")
         A("move", "Déplacer", "move", lambda on: self.viewport.set_tool("move" if on else "select"), "T",
           "Déplacer / Transformer la pièce ou le groupe : flèches, rotations et saisie des valeurs", checkable=True)
-        A("mate", "Aimant", "magnet", lambda on: self.viewport.set_tool("mate" if on else "select"), "M",
-          "Aimant 2 clics : connecteur mobile puis connecteur cible", checkable=True)
-        A("snap_slide", "Snap && Slide", "snap_slide", c.set_snap_slide, "G",
-          "Snap & Slide (glissement guidé) : une pièce glissée se colle à sa paroi, se clipse sur un rail DIN ou entre dans une "
-          "baie 19\" par crans de 1U, et se juxtapose à ses voisines.\nSur une face : ses trous se centrent sur ceux de la face, "
-          "puis ses bords s'alignent (priorité trou > arête > face ; Alt ou la flèche du bouton : arêtes d'abord).\n"
-          "Coupé : placement libre", checkable=True, short="Snap&&Slide")
+        A("mate", "Aimant 2 clics", "magnet", lambda on: self.viewport.set_tool("mate" if on else "select"), "M",
+          "Aimant 2 clics (pose précise) : connecteur de la pièce à déplacer, puis connecteur cible", checkable=True)
+        A("snap_slide", "Aimant auto", "snap_slide", c.set_snap_slide, "G",
+          "Aimant auto : aide au placement, sans rien bloquer.\n"
+          "1. Glissez une pièce : à l'approche, elle se colle bord à bord contre ses voisines et s'aligne sur leurs arêtes "
+          "(zone de contact en vert clair) ; près d'un rail DIN, elle s'y cale et coulisse le long du rail (flèche verte).\n"
+          "   Continuez de tirer : elle se décroche et redevient libre.\n"
+          "2. C'est bon ? Cliquez le cadenas « Figer » (L) : elle ne bougera plus, même par erreur.\n"
+          "Coupé : placement libre (Gizmo et aimant 2 clics)", checkable=True)
         self.actions["snap_slide"].setChecked(bool(c.settings.assembly.snap_slide))
-        slide_menu = QMenu(self)
-        self.edges_first_action = slide_menu.addAction("Arêtes d'abord (comme Alt maintenue)")
-        self.edges_first_action.setCheckable(True)
-        self.edges_first_action.setChecked(bool(c.settings.assembly.snap_edges_first))
-        self.edges_first_action.setToolTip("Priorité aux arêtes : bords de la face et des voisines avant les trous, portée de 12 mm")
-        self.edges_first_action.toggled.connect(_safe_slot("Arêtes d'abord", c.set_edges_first))
-        self.actions["snap_slide"].setMenu(slide_menu)
+        A("lock", "Figer", "unlock", self.toggle_lock, "L",
+          "Figer / Déverrouiller (cadenas) : la pièce figée ne peut plus être déplacée, pivotée ni sortir de son rail DIN "
+          "par erreur ; elle suit seulement son support. Un clic sur le cadenas la libère.", checkable=True)
+        A("rot_minus", "Pivoter −90°", "rot_cw", lambda: self.quarter_turn(-90.0), None,
+          "Pivoter la sélection de −90° autour de la verticale (sens horaire vu de dessus ; une pièce posée reste sur sa paroi)",
+          short="−90°")
+        A("rot_plus", "Pivoter +90°", "rot_ccw", lambda: self.quarter_turn(90.0), None,
+          "Pivoter la sélection de +90° autour de la verticale (sens trigonométrique vu de dessus ; une pièce posée reste sur sa paroi)",
+          short="+90°")
         A("align_hole", "Trou sur trou (coaxialité)", "coaxial", lambda on: self.viewport.set_tool("align_hole" if on else "select"), "Shift+H",
           "Aligner Trou-Trou : axes de deux trous ou cylindres confondus, en 2 clics", checkable=True, short="Trou-Trou")
         A("align_edge", "Bord sur bord (affleurement)", "coplanar", lambda on: self.viewport.set_tool("align_edge" if on else "select"), "Shift+B",
@@ -175,7 +180,7 @@ class MainWindow(QMainWindow):
         A("distribute", "Répartir", "distribute", self.distribute_selection, None,
           "Répartir : écarts égaux entre les pièces sélectionnées (3 au minimum), dans leur direction d'étalement")
         A("dims", "Cotes", "ruler", c.set_live_dims, "C",
-          "Cotes en direct (C) : pendant un glissement Snap & Slide ou un dépôt depuis la bibliothèque, affiche les distances "
+          "Cotes en direct (C) : pendant un glissement Aimant auto ou un dépôt depuis la bibliothèque, affiche les distances "
           "X / Y aux bords de la face support, le décollement Z et l'écart à la voisine la plus proche.\n"
           "Une pièce posée et sélectionnée garde ses cotes aux bords : cliquez une valeur pour la modifier "
           "(ou « Recoter aux bords » dans le menu flottant).", checkable=True)
@@ -244,9 +249,6 @@ class MainWindow(QMainWindow):
             back = bar.widgetForAction(self.actions["exit_tool"])
             if back is not None:
                 back.setObjectName("exitTool")
-            slide = bar.widgetForAction(self.actions["snap_slide"])
-            if isinstance(slide, QToolButton):  # sous-option « arêtes d'abord » : flèche à côté du bouton, le clic reste une bascule
-                slide.setPopupMode(QToolButton.MenuButtonPopup)
             self.toolbars[key] = bar
             self.bars_menu.addAction(bar.toggleViewAction())
         # largeur qu'il faut aux deux rangées d'origine avec leurs libellés : en dessous, les icônes seules, toutes visibles
@@ -315,7 +317,8 @@ class MainWindow(QMainWindow):
         e.addAction("Réinitialiser couleurs et matière", lambda: self.ctl.selection and self.ctl.run(C.ResetOverrides(list(self.ctl.selection))))
         o = mb.addMenu("&Outils")
         self.align_menu = self._build_align_menu()
-        for k in ("library", "fastener", "plate", "din", None, "move", "mate", "snap_slide", "align_hole", "align_edge", "dims", "redim", "align", None, "drill",
+        for k in ("library", "fastener", "plate", "din", None, "move", "snap_slide", "lock", "mate", "rot_minus", "rot_plus", "align_hole", "align_edge",
+                  "dims", "redim", "align", None, "drill",
                   "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions", None, "exit_tool"):
             if k is None:
                 o.addSeparator()
@@ -376,12 +379,14 @@ class MainWindow(QMainWindow):
         c.documentChanged.connect(lambda _p: self._update_status())
         c.documentReset.connect(self._update_status)
         c.selectionChanged.connect(lambda _s: self._update_status())
+        c.selectionChanged.connect(lambda _s: self._sync_lock_action())
+        c.documentChanged.connect(lambda _p: self._sync_lock_action())
+        c.documentReset.connect(self._sync_lock_action)
         c.libraryChanged.connect(lambda _s: self._update_status())
         c.settingsChanged.connect(self._sync_assembly_actions)
         v = self.viewport
         v.contextMenuRequested.connect(self.context_menu)
         v.floatingMenuRequested.connect(self.floating_menu)
-        v.measureDone.connect(self.measure_dialog.show_lines)
         v.toolChanged.connect(self._on_tool)
         for signal in (v.mode_combo.currentIndexChanged, v.section_check.toggled, v.keepout_check.toggled, v.explode_slider.valueChanged):
             signal.connect(lambda _v: self._sync_display_actions())
@@ -650,12 +655,43 @@ class MainWindow(QMainWindow):
 
     def _sync_assembly_actions(self) -> None:
         a = self.ctl.settings.assembly
-        for action, on in ((self.actions["snap_slide"], a.snap_slide), (self.actions["dims"], a.live_dims),
-                           (self.edges_first_action, a.snap_edges_first)):
+        for action, on in ((self.actions["snap_slide"], a.snap_slide), (self.actions["dims"], a.live_dims)):
             if action.isChecked() != bool(on):
                 action.blockSignals(True)
                 action.setChecked(bool(on))
                 action.blockSignals(False)
+
+    # ---------------------------------------------------------------- cadenas et quart de tour
+    def _selected_roots(self) -> list[str]:
+        asm = self.ctl.document.assembly
+        return asm.top_level([s for s in self.ctl.selection if s in asm.nodes])
+
+    def _sync_lock_action(self) -> None:
+        """Le cadenas montre l'état de la sélection : fermé (coché) si tout est figé."""
+        asm = self.ctl.document.assembly
+        ids = self._selected_roots()
+        frozen = bool(ids) and all(asm.is_frozen(i) for i in ids)
+        a = self.actions["lock"]
+        a.setEnabled(bool(ids))
+        if a.isChecked() != frozen:
+            a.setChecked(frozen)
+        a.setIcon(icon("lock" if frozen else "unlock"))
+        a.setText("Déverrouiller" if frozen else "Figer")
+        a.setIconText("Figée" if frozen else "Figer")
+        for k in ("rot_minus", "rot_plus"):
+            self.actions[k].setEnabled(bool(ids))
+
+    def toggle_lock(self, on: bool) -> None:
+        ids = self._selected_roots()
+        if not ids:
+            self.ctl.alert("Figer : sélectionnez d'abord la pièce ou le groupe à figer")
+        elif self.ctl.run(C.SetLocked(ids, bool(on))):
+            names = ", ".join(self.ctl.document.assembly.node(i).name for i in ids[:3]) + (" …" if len(ids) > 3 else "")
+            self.ctl.status(f"Figée : {names} — cliquez le cadenas pour la libérer" if on else f"Libérée : {names}", 6000)
+        self._sync_lock_action()
+
+    def quarter_turn(self, degrees: float) -> None:
+        self.ctl.quarter_turn(degrees)
 
     def edit_dims(self) -> None:
         sel = self.ctl.selection
@@ -840,6 +876,9 @@ class MainWindow(QMainWindow):
             menu.addAction(self.actions["fit"])
             return
         menu.addAction(icon("move"), "Déplacer / Transformer l'objet", lambda: self.viewport.set_tool("move"))
+        menu.addAction(self.actions["lock"])
+        menu.addAction(self.actions["rot_minus"])
+        menu.addAction(self.actions["rot_plus"])
         menu.addSeparator()
         menu.addAction(self.actions["group"])
         if any(isinstance(asm.nodes[s], Group) for s in sel):
@@ -881,7 +920,7 @@ class MainWindow(QMainWindow):
             return
         ids = [p.id for p in parts]
         if any(not p.block for p in parts):
-            menu.addAction(icon("body_part"), "Figer en bloc (masquer les sous-éléments)", lambda: self.ctl.run(C.SetBlock(ids, True)))
+            menu.addAction(icon("body_part"), "Réunir en un bloc (masquer les sous-éléments)", lambda: self.ctl.run(C.SetBlock(ids, True)))
         if any(p.block for p in parts):
             menu.addAction(icon("body_assembly"), "Inspecter les sous-éléments", lambda: self.ctl.run(C.SetBlock(ids, False, label="Inspecter les sous-éléments")))
 
@@ -936,7 +975,8 @@ class MainWindow(QMainWindow):
         """Menu flottant sous le curseur (S / Espace)."""
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { font-size: 11pt; } QMenu::item { padding: 6px 24px 6px 12px; }")
-        for k in ("move", "mate", "align_hole", "align_edge", "center_x", "center_y", "redim", "duplicate", "detach", "footprint", "drill", "measure"):
+        for k in ("move", "lock", "rot_minus", "rot_plus", "mate", "align_hole", "align_edge", "center_x", "center_y", "redim", "duplicate",
+                  "detach", "footprint", "drill", "measure"):
             menu.addAction(self.actions[k])
         menu.addMenu(self.align_menu)
         menu.addSeparator()
@@ -960,7 +1000,8 @@ class MainWindow(QMainWindow):
     def show_shortcuts(self) -> None:
         QMessageBox.information(self, "Raccourcis clavier", (
             "1 Face · 2 Arrière · 3 Gauche · 4 Droite · 5 Dessus · 6 Dessous · 0 Isométrique · F Centrer\n"
-            "T Déplacer / Transformer · M Aimant 2 clics · R Pivoter 90° (aimant) · G Snap & Slide (Alt : arêtes d'abord) · C Cotes en direct\n"
+            "T Déplacer / Transformer (R : afficher la rotation) · G Aimant auto (Alt : arêtes d'abord) · L Figer / Déverrouiller\n"
+            "M Aimant 2 clics (R : pivoter 90°) · C Cotes en direct\n"
             "Maj+H Trou sur trou · Maj+B Bord sur bord · P Usinage / Perçage (Entrée : valider) · Maj+M Mesurer\n"
             "X Rayons X · E Vue éclatée · S / Espace Menu flottant · Échap Quitter l'outil\n"
             "Flèches : déplacer la sélection d'un pas (Maj : pas fin)\n"
@@ -968,7 +1009,8 @@ class MainWindow(QMainWindow):
             "Ctrl+Z / Ctrl+Y Annuler / Rétablir · Ctrl+S Enregistrer · Ctrl+E Exporter · Ctrl+Maj+E Export 2D\n"
             "Ctrl+, Paramètres · F3 Bibliothèque · F7 Collisions\n\n"
             f"Souris — {PROFILES[self.ctl.settings.display.mouse_preset][0]} : {PROFILES[self.ctl.settings.display.mouse_preset][1]}\n\n"
-            "Gizmo : glisser une flèche (axe), un carré (plan) ou un arc (rotation) ; pendant le glissement, tapez une valeur puis Entrée.\n"
+            "Gizmo : glisser une flèche (axe) ; R ou « Rotation » ajoute les arcs ; −90° / +90° pivotent d'un clic. Pendant le glissement, "
+            "tapez une valeur puis Entrée.\n"
             "Alt = déplacement libre, Maj = pas fin."))
 
     def about(self) -> None:

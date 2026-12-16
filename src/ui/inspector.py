@@ -435,6 +435,17 @@ class Inspector(QWidget):
         asm = self.doc.assembly
         g = QGroupBox("Positionnement, cotes aux bords && démontage")
         v = QVBoxLayout(g)
+        frozen = asm.is_frozen(node.id)
+        lock_row = QHBoxLayout()
+        lock = QPushButton("Déverrouiller" if frozen else "Figer ici")
+        lock.setObjectName("lockButton")
+        lock.setIcon(icon("lock" if frozen else "unlock"))
+        lock.setToolTip("Cadenas : figée, la pièce ne peut plus être déplacée ni sortir de son rail par erreur (L)")
+        lock.clicked.connect(lambda: self.ctl.run(C.SetLocked([node.id], not frozen)))
+        lock_row.addWidget(_label("Pièce figée : position verrouillée." if frozen else "Position libre : figez-la quand elle est bien placée.",
+                                  "hint"), 1)
+        lock_row.addWidget(lock)
+        v.addLayout(lock_row)
         W = asm.world(node.id)
         pos = tf.get_translation(W)
         rot = tf.to_euler_xyz(W)
@@ -549,6 +560,10 @@ class Inspector(QWidget):
         if deps:
             lst.addWidget(_label(f"{len(deps)} pièce(s) aimantée(s) sur cet élément (elles suivent ses déplacements).", "hint"))
         v.addLayout(lst)
+        if frozen:  # tout reste lisible, rien n'est modifiable tant que le cadenas est fermé
+            for w in g.findChildren(QWidget):
+                if w is not lock and not isinstance(w, QLabel):
+                    w.setEnabled(False)
         return g
 
     # ---------------------------------------------------------------- usinage

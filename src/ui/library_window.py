@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..core import transform as tf
 from ..core.component import MOUNT_RULES, ComponentDefinition
 from ..core.library import ReadOnlyLibraryError
 from ..core.paths import is_network_path
@@ -298,6 +299,9 @@ class LibraryWindow(QWidget):
         ed = ComponentEditor(self.library, shape, definition, is_new, self.ctl, self)
         if ed.exec():
             self.ctl.refresh_library()
+            rebased = 0
+            if not is_new and not tf.is_close(ed.moved, tf.identity()):  # recalé : ses instances restent où elles sont
+                rebased = self.ctl.rebase_component(ed.d.uuid, ed.moved)
             self.ctl.document.provider.invalidate_components({ed.d.uuid})
             self.ctl.document.solve()
             self.ctl.document.notify("changed", None)
@@ -305,7 +309,8 @@ class LibraryWindow(QWidget):
             items = [self.list.item(i) for i in range(self.list.count()) if self.list.item(i).data(Qt.UserRole) == ed.d.uuid]
             if items:
                 self.list.setCurrentItem(items[0])
-            self.ctl.status(f"Composant compilé : {ed.saved_path}", 6000)
+            self.ctl.status(f"Composant compilé : {ed.saved_path}" + (f" — {rebased} instance(s) mise(s) à jour, à leur place" if rebased else ""),
+                            6000)
 
     def duplicate_selected(self) -> None:
         uid = self.current_uid()

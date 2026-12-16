@@ -5,6 +5,7 @@ Chaque commande modifie l'assemblage via ``apply(doc)`` ; la pile capture l'éta
 """
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -12,7 +13,7 @@ from typing import Any, Sequence
 from . import bodies as bd
 from . import geometry as geo
 from . import transform as tf
-from .assembly import Group, Node, Part, PartSource, new_id
+from .assembly import Assembly, Group, Node, Part, PartSource, new_id
 from .constraints import MateRelation, SupportRelation, relation_from_dict
 from .fasteners import generate
 from .machining import MachiningOp, cutout_op, hole_op
@@ -24,6 +25,7 @@ class CommandError(RuntimeError):
 
 class Command:
     label = "Modification"
+    moves_frozen = False  # vrai seulement pour une commande qui garde les pièces figées à leur place (recalage)
 
     def apply(self, doc) -> None:  # pragma: no cover - interface
         raise NotImplementedError
@@ -45,12 +47,20 @@ class CommandStack:
     def execute(self, command: Command) -> bool:
         asm = self.doc.assembly
         before = asm.snapshot()
+        guard = None
+        if not getattr(command, "moves_frozen", False) and any(n.locked for n in asm.nodes.values()):
+            guard = {nid: placement_key(asm, nid) for nid in asm.frozen_nodes()}
         try:
             command.apply(self.doc)
             self.doc.solve()
         except Exception:
             asm.restore(before)
             raise
+        if guard:
+            moved = frozen_moved(asm, guard)
+            if moved:
+                asm.restore(before)
+                raise CommandError(f"« {asm.node(moved).name} » est figée : cliquez le cadenas (Figer, L) pour la libérer")
         after = asm.snapshot()
         if after == before:
             return False
@@ -84,6 +94,18 @@ class CommandStack:
         self.doc.notify("changed", None)
         return True
 
+    def rewrite(self, fn) -> None:
+        """Applique ``fn(assemblage)`` à tous les états de l'historique : après le recalage d'un modèle maître, annuler ou
+        rétablir ne fait pas sauter ses instances."""
+        def conv(snap: str) -> str:
+            a = Assembly.from_dict(json.loads(snap))
+            fn(a)
+            return a.snapshot()
+
+        self._undo = [(label, conv(b), conv(a)) for label, b, a in self._undo]
+        self._redo = [(label, conv(b), conv(a)) for label, b, a in self._redo]
+        self.last_command = None
+
     @property
     def can_undo(self) -> bool:
         return bool(self._undo)
@@ -99,6 +121,93 @@ class CommandStack:
     @property
     def redo_label(self) -> str:
         return self._redo[-1][0] if self._redo else ""
+
+
+# ====================================================================== pièces figées (cadenas)
+def placement_key(asm, node_id: str) -> tuple:
+    """Ce qui doit rester identique pour une pièce figée : sa relation (elle suit son support s'il bouge), ou sa position."""
+    n = asm.node(node_id)
+    rel = n.constraint
+    if rel is not None and rel.target in asm.nodes:
+        return ("rel", rel.target, json.dumps(rel.to_dict(), sort_keys=True))
+    return ("world", tuple(round(v, 6) for v in asm.world(node_id)))
+
+
+def frozen_moved(asm, guard: dict) -> str | None:
+    """Première pièce figée que la commande a déplacée ou décrochée ; une pièce supprimée, ou dont le support a été supprimé,
+    n'est pas un déplacement."""
+    for nid, key in guard.items():
+        if nid not in asm.nodes or (key[0] == "rel" and key[1] not in asm.nodes):
+            continue
+        if placement_key(asm, nid) != key:
+            return nid
+    return None
+
+
+@dataclass
+class SetLocked(Command):
+    """Cadenas : figer la sélection en place, ou la libérer (avec le sous-assemblage qui la figeait)."""
+    ids: list[str]
+    locked: bool = True
+    label: str = ""
+
+    def __post_init__(self):
+        self.label = self.label or ("Figer" if self.locked else "Déverrouiller")
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        for nid in asm.top_level(self.ids):
+            if self.locked:
+                asm.node(nid).locked = True
+            else:
+                for j in (nid, *asm.ancestors(nid), *asm.descendants(nid)):
+                    asm.node(j).locked = False
+
+
+# ====================================================================== recalage d'un modèle maître
+def _moved_point(m, p) -> tf.Vec:
+    return tf.apply_point(m, p)
+
+
+def _moved_dir(m, v) -> tf.Vec:
+    return tf.normalize(tf.apply_vector(m, v))
+
+
+def rebase_instances(asm, uid: str, m: tf.Mat) -> int:
+    """Le modèle maître ``uid`` a été recalé (nouvelle géométrie = ``m`` · ancienne) : chaque instance reste exactement où
+    elle est. Ce qui est exprimé dans le repère de la pièce suit ``m`` : repère d'accroche de sa relation, usinages, et repère
+    de la face sur laquelle d'autres pièces sont posées ou aimantées. Retourne le nombre d'instances."""
+    if tf.is_close(m, tf.identity()):
+        return 0
+    mi = tf.inverse(m)
+    ids = {p.id for p in asm.parts() if p.source.kind == "library" and p.source.component_uuid == uid}
+    worlds = {pid: asm.world(pid) for pid in ids}
+    for pid in ids:
+        part = asm.part(pid)
+        rel = part.constraint
+        if isinstance(rel, (SupportRelation, MateRelation)):
+            rel.moving_origin = _moved_point(m, rel.moving_origin)
+            rel.moving_normal = _moved_dir(m, rel.moving_normal)
+            rel.moving_xdir = _moved_dir(m, rel.moving_xdir)
+        for op in part.ops:
+            op.origin = _moved_point(m, op.origin)
+            op.direction = _moved_dir(m, op.direction)
+            op.xdir = _moved_dir(m, op.xdir)
+    for pid in ids:  # ancêtres d'abord inchangés : seule la matrice locale de l'instance compense
+        asm.set_world(pid, tf.mul(worlds[pid], mi))
+    for n in asm.nodes.values():
+        rel = n.constraint
+        if rel is None or rel.target not in ids:
+            continue
+        if isinstance(rel, SupportRelation):
+            rel.plane_origin = _moved_point(m, rel.plane_origin)
+            rel.plane_normal = _moved_dir(m, rel.plane_normal)
+            rel.plane_u = _moved_dir(m, rel.plane_u)
+        elif isinstance(rel, MateRelation):
+            rel.target_origin = _moved_point(m, rel.target_origin)
+            rel.target_normal = _moved_dir(m, rel.target_normal)
+            rel.target_xdir = _moved_dir(m, rel.target_xdir)
+    return len(ids)
 
 
 # ====================================================================== utilitaires
@@ -264,11 +373,12 @@ class SetBodiesVisible(Command):
 
 @dataclass
 class SetBlock(Command):
-    """Fige un composant composé en un seul bloc dans l'arborescence, ou rouvre ses sous-corps."""
+    """Réunit un composant composé en un seul bloc dans l'arborescence, ou rouvre ses sous-corps (sans rapport avec le
+    cadenas *Figer*, qui verrouille la position : :class:`SetLocked`)."""
 
     ids: list[str]
     block: bool
-    label: str = "Figer en bloc"
+    label: str = "Réunir en un bloc"
 
     def apply(self, doc) -> None:
         for p in _parts_of(doc, self.ids):
@@ -1054,6 +1164,32 @@ class RotateAround(Command):
                 b = doc.provider.node_world_bounds(asm, nid)
                 c = geo.bounds_center(b) if b else tf.get_translation(asm.world(nid))
             move_node_world(doc, nid, tf.mul(tf.rotation(self.axis, self.angle, c), asm.world(nid)))
+
+
+@dataclass
+class QuarterTurn(Command):
+    """Quart de tour autour de la verticale, en un clic : la normale de sa paroi pour une pièce posée (elle y reste),
+    l'axe de son aimant pour une pièce aimantée, Z sinon. Positif : sens trigonométrique vu de dessus."""
+    ids: list[str]
+    degrees: float = 90.0
+    label: str = ""
+
+    def __post_init__(self):
+        self.label = self.label or f"Pivoter de {self.degrees:+.0f}°"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        for nid in asm.top_level(self.ids):
+            rel = asm.node(nid).constraint
+            if isinstance(rel, MateRelation) and rel.target in asm.nodes:
+                rel.angle = (rel.angle + self.degrees) % 360.0
+                continue
+            b = doc.provider.node_world_bounds(asm, nid)
+            c = geo.bounds_center(b) if b else tf.get_translation(asm.world(nid))
+            axis = (0.0, 0.0, 1.0)
+            if isinstance(rel, SupportRelation) and rel.target in asm.nodes:
+                axis = tf.normalize(tf.apply_vector(asm.world(rel.target), rel.plane_normal))
+            move_node_world(doc, nid, tf.mul(tf.rotation(axis, self.degrees, c), asm.world(nid)))
 
 
 def angle_snap(value: float, step: float) -> float:

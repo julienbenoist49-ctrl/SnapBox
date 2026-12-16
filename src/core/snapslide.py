@@ -1,4 +1,8 @@
-"""Snap & Slide : placement et glissement guidés, juxtaposition automatique (sans Qt).
+"""Aimant auto (ex-Snap & Slide) : placement et glissement guidés, juxtaposition automatique (sans Qt).
+
+Aide non bloquante : à l'approche, la pièce se colle bord à bord contre ses voisines et s'aligne sur leurs arêtes (zone de
+contact rendue en vert clair, ``Result.zones``) ; sur un rail DIN elle se cale et coulisse le long du rail (flèches
+``Result.arrows``) ; tirer plus loin la décroche. Le cadenas (``Node.locked``) la fige ensuite d'un clic.
 
 Trois guides, choisis d'après les règles d'accroche cumulables du composant (``mount_rules`` ; ``mount_behavior`` avant 0.5) :
 
@@ -11,8 +15,9 @@ Sur une face, deux aimantations s'ajoutent, par ordre de priorité **trou > arê
 
 - règle *trous* : un trou de la pièce (ancre ``hole`` ou ``axis`` sur son plan d'appui) se centre sur un trou de la face dès
   qu'il passe à moins de 4 mm ; la visserie (trous seulement) saute de trou en trou et ne glisse pas entre eux ;
-- règle *arêtes* : un bord de la pièce affleure un bord de la face, ou s'aligne sur le bord d'une voisine, à moins de 4 mm.
-  ``edge_first`` (touche ``Alt`` ou option de la barre) inverse la priorité et porte la portée à 12 mm.
+- arêtes : un bord de la pièce s'aligne sur le bord d'une voisine à moins de 4 mm (toujours) ; avec la règle *arêtes*, il
+  affleure aussi un bord de la face. ``edge_first`` (touche ``Alt`` ou Paramètres) inverse la priorité et porte la portée à
+  12 mm.
 
 Le moteur ne travaille que sur des boîtes calculées au début du geste (ni OCC, ni maillage) : une image de glissement
 coûte quelques dizaines de microsecondes, même parmi des centaines de pièces. Le résultat est une
@@ -50,6 +55,8 @@ _RAIL_WORDS = re.compile(r"rail\s*din|din\s*rail|en\s*60715|\bt[sh]\s*35", re.I)
 
 Box = tuple[float, float, float, float, float, float]  # (u0, u1, v0, v1, n0, n1)
 Segment = tuple[tf.Vec, tf.Vec]
+Quad = tuple[tf.Vec, tf.Vec, tf.Vec, tf.Vec]
+ARROW_MIN, ARROW_MAX = 15.0, 45.0  # mm : longueur des flèches de coulissement sur le rail
 
 
 # ====================================================================== guides
@@ -341,6 +348,8 @@ class Result:
     contacts: list[Segment] = field(default_factory=list)
     text: str = ""
     targets: list[Segment] = field(default_factory=list)  # arête ou cercle visé (surbrillance verte)
+    zones: list[Quad] = field(default_factory=list)  # faces en contact avec les voisines (vert clair translucide)
+    arrows: list[Segment] = field(default_factory=list)  # rail DIN : sens de coulissement libre
 
 
 class SlideSession:
@@ -510,6 +519,10 @@ class SlideSession:
             self.pu = p
             contacts = self._contacts_u(obs, n1)
             text = f"{LABELS['rail']} · {self.pu + b[0] - umin:.1f} mm du bout du rail"
+            if contacts:
+                text += " · contact"
+            return Result(True, self.node_world(), contacts, text, zones=self._zones() if contacts else [],
+                          arrows=self._rail_arrows(obs))
         else:
             lim = (umin - b[0], umax - b[1], vmin - b[2], vmax - b[3])
             out = max(lim[0] - want_u, want_u - lim[1], lim[2] - want_v, want_v - lim[3], 0.0) if g.bounds[1] < 1e5 else 0.0
@@ -528,8 +541,9 @@ class SlideSession:
                 self.snapped = ("hole", (hu, hv, hr))
                 targets = self._circle(hu, hv, hr)
                 text = f"Trou sur trou Ø{2.0 * hr:.1f}".replace(".", ",")
-            elif self.edge_first or "edges" in self.mover.rules:
-                q, targets, what = self._snap_edges(p, obs, bounded)
+            else:  # arêtes des voisines toujours ; bords de la face avec la règle « arêtes » (ou Alt)
+                borders = self.edge_first or "edges" in self.mover.rules
+                q, targets, what = self._snap_edges(p, obs, bounded if borders else None, bounded)
                 if what:
                     p, self.snapped = q, ("edge", what)
                     text = f"Glissement sur la paroi · {what}"
@@ -537,10 +551,7 @@ class SlideSession:
             contacts = self._contacts_uv(obs, n1)
             if contacts:
                 text += " · contact"
-            return Result(True, self.node_world(), contacts, text, targets)
-        if contacts:
-            text += " · contact"
-        return Result(True, self.node_world(), contacts, text)
+            return Result(True, self.node_world(), contacts, text, targets, zones=self._zones() if contacts else [])
 
     # ---------------------------------------------------------------- aimantation trous et arêtes
     def _snap_hole(self, p, obs, lim) -> tuple | None:
@@ -561,9 +572,11 @@ class SlideSession:
                 best = (d, q, (hu, hv, hr))
         return None if best is None else (best[1], best[2])
 
-    def _snap_edges(self, p, obs, lim) -> tuple:
-        """Bord de la pièce affleurant un bord de la face, ou aligné sur le bord d'une voisine."""
+    def _snap_edges(self, p, obs, lim, keep_in=None) -> tuple:
+        """Bord de la pièce affleurant un bord de la face (``lim`` donné), ou aligné sur le bord d'une voisine, sans sortir
+        de ``keep_in`` (limites de la face, ``lim`` par défaut)."""
         b, g = self.box, self.guide
+        keep_in = lim if keep_in is None else keep_in
         reach = EDGE_FIRST if self.edge_first else EDGE_SNAP
         n = self.offset + max(b[4], 0.0) + 0.05
         targets, what, q = [], [], list(p)
@@ -581,7 +594,7 @@ class SlideSession:
                 if d > reach or (best is not None and d >= best[0]):
                     continue
                 r = (c, q[1]) if axis == 0 else (q[0], c)
-                if not _within(r, lim) or any(_hits(r, b[:4], ob, self.gap) for ob in obs):
+                if not _within(r, keep_in) or any(_hits(r, b[:4], ob, self.gap) for ob in obs):
                     continue
                 best = (d, c, label, o, low)
             if best is None:
@@ -740,6 +753,7 @@ class SlideSession:
             return None
         self.pu, self.pv = 0.0, p
         contacts = self._contacts_v(obs, n1)
+        zones = self._zones() if contacts else []
         bottom = self.pv + b[2] - vmin
         text = f"{LABELS['rack']} · bas à {bottom:.2f} mm"
         if self.u_snap:
@@ -747,7 +761,7 @@ class SlideSession:
         text += " · en façade" if abs(self.offset) < EPS else f" · profondeur {-self.offset:+.0f} mm"
         if contacts:
             text += " · contact"
-        return Result(True, self.node_world(), contacts, text)
+        return Result(True, self.node_world(), contacts, text, zones=zones)
 
     def _u_slot(self, want: float, obs: Sequence[tuple[float, float]], lim: tuple[float, float]) -> float | None:
         """Hauteur par crans de 1U, comptés depuis le plancher (ou depuis le plus bas équipement déjà posé)."""
@@ -767,6 +781,52 @@ class SlideSession:
                 continue
             return p
         return None
+
+    # ---------------------------------------------------------------- zones de contact et flèches du rail
+    def _zones(self) -> list[Quad]:
+        """Faces de la pièce collées à une voisine : rectangle commun (largeur × hauteur partagées), repère monde."""
+        b, out = self.box, []
+        u0, u1, v0, v1 = self.pu + b[0], self.pu + b[1], self.pv + b[2], self.pv + b[3]
+        n0, n1 = self.offset + b[4], self.offset + b[5]
+        for _i, o in self.boxes:
+            lo_n, hi_n = max(n0, o[4]), min(n1, o[5])
+            if hi_n - lo_n <= EPS:
+                continue
+            if _overlap(v0, v1, o[2], o[3]):
+                lo, hi = max(v0, o[2]), min(v1, o[3])
+                for edge, other in ((u1, o[0]), (u0, o[1])):
+                    if abs(abs(edge - other) - self.gap) <= TOUCH:
+                        e = (edge + other) / 2.0
+                        out.append((self._world(e, lo, lo_n), self._world(e, hi, lo_n), self._world(e, hi, hi_n), self._world(e, lo, hi_n)))
+            if _overlap(u0, u1, o[0], o[1]):
+                lo, hi = max(u0, o[0]), min(u1, o[1])
+                for edge, other in ((v1, o[2]), (v0, o[3])):
+                    if abs(abs(edge - other) - self.gap) <= TOUCH:
+                        e = (edge + other) / 2.0
+                        out.append((self._world(lo, e, lo_n), self._world(hi, e, lo_n), self._world(hi, e, hi_n), self._world(lo, e, hi_n)))
+        return out
+
+    def _rail_arrows(self, obs) -> list[Segment]:
+        """Flèches posées sur le rail de part et d'autre du module : il peut coulisser par là (jusqu'au bout du rail ou à
+        la voisine) ; aucune flèche du côté où il est bloqué."""
+        b, (umin, umax) = self.box, self.guide.bounds[:2]
+        u0, u1 = self.pu + b[0], self.pu + b[1]
+        length = min(max(0.8 * (u1 - u0), ARROW_MIN), ARROW_MAX)
+        n = 0.4  # juste au-dessus de la face du rail
+        out: list[Segment] = []
+        for start, sign in ((u1, 1.0), (u0, -1.0)):
+            stops = [umax if sign > 0 else umin]
+            stops += [a for a, _c in obs if a >= u1 - EPS] if sign > 0 else [c for _a, c in obs if c <= u0 + EPS]
+            stop = min(stops) if sign > 0 else max(stops)
+            s0 = start + 2.0 * sign
+            tip = start + sign * min(length, abs(stop - start) - 1.0)
+            if (tip - s0) * sign < 6.0:
+                continue
+            h = min(5.0, 0.4 * abs(tip - s0))
+            out.append((self._world(s0, 0.0, n), self._world(tip, 0.0, n)))
+            for side in (1.0, -1.0):
+                out.append((self._world(tip, 0.0, n), self._world(tip - sign * h, side * 0.6 * h, n)))
+        return out
 
     # ---------------------------------------------------------------- lignes de contact
     def _contacts_u(self, obs, n: float) -> list[Segment]:

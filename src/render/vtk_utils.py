@@ -119,6 +119,20 @@ def lines_polydata(segments: Sequence[tuple[Sequence[float], Sequence[float]]]) 
     return pd
 
 
+def quads_polydata(quads: Sequence[Sequence[Sequence[float]]]) -> vtkPolyData:
+    """Quadrilatères plans (4 sommets chacun) : zones de contact, surfaces translucides de surimpression."""
+    coords: list[float] = []
+    for q in quads:
+        for p in q:
+            coords.extend(p)
+    pd = vtkPolyData()
+    pts = vtkPoints()
+    pts.SetData(float_array(coords, 3))
+    pd.SetPoints(pts)
+    pd.SetPolys(cells(len(quads), 4, array("i", range(4 * len(quads)))))
+    return pd
+
+
 def to_vtk_matrix(m: tf.Mat, out: vtkMatrix4x4 | None = None) -> vtkMatrix4x4:
     """Matrice SnapBox (16 réels, ligne par ligne) -> vtkMatrix4x4."""
     vm = out or vtkMatrix4x4()

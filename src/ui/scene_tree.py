@@ -125,7 +125,7 @@ class SceneTree(QWidget):
 
         def describe(nid: str) -> tuple:
             n = asm.nodes[nid]
-            base = (nid, n.name, n.visible, n.constraint.describe() if n.constraint is not None else "")
+            base = (nid, n.name, n.visible, n.locked, n.constraint.describe() if n.constraint is not None else "")
             if isinstance(n, Group):
                 return (*base, tuple(describe(c) for c in n.children))
             ops = tuple((op.id, op.describe(), op.enabled, op.linked_instance) for op in n.ops)
@@ -206,7 +206,10 @@ class SceneTree(QWidget):
             item.setToolTip(0, "\n".join(tip))
         item.setFlags(flags)
         item.setCheckState(0, Qt.Checked if node.visible else Qt.Unchecked)
-        if node.constraint is not None:
+        if node.locked:
+            item.setIcon(1, icon("lock"))
+            item.setToolTip(1, "Figée (cadenas) : ni déplacement ni décrochage" + (f"\n{node.constraint.describe()}" if node.constraint else ""))
+        elif node.constraint is not None:
             item.setIcon(1, icon("magnet"))
             item.setToolTip(1, node.constraint.describe())
         parent_item.addChild(item)
@@ -246,7 +249,7 @@ class SceneTree(QWidget):
         folder.setData(0, ROLE_KIND, "bodies")
         folder.setData(0, ROLE_ID, node.id)
         folder.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-        folder.setToolTip(0, "Pièces et solides du fichier STEP d'origine. Clic droit sur la pièce : « Figer en bloc »")
+        folder.setToolTip(0, "Pièces et solides du fichier STEP d'origine. Clic droit sur la pièce : « Réunir en un bloc »")
         folder.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
         item.addChild(folder)
         if node.id in self._opened:

@@ -5,7 +5,7 @@
 SnapBox n'est pas un modeleur généraliste. Il couvre trois métiers :
 
 1. **Bibliothèque de composants intelligents** (`.scmp`), partageable en réseau. On y importe des STEP fournisseurs, normalisés en millimètres, avec couleurs, points d'aimantation, empreinte de découpe et zone Keep-Out.
-2. **Assemblage ultra-fluide** : Snap & Slide (glissement guidé sur paroi, rail DIN ou baie 19", juxtaposition automatique), aimants en 2 clics, cotes aux bords persistantes et modifiables à tout moment, alignement, miroir, réseau, démontage et vue éclatée.
+2. **Assemblage ultra-fluide** : Aimant auto (glissement guidé sur paroi, rail DIN ou baie 19", collage bord à bord et alignement sur les voisines), cadenas *Figer*, aimants en 2 clics, cotes aux bords persistantes et modifiables à tout moment, alignement, miroir, réseau, démontage et vue éclatée.
 3. **Usinage ciblé et exports** : perçages, découpe d'empreintes et contrôle de collisions. Exports STEP AP214 hiérarchisé, SVG à l'échelle 1:1 (Visio), DXF R2000, 3MF, STL, GLB, PNG, nomenclature CSV et Pack & Go `.sasmz`.
 
 ## Installation (version portable)
@@ -29,15 +29,19 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 
 1. **Support** : le bouton *Platine* crée une façade, par exemple 160 × 100 × 3 mm en aluminium.
 2. **Composant** : ouvrir la **Bibliothèque** (`F3`), puis double-cliquer un composant ou le glisser sur une face, un rail DIN ou dans une baie. Il s'y pose directement, contre ses voisins.
-   **Snap & Slide** (bouton de la barre *Assemblage*, touche `G`, actif par défaut) : faites glisser une pièce posée avec la souris, sans outil. Chaque composant a des **accroches cumulables**, cochées dans son éditeur :
+   **Aimant auto** (ex-*Snap & Slide* ; bouton de la barre *Assemblage*, touche `G`, actif par défaut) : faites glisser une pièce avec la souris, sans outil. Deux temps, simples :
+   - **Aide automatique à l'approche, sans rien bloquer** : contre une autre pièce, elle se colle bord à bord et ses arêtes s'alignent sur celles de la voisine, la zone de contact s'éclaire en **vert clair** ; près d'un rail DIN, elle s'y cale et coulisse librement le long du rail, des **flèches vertes** montrent dans quel sens elle peut encore glisser. Continuez de tirer : elle se décroche et redevient libre.
+   - **Figer en un clic** : quand elle est bien placée, cliquez le **cadenas** *Figer* (`L`), juste à côté de l'Aimant auto (aussi dans le menu clic droit, le menu flottant `S` et l'inspecteur). Une pièce figée ne peut plus être déplacée, pivotée ni sortir de son rail par erreur ; elle suit seulement son support si celui-ci bouge. Un cadenas apparaît dans l'arborescence et l'état est enregistré dans le projet. Un clic sur le cadenas (*Déverrouiller*) la libère.
+
+   Chaque composant a des **accroches cumulables**, cochées dans son éditeur :
    - *Plaquage sur face (2D)* : la pièce glisse sur sa face sans la quitter ni la traverser.
    - *Aimantation trous / perçages* : les trous de la pièce se centrent sur ceux de la face dès qu'ils passent à moins de 4 mm (cercle vert). Une vis, une entretoise ou un bouton (trous seulement) saute de trou en trou, du diamètre qui lui convient.
-   - *Aimantation arêtes & bords* : les bords de la pièce affleurent ceux de la face ou s'alignent sur ceux des voisines (arête verte).
+   - *Aimantation arêtes & bords* : les bords de la pièce affleurent aussi ceux de la face (arête verte). L'alignement sur les arêtes des voisines, lui, est toujours actif.
    - *Glissement rail DIN 35 mm (1D)* : le module se clipse sur l'axe du rail, par son encoche quand elle a été détectée, et ne glisse que le long du rail.
    - *Glissière baie 19" (U)* : l'équipement reste centré, monte ou descend par crans de 1U (44,45 mm) et glisse en profondeur dans une vue de côté.
-   - Priorité : **trou > arête > face**. `Alt` maintenue pendant le glissement (ou la flèche du bouton *Snap & Slide* ▸ *Arêtes d'abord*) donne la priorité aux arêtes, avec une portée de 12 mm.
-   - À moins de 4 mm d'une voisine, la pièce se colle bord contre bord (ligne verte). Passé le milieu de la voisine, elle passe de l'autre côté. Tirée à plus de 15 mm hors de son rail, de sa face ou de sa baie, elle se décroche et redevient libre.
-   - Le jeu entre modules juxtaposés (0 mm par défaut) et les crans de 1U se règlent dans *Paramètres ▸ Assemblage*. Bouton coupé : placement libre, Gizmo et aimants comme avant.
+   - Priorité : **trou > arête > face**. `Alt` maintenue pendant le glissement (ou *Arêtes d'abord* dans *Paramètres ▸ Assemblage*) donne la priorité aux arêtes, avec une portée de 12 mm.
+   - À moins de 4 mm d'une voisine, la pièce se colle bord contre bord (face de contact en vert clair). Passé le milieu de la voisine, elle passe de l'autre côté. Tirée à plus de 15 mm hors de son rail, de sa face ou de sa baie, elle se décroche et redevient libre.
+   - Le jeu entre modules juxtaposés (0 mm par défaut) et les crans de 1U se règlent dans *Paramètres ▸ Assemblage*. Bouton coupé : placement libre, Gizmo et aimant 2 clics comme avant.
    - Un composant créé avant la version 0.5 garde son ancien comportement (une paroi aimante aussi ses trous) : ouvrez-le dans l'éditeur et cliquez *Détecter les accroches* pour reconnaître son encoche DIN ou ses trous.
 3. **Aimant 2 clics** (`M`) :
    1. cliquer un connecteur de la pièce mobile (ancre, centre de trou, milieu d'arête…) ;
@@ -47,11 +51,12 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 4. **Cotes aux bords** : quand une pièce est posée sur une paroi, ses distances aux bords s'affichent en permanence.
    - Cliquer une cote pour saisir une nouvelle valeur, puis `Entrée` (ou *Recoter aux bords* dans le menu flottant `S`).
    - Clic droit sur une cote pour changer le bord de référence ou mesurer au centre ou au bord extérieur.
-   - Le bouton **Cotes** (`C`) affiche en plus, **pendant** un glissement Snap & Slide ou un dépôt depuis la bibliothèque, les cotes X / Y aux bords de la face support, le décollement Z et l'écart à la voisine la plus proche (lignes cyan).
+   - Le bouton **Cotes** (`C`) affiche en plus, **pendant** un glissement Aimant auto ou un dépôt depuis la bibliothèque, les cotes X / Y aux bords de la face support, le décollement Z et l'écart à la voisine la plus proche (lignes cyan).
 
    Les mêmes champs sont dans l'inspecteur, à droite.
 5. **Déplacer et aligner** :
-   - *Déplacer* (`T`) affiche le Gizmo et des champs numériques. Un groupe se déplace d'un seul bloc.
+   - *Déplacer* (`T`) affiche un **Gizmo épuré** : les trois flèches de translation X / Y / Z seulement, et les champs ΔX / ΔY / ΔZ. *Rotation (R)* dans la mini-barre (ou la touche `R`) ajoute les arcs de rotation et la saisie d'un angle ; *−90°* / *+90°* pivotent la sélection d'un quart de tour autour de la verticale (une pièce posée reste sur sa paroi). Les poignées planaires XY / XZ / YZ s'activent dans *Paramètres ▸ Assemblage*. Un groupe se déplace d'un seul bloc.
+   - Tous les outils de placement manuel restent là : *Trou sur trou*, *Bord sur bord*, *Centrer X*, *Centrer Y*, *Répartir*, *Miroir*.
    - *Trou sur trou* (`Maj+H`) : cliquer un trou de la pièce à déplacer, puis le trou cible. Options *Inverser*, *Face contre face* et *Décalage*.
    - *Bord sur bord* (`Maj+B`) : cliquer un bord de la pièce à déplacer, puis le bord de référence, avec un décalage en mm si besoin.
    - Pour quitter un outil : flèche *Retour* de la barre d'outils ou de la mini-barre, `Échap`, ou clic droit bref.
@@ -66,7 +71,7 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
    - *Enregistrer la forme…* la range dans les **formes partagées** (fichier `.sshp` du dossier `shapes\` de la bibliothèque, donc partagé avec les collègues si la bibliothèque est sur le réseau). Elle se réutilise ensuite en un clic dans le panneau d'usinage ; *Actualiser* montre celles des collègues. Dans l'éditeur de composant, *Formes partagées…* l'associe comme empreinte de découpe.
    - Chaque opération reste éditable dans l'arborescence, sous la pièce.
 7. **Contrôle** : *Collisions* (`F7`) surligne les collisions solides en rouge et les intrusions dans les zones Keep-Out en orange.
-   **Mesurer** (`Maj+M`) : au survol, une cible jaune s'accroche aux sommets, centres de trous et milieux d'arêtes, sinon l'arête ou la face entière est surlignée. Un clic sur une arête donne aussitôt sa longueur (ou son diamètre) ; un second clic donne la distance (normale entre deux faces parallèles, entraxe entre deux centres, écart entre deux arêtes parallèles) avec ΔX / ΔY / ΔZ, en étiquette dans la vue et dans le panneau de résultat.
+   **Pied à coulisse** (`Maj+M`) : au survol, une cible jaune s'accroche aux sommets, centres de trous et milieux d'arêtes, sinon l'arête ou la face entière est surlignée. Un clic sur une arête donne aussitôt sa longueur (ou son diamètre) ; un second clic donne la distance (normale entre deux faces parallèles, entraxe entre deux centres, écart entre deux arêtes parallèles). Aucune fenêtre ne s'ouvre au milieu de la vue : **d, ΔX, ΔY et ΔZ** s'affichent en direct dans le bandeau du haut, à côté de *Quitter* et du titre, avec le bouton **Copier les mesures** (une valeur par ligne, « Copié ! » confirme). Dans la vue, l'étiquette donne d sur une ligne et ΔX / ΔY / ΔZ sur la suivante, et des lignes de projection discrètes en rouge, vert et bleu (couleurs des axes) décomposent l'écart.
 8. **Barres d'outils** : les six barres se déplacent, s'ancrent sur les quatre bords ou flottent. Clic droit sur une barre pour en masquer une ou réinitialiser la disposition, qui est mémorisée.
 9. **Exports** (`Ctrl+E`) : une seule fenêtre pour les formats 3D, l'image et la nomenclature, sur tout le projet, sur la sélection ou sur des sous-pièces cochées. Les exports longs tournent en arrière-plan, avec une barre de progression et *Annuler* : SnapBox reste utilisable.
 10. **Plans SVG, DXF et images PNG** (`Ctrl+Maj+E`) : cocher les pièces ou sous-pièces, choisir l'orientation et les options, puis cliquer **Générer l'aperçu** (`F5`) : le calcul ne part qu'à ce moment-là, en arrière-plan, et non à chaque case cochée. Vérifier l'aperçu et ses dimensions, puis enregistrer à l'échelle 1:1. *Haute précision courbes exactes* n'est utile que pour des ellipses ou des courbes libres, et peut être beaucoup plus lent. L'onglet *Image PNG* produit une image de 1280 × 720 à 3840 × 2160 (ou de taille libre), en vue 3D ombrée ou en dessin technique, sur fond transparent ou blanc. En *Vue caméra actuelle*, l'image reprend tout le champ de la vue, quel que soit son format ; **Cadrer l'ensemble** recentre sur toutes les pièces cochées avec une marge de 8 %.
@@ -86,14 +91,16 @@ Les écritures sont atomiques (fichier temporaire puis remplacement). Si le part
 
 *Bibliothèque ▸ Nouveau depuis STEP…* convertit le modèle en millimètres, qu'il soit en mètres ou en pouces. L'éditeur isolé permet ensuite de :
 
-- **Recaler** l'origine et l'orientation : base, centre, face d'appui ou rotations de 90°.
+- **Recaler** l'origine et l'orientation (onglet *Recalage* : réorienter les axes et replacer l'origine X/Y/Z du composant) : base, centre, face d'appui ou rotations de 90°.
 - Trier les **sous-pièces** d'un STEP composé : masquer ou supprimer celles qui ne servent pas, les recolorer, cocher celles qui percent la paroi.
 - **Colorer** les faces avec la palette MatLib, ou une couleur RVB avec opacité. `Ctrl`+clic (ou `Maj`+clic) ajoute ou retire une face ; *Tout sélectionner*, *Même couleur* et *Étendre par continuité* (faces voisines dont le pli ne dépasse pas l'angle choisi : 0° suit congés et perçages) préparent une sélection, colorée ou rendue transparente en une fois.
 - Placer les **ancres** d'aimantation : vertes pour l'appui et le clip DIN, bleues pour les trous (avec leur diamètre).
-- Cocher les **accroches** Snap & Slide (cumulables, voir plus haut). À l'import, **la détection est automatique** : trous de fixation Ø 2 à 9 mm (M2,5 à M8) à leur débouché, plan d'appui vers −Z, encoche de clipsage DIN 35 mm (deux parois en vis-à-vis à 35 mm sous la base) qui coche *rail DIN* et place l'ancre au fond de l'encoche. *Détecter les accroches* la relance après un recalage ; les ancres trouvées s'ajustent ou se suppriment comme les autres.
+- Cocher les **accroches** de l'Aimant auto (cumulables, voir plus haut). À l'import, **la détection est automatique** : trous de fixation Ø 2 à 9 mm (M2,5 à M8) à leur débouché, plan d'appui vers −Z, encoche de clipsage DIN 35 mm (deux parois en vis-à-vis à 35 mm sous la base) qui coche *rail DIN* et place l'ancre au fond de l'encoche. *Détecter les accroches* la relance après un recalage ; les ancres trouvées s'ajustent ou se suppriment comme les autres.
 - Définir l'**empreinte** de découpe (automatique, tableau ou créateur de formes) et la **zone Keep-Out**.
 
 Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maître met à jour toutes ses instances : couleurs, métadonnées, ancres, Keep-Out.
+
+**Recaler un modèle maître déjà posé** : l'onglet *Recalage* est libre tant que le composant n'est pas utilisé dans le projet ouvert. S'il l'est, un bandeau propose *Déverrouiller le recalage* (aucune instance figée) ou *Recaler, puis mettre à jour les instances après validation* (au moins une instance figée). À la compilation, chaque instance est mise à jour sans bouger d'un micron : sa matrice, son repère d'accroche, ses usinages et ce qui est posé dessus sont réexprimés dans le nouveau repère, et l'historique *Annuler / Rétablir* aussi.
 
 ## Raccourcis clavier
 
@@ -102,14 +109,15 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 | `1` `2` `3` `4` `5` `6` | Vues Face, Arrière, Gauche, Droite, Dessus, Dessous |
 | `0` / `F` | Vue isométrique / Centrer la scène |
 | `T` | Déplacer / Transformer |
-| `G` | Snap & Slide (glissement guidé) actif / coupé |
+| `G` | Aimant auto (glissement guidé) actif / coupé |
+| `L` | Figer / Déverrouiller la sélection (cadenas) |
 | `M` | Aimant 2 clics |
 | `Maj+H` / `Maj+B` | Aligner trou sur trou / bord sur bord |
-| `R` | Pivoter de 90° (pendant l'aimantation) |
+| `R` | Gizmo : afficher / masquer la rotation ; pendant l'aimant 2 clics : pivoter de 90° |
 | `C` | Cotes en direct pendant le glissement (bouton *Cotes*) |
-| `Alt` (en glissant) | Snap & Slide : arêtes avant trous |
+| `Alt` (en glissant) | Aimant auto : arêtes avant trous |
 | `P` | Usinage visuel (trous et découpes) |
-| `Maj+M` | Pied à coulisse (distance, entraxe, diamètres) |
+| `Maj+M` | Pied à coulisse (d, ΔX, ΔY, ΔZ dans le bandeau, *Copier les mesures*) |
 | `X` | Rayons X |
 | `E` | Vue éclatée |
 | `S` ou `Espace` | Menu flottant sous le curseur |
@@ -127,7 +135,9 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 
 **Gizmo**
 
-- Glisser une flèche pour déplacer selon un axe, un carré pour glisser dans un plan, un arc pour pivoter.
+- Par défaut, trois flèches seulement : glisser une flèche pour déplacer selon un axe.
+- `R` ou *Rotation (R)* ajoute les arcs : glisser un arc pour pivoter. *−90°* / *+90°* : quart de tour autour de la verticale.
+- Les carrés de glissement dans un plan s'activent dans *Paramètres ▸ Assemblage*.
 - Pendant le glissement, taper une valeur puis `Entrée` pour un déplacement exact.
 - `Alt` : déplacement libre ; `Maj` : pas fin.
 

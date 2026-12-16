@@ -54,6 +54,26 @@ def test_world_matrix_and_point_to_point(plate):
     assert any("ΔX = 100.000" in s for s in r.lines) and r.label.startswith("d = ")
 
 
+def test_projections_and_readout_for_the_banner_and_the_3d_label(plate):
+    a = _pick(plate, (0.2, 0.2, 10.0))
+    b = _pick(plate, (99.8, 59.8, 10.0), m=tf.translation((0.0, 0.0, 5.0)))
+    r = caliper.between(a, b)
+    axes = caliper.projections(*r.segment)
+    assert [k for k, _s in axes] == [0, 1, 2], "escalier X, Y puis Z"
+    assert axes[0][1][0] == pytest.approx((0, 0, 10)) and axes[0][1][1] == pytest.approx((100, 0, 10))
+    assert axes[2][1][1] == pytest.approx((100, 60, 15))
+    label, banner, copied = caliper.readout(r)
+    assert label.splitlines()[0] == r.label and label.splitlines()[1] == "ΔX 100.00   ΔY 60.00   ΔZ 5.00"
+    assert banner == f"d = {r.distance:.2f}   ΔX = 100.00   ΔY = 60.00   ΔZ = 5.00 mm"
+    assert copied.splitlines() == [f"d = {r.distance:.3f} mm", "ΔX = 100.000 mm", "ΔY = 60.000 mm", "ΔZ = 5.000 mm"]
+    e = _pick(plate, (20.0, 0.4, 10.0))  # arête droite selon X : pas de seconde ligne, pas de projection
+    r = caliper.single(e)
+    assert len(caliper.projections(*r.segment)) == 1 and caliper.readout(r)[0] == "L = 100.00 mm"
+    assert caliper.readout(r)[1] == "L = 100.00   ΔX = 100.00   ΔY = 0.00   ΔZ = 0.00 mm"
+    c = caliper.single(_pick(plate, (34.2, 30.0, 10.0)))  # cercle : le diamètre seul
+    assert caliper.readout(c) == ("Ø 8.00 mm", "Ø 8.00 mm", "Ø 8.000 mm")
+
+
 def _min_distance(topos):
     def fn(x, y):
         return geo.min_distance(caliper.shape_of(topos[x.part_id], x), caliper.shape_of(topos[y.part_id], y))

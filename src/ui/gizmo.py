@@ -1,4 +1,5 @@
-"""Gizmo 3D : 3 flèches d'axes, 3 poignées planaires (XY, XZ, YZ) et 3 arcs de rotation.
+"""Gizmo 3D épuré : 3 flèches d'axes par défaut ; 3 arcs de rotation sur demande (R, bouton « Rotation ») et 3 poignées
+planaires (XY, XZ, YZ) en option (Paramètres ▸ Assemblage).
 
 Rendu dans un calque VTK superposé (toujours visible) ; la détection des poignées se fait en
 coordonnées écran (projection), ce qui la rend robuste et indépendante de la taille du modèle.
@@ -59,6 +60,8 @@ class Gizmo:
         self.visible = False
         self.active: tuple[str, int] | None = None
         self.hover: tuple[str, int] | None = None
+        self.show_rotation = False  # arcs de rotation : seulement sur demande
+        self.show_planes = False  # poignées planaires : option
         self.actors: dict[tuple[str, int], vtkActor] = {}
         self._base: dict[tuple[str, int], tf.Mat] = {}
         arrow = _arrow_polydata()
@@ -122,12 +125,16 @@ class Gizmo:
         return pts
 
     # ---------------------------------------------------------------- affichage
+    def shown(self, kind: str) -> bool:
+        """La poignée de ce genre fait partie du Gizmo affiché (flèches toujours, arcs et carrés sur option)."""
+        return kind == "axis" or (kind == "ring" and self.show_rotation) or (kind == "plane" and self.show_planes)
+
     def show(self, center: tf.Vec | None) -> None:
         self.visible = center is not None
         if center is not None:
             self.center = tuple(center)
-        for a in self.actors.values():
-            a.SetVisibility(self.visible)
+        for (kind, _k), a in self.actors.items():
+            a.SetVisibility(self.visible and self.shown(kind))
         self.update_scale(None)
 
     def update_scale(self, scene_renderer) -> None:
@@ -164,7 +171,7 @@ class Gizmo:
         best = None
         best_d = tol
         # plans d'abord (zones pleines)
-        for k in range(3):
+        for k in range(3 if self.show_planes else 0):
             i, j = [a for a in range(3) if a != k]
             corners = []
             for u, v in ((0.22, 0.22), (0.42, 0.22), (0.42, 0.42), (0.22, 0.42)):
@@ -183,7 +190,7 @@ class Gizmo:
             d = _seg_dist((x, y), (p0[0], p0[1]), (p1[0], p1[1]))
             if d < best_d:
                 best, best_d = ("axis", k), d
-        for k in range(3):
+        for k in range(3 if self.show_rotation else 0):
             pts = [world_to_display(renderer, tf.add(c, tf.scale(p, s))) for p in self.ring_points_local(k, 0.72)]
             o = world_to_display(renderer, c)
             area = abs(sum(pts[n][0] * pts[n - 1][1] - pts[n - 1][0] * pts[n][1] for n in range(len(pts)))) / 2.0
