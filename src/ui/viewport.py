@@ -1226,7 +1226,7 @@ class Viewport(QWidget):
             color = (0.85, 0.1, 0.75)
         self.marker.GetProperty().SetColor(*color)
         self.marker.SetVisibility(True)
-        label = {"anchor": "Ancre", "face_center": "Centre de face", "hole_center": "Centre de perçage", "circle_center": "Centre de cercle",
+        label = {"anchor": "Point d'ancrage", "face_center": "Centre de face", "hole_center": "Centre de perçage", "circle_center": "Centre de cercle",
                  "edge_mid": "Milieu d'arête", "vertex": "Sommet", "axis": "Axe", "point": "Point"}.get(c.kind, c.kind)
         self.tool_label.setText(f"{label}{(' : ' + c.label) if c.label and c.kind == 'anchor' else ''}")
 

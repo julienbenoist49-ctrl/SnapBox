@@ -1,4 +1,8 @@
-"""Détection des accroches d'un modèle importé (sans Qt) : de quoi le poser, le visser et le clipser sans rien saisir.
+"""Détection des points d'ancrage et des modes de pose d'un modèle importé (sans Qt) : de quoi le poser, le visser et le
+clipser sans rien saisir.
+
+Vocabulaire de l'interface (onglet *Aimantation* de l'éditeur) : un **point d'ancrage** est une ancre du code (``Anchor``,
+repère précis) ; un **mode de pose** est une règle du code (``mount_rules`` : face, trous, arêtes, rail, baie).
 
 - **Trous de fixation** : cylindres intérieurs complets de Ø 2 à 9 mm (taraudage M2,5 à passage M8) → ancres ``hole`` à leur
   débouché (normale sortante, Ø connu). Un trou traversant reçoit l'ancre du côté de l'appui (−Z) quand il y débouche.
@@ -6,9 +10,9 @@
 - **Encoche de clipsage DIN 35 mm** : deux parois planes en vis-à-vis, écartées de 34,5 à 36,5 mm, au bas du modèle →
   ancre ``rail`` au fond de l'encoche, centrée entre les parois, axe du rail en x, et règle *rail* cochée.
 
-Tout est proposé, rien n'est imposé : l'éditeur de composants montre les ancres trouvées (vert : appui et clip, bleu : trous)
-et chacune s'ajoute, se déplace ou se supprime comme une autre. Le modèle doit être dans son repère SnapBox (base vers −Z) :
-après un recalage, *Détecter les accroches* se relance d'un clic.
+Tout est proposé, rien n'est imposé : l'éditeur de composants montre les points trouvés (vert : appui et clip, bleu : trous)
+et chacun s'ajoute, se déplace ou se supprime comme un autre. Le modèle doit être dans son repère SnapBox (base vers −Z) :
+après un recalage, *Détecter points et modes de pose* se relance d'un clic.
 """
 from __future__ import annotations
 
@@ -35,7 +39,7 @@ class Detection:
 
     @property
     def summary(self) -> str:
-        return " · ".join(self.notes) if self.notes else "aucune accroche reconnue"
+        return " · ".join(self.notes) if self.notes else "aucun point d'ancrage reconnu"
 
 
 def is_detected(a: Anchor) -> bool:

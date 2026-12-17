@@ -33,7 +33,7 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
    - **Aide automatique à l'approche, sans rien bloquer** : contre une autre pièce, elle se colle bord à bord et ses arêtes s'alignent sur celles de la voisine, la zone de contact s'éclaire en **vert clair** ; près d'un rail DIN, elle s'y cale et coulisse librement le long du rail, des **flèches vertes** montrent dans quel sens elle peut encore glisser. Continuez de tirer : elle se décroche et redevient libre.
    - **Figer en un clic** : quand elle est bien placée, cliquez le **cadenas** *Figer* (`L`), juste à côté de l'Aimant auto (aussi dans le menu clic droit, le menu flottant `S` et l'inspecteur). Une pièce figée ne peut plus être déplacée, pivotée ni sortir de son rail par erreur ; elle suit seulement son support si celui-ci bouge. Un cadenas apparaît dans l'arborescence et l'état est enregistré dans le projet. Un clic sur le cadenas (*Déverrouiller*) la libère.
 
-   Chaque composant a des **accroches cumulables**, cochées dans son éditeur :
+   Chaque composant a des **modes de pose cumulables**, cochés dans l'onglet *Aimantation* de son éditeur :
    - *Plaquage sur face (2D)* : la pièce glisse sur sa face sans la quitter ni la traverser.
    - *Aimantation trous / perçages* : les trous de la pièce se centrent sur ceux de la face dès qu'ils passent à moins de 4 mm (cercle vert). Une vis, une entretoise ou un bouton (trous seulement) saute de trou en trou, du diamètre qui lui convient.
    - *Aimantation arêtes & bords* : les bords de la pièce affleurent aussi ceux de la face (arête verte). L'alignement sur les arêtes des voisines, lui, est toujours actif.
@@ -42,9 +42,9 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
    - Priorité : **trou > arête > face**. `Alt` maintenue pendant le glissement (ou *Arêtes d'abord* dans *Paramètres ▸ Assemblage*) donne la priorité aux arêtes, avec une portée de 12 mm.
    - À moins de 4 mm d'une voisine, la pièce se colle bord contre bord (face de contact en vert clair). Passé le milieu de la voisine, elle passe de l'autre côté. Tirée à plus de 15 mm hors de son rail, de sa face ou de sa baie, elle se décroche et redevient libre.
    - Le jeu entre modules juxtaposés (0 mm par défaut) et les crans de 1U se règlent dans *Paramètres ▸ Assemblage*. Bouton coupé : placement libre, Gizmo et aimant 2 clics comme avant.
-   - Un composant créé avant la version 0.5 garde son ancien comportement (une paroi aimante aussi ses trous) : ouvrez-le dans l'éditeur et cliquez *Détecter les accroches* pour reconnaître son encoche DIN ou ses trous.
+   - Un composant créé avant la version 0.5 garde son ancien comportement (une paroi aimante aussi ses trous) : ouvrez-le dans l'éditeur et cliquez *Détecter points et modes de pose* (onglet *Aimantation*) pour reconnaître son encoche DIN ou ses trous.
 3. **Aimant 2 clics** (`M`) :
-   1. cliquer un connecteur de la pièce mobile (ancre, centre de trou, milieu d'arête…) ;
+   1. cliquer un connecteur de la pièce mobile (point d'ancrage, centre de trou, milieu d'arête…) ;
    2. cliquer un connecteur de la pièce cible.
 
    La mini-barre propose *Inverser*, *Pivoter 90°* (`R`) et *Décalage*.
@@ -82,9 +82,11 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 ### Fenêtre Bibliothèque : vignettes ou liste
 
 - **Vignettes** (miniatures) ou **Liste** (tableau dense) : bascule en haut de la fenêtre, mémorisée.
-- En **Liste** : clic sur un en-tête pour trier (dimensions et nombres dans l'ordre numérique), en-têtes déplaçables et largeurs mémorisées. **Colonnes** (ou clic droit sur l'en-tête) choisit les colonnes : nom, référence, catégorie, fabricant, fournisseur, dimensions, masse, matériau, accroches, description, URL, révision, date, fichier, et chaque propriété personnalisée.
+- En **Liste** : clic sur un en-tête pour trier (dimensions et nombres dans l'ordre numérique), en-têtes déplaçables et largeurs mémorisées. **Colonnes** (ou clic droit sur l'en-tête) choisit les colonnes : nom, référence, catégorie, fabricant, fournisseur, dimensions, masse, matériau, modes de pose, description, URL, révision, date, fichier, et chaque propriété personnalisée.
 - **Filtres** : la recherche du haut porte sur tout (métadonnées et propriétés) ; un champ au-dessus de chaque colonne la filtre, par texte ou par nombre (`>10`, `<=24`, `=5`).
 - **Propriétés personnalisées** (panneau de droite, ou onglet *Infos* de l'éditeur) : *Ajouter* une ligne nom / valeur, par exemple « Tension bobine » = « 24 V DC » sur un relais. Les noms déjà employés sont proposés pendant la frappe, et *De la catégorie* ajoute d'un clic ceux des autres composants de la même catégorie. Enregistrées aussitôt dans le `.scmp` (géométrie et miniature inchangées), elles deviennent des colonnes de la liste et s'affichent dans l'inspecteur des pièces posées.
+- **Recherche web de la référence** (panneau de droite, ou onglet *Infos* de l'éditeur) : *Récupérer métadonnées* et *Vérifier obsolescence / disponibilité* ouvrent la recherche de la référence (la référence fabricant si elle est connue) **dans votre navigateur**, sur Google, Octopart, Mouser, DigiKey, Farnell, RS, votre propre site (*Paramètres ▸ Bibliothèque*, adresse avec `{ref}`) ou la page produit du composant. Vous notez ce que vous lisez (copier-coller) : fabricant, référence fabricant, description, URL, fiche technique, ou cycle de vie (*Actif*, *Déconseillé (NRND)*, *Fin de vie*, *Obsolète*…), disponibilité et remplacement. Une vérification est datée (*Vérifié le*). Tout devient des propriétés du composant, donc des colonnes filtrables de la liste (filtre `obsolète` sur la colonne *Cycle de vie*, `<2026` sur *Vérifié le* pour retrouver les vérifications anciennes).
+  SnapBox n'accède pas lui-même à internet : ni API, ni clé, ni compte. Une recherche automatique n'est pas proposée : sans API, les distributeurs et les moteurs de recherche bloquent les requêtes de programmes (captcha, protection anti-robot), et une IA locale pèserait plusieurs Go pour un statut qu'elle pourrait inventer.
 - Les couleurs d'un composant se règlent uniquement ici, dans l'éditeur du modèle maître : la fenêtre principale n'a plus de sélecteur de couleur (la *Matière* reste dans l'inspecteur, avec *Revenir au modèle maître*).
 
 ### Bibliothèque partagée sur le réseau
@@ -104,11 +106,14 @@ Les écritures sont atomiques (fichier temporaire puis remplacement). Si le part
 - **Recaler** l'origine et l'orientation (onglet *Recalage* : réorienter les axes et replacer l'origine X/Y/Z du composant) : base, centre, face d'appui ou rotations de 90°.
 - Trier les **sous-pièces** d'un STEP composé : masquer ou supprimer celles qui ne servent pas, les recolorer, cocher celles qui percent la paroi.
 - **Colorer** les faces avec la palette MatLib, ou une couleur RVB avec opacité. `Ctrl`+clic (ou `Maj`+clic) ajoute ou retire une face ; *Tout sélectionner*, *Même couleur* et *Étendre par continuité* (faces voisines dont le pli ne dépasse pas l'angle choisi : 0° suit congés et perçages) préparent une sélection, colorée ou rendue transparente en une fois.
-- Placer les **ancres** d'aimantation : vertes pour l'appui et le clip DIN, bleues pour les trous (avec leur diamètre).
-- Cocher les **accroches** de l'Aimant auto (cumulables, voir plus haut). À l'import, **la détection est automatique** : trous de fixation Ø 2 à 9 mm (M2,5 à M8) à leur débouché, plan d'appui vers −Z, encoche de clipsage DIN 35 mm (deux parois en vis-à-vis à 35 mm sous la base) qui coche *rail DIN* et place l'ancre au fond de l'encoche. *Détecter les accroches* la relance après un recalage ; les ancres trouvées s'ajustent ou se suppriment comme les autres.
+- Régler l'**aimantation** (onglet *Aimantation*), qui réunit deux notions complémentaires :
+  - les **modes de pose** : *comment* la pièce se pose et glisse avec l'Aimant auto (cumulables, voir plus haut) ;
+  - les **points d'ancrage** : *où* elle s'accroche, des repères précis (origine, normale, axe) proposés par l'Aimant 2 clics et utilisés par les modes de pose (trou sur trou, encoche sur le rail). Verts pour l'appui et le clip DIN, bleus pour les trous (avec leur diamètre).
+
+  À l'import, **la détection est automatique** : trous de fixation Ø 2 à 9 mm (M2,5 à M8) à leur débouché, plan d'appui vers −Z, encoche de clipsage DIN 35 mm (deux parois en vis-à-vis à 35 mm sous la base) qui coche *rail DIN* et place le point d'ancrage au fond de l'encoche. *Détecter points et modes de pose* la relance après un recalage ; les points trouvés s'ajustent ou se suppriment comme les autres, ceux que vous avez ajoutés restent.
 - Définir l'**empreinte** de découpe (automatique, tableau ou créateur de formes) et la **zone Keep-Out**.
 
-Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maître met à jour toutes ses instances : couleurs, métadonnées, ancres, Keep-Out.
+Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maître met à jour toutes ses instances : couleurs, métadonnées, points d'ancrage, Keep-Out.
 
 **Recaler un modèle maître déjà posé** : l'onglet *Recalage* est libre tant que le composant n'est pas utilisé dans le projet ouvert. S'il l'est, un bandeau propose *Déverrouiller le recalage* (aucune instance figée) ou *Recaler, puis mettre à jour les instances après validation* (au moins une instance figée). À la compilation, chaque instance est mise à jour sans bouger d'un micron : sa matrice, son repère d'accroche, ses usinages et ce qui est posé dessus sont réexprimés dans le nouveau repère, et l'historique *Annuler / Rétablir* aussi.
 

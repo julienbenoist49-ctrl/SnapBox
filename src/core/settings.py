@@ -65,6 +65,15 @@ class LibraryViewSettings:
 
 
 @dataclass
+class LookupSettings:
+    """Recherche d'une référence (« Récupérer métadonnées », « Vérifier obsolescence / disponibilité »), ouverte dans le
+    navigateur : ni API, ni clé. ``custom_search`` : site personnel ajouté aux sites proposés, ``{ref}`` remplacé par la
+    référence (ex. ``https://www.monfournisseur.fr/recherche?q={ref}``) ; vide = sites standard seulement."""
+
+    custom_search: str = ""
+
+
+@dataclass
 class Settings:
     schema_version: int = SCHEMA_VERSION
     library_path: str = "./lib"
@@ -76,6 +85,7 @@ class Settings:
     display: DisplaySettings = field(default_factory=DisplaySettings)
     fabrication: FabricationSettings = field(default_factory=FabricationSettings)
     library_view: LibraryViewSettings = field(default_factory=LibraryViewSettings)
+    lookup: LookupSettings = field(default_factory=LookupSettings)
     recent_projects: list[str] = field(default_factory=list)
     window_state: dict[str, Any] = field(default_factory=dict)
 

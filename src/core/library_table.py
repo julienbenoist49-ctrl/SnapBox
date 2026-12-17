@@ -30,7 +30,7 @@ BASE_COLUMNS: tuple[Column, ...] = (
     Column("dimensions", "Dimensions (mm)", True),
     Column("mass", "Masse (g)", True),
     Column("material", "Matériau"),
-    Column("mount", "Accroches"),
+    Column("mount", "Modes de pose"),
     Column("description", "Description"),
     Column("url", "URL"),
     Column("revision", "Révision", True),

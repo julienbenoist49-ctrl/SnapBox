@@ -21,7 +21,8 @@ MOUNT_BEHAVIORS: dict[str, str] = {
 }
 DEFAULT_MOUNT = "surface_2d"
 
-#: règles d'accroche cumulables (champ ``mount_rules``, v0.5) ; ``mount_behavior`` reste écrit pour les versions antérieures
+#: règles d'accroche cumulables (champ ``mount_rules``, v0.5), appelées « modes de pose » dans l'interface (v0.7) ;
+#: ``mount_behavior`` reste écrit pour les versions antérieures
 MOUNT_RULES: dict[str, str] = {
     "face": "Plaquage sur face (2D)",
     "holes": "Aimantation trous / perçages",
@@ -31,13 +32,14 @@ MOUNT_RULES: dict[str, str] = {
 }
 _BEHAVIOR_RULES = {"surface_2d": ("face", "holes"), "rail_1d": ("rail",), "rack_slot": ("rack",), "free": ()}
 
-#: types d'ancre ; ``hole`` et ``rail`` (v0.5) sont lus comme des ancres ordinaires par les versions antérieures
+#: types d'ancre, appelées « points d'ancrage » dans l'interface (v0.7) ; ``hole`` et ``rail`` (v0.5) sont lus comme des
+#: ancres ordinaires par les versions antérieures
 ANCHOR_KINDS: dict[str, str] = {
     "mount": "Plaquage (montage)",
     "hole": "Trou (perçage, vissage)",
     "rail": "Clip rail DIN 35 mm",
     "axis": "Axe (vissage / insertion)",
-    "custom": "Personnalisée",
+    "custom": "Personnalisé",
 }
 
 

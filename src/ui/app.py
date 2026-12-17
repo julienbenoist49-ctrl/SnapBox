@@ -426,7 +426,18 @@ def _selftest(app, win, ctl, out: Path) -> int:
                 ed.show()
                 app.processEvents()
                 ed.grab().save(str(out / "editor.png"))
+                ed.tabs.setCurrentWidget(ed.magnet_tab)  # modes de pose + points d'ancrage sur une page
+                for _ in range(3):
+                    app.processEvents()
+                ed.grab().save(str(out / "editor_magnet.png"))
+                ed._lookup("status")  # fenêtre de relevé : aucun site n'est ouvert par l'autotest
+                for _ in range(3):
+                    app.processEvents()
+                ed.lookup_dialog.grab().save(str(out / "lookup.png"))
+                tabs = ", ".join(ed.tabs.tabText(i) for i in range(ed.tabs.count()))
+                ed.lookup_dialog.reject()
                 ed.reject()
+                return f"onglets : {tabs}"
             step("éditeur de composant", _editor)
         step("STEP composé", lambda: _composed_step(win, lib, out))
         missing = [f.name for f in (out / n for n in ("selftest.step", "selftest.svg", "selftest.dxf", "selftest.3mf", "selftest.stl",

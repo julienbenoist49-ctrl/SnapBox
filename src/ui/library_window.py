@@ -343,6 +343,30 @@ class LibraryWindow(QWidget):
         self.props_hint.setWordWrap(True)
         pb.addWidget(self.props_hint)
         dv.addWidget(self.props_box)
+        # recherche de la référence dans le navigateur + relevé noté en propriétés (ni API, ni clé)
+        self.lookup_box = QGroupBox("Recherche web de la référence")
+        lk = QVBoxLayout(self.lookup_box)
+        self.lookup_buttons: dict[str, QPushButton] = {}
+        for mode, text, ic, tip in (
+                ("metadata", "Récupérer métadonnées", "search",
+                 "Cherche la référence dans votre navigateur (Google, Octopart, distributeurs…), puis notez fabricant, "
+                 "référence fabricant, description, URL et fiche technique"),
+                ("status", "Vérifier obsolescence / disponibilité", "warning",
+                 "Cherche la référence dans votre navigateur, puis notez cycle de vie, disponibilité et remplacement ; "
+                 "la vérification est datée (propriété « Vérifié le »)")):
+            b = QPushButton(text)
+            b.setObjectName(f"lookup_{mode}")
+            b.setIcon(icon(ic))
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _c=False, m=mode: self.open_lookup(m))
+            lk.addWidget(b)
+            self.lookup_buttons[mode] = b
+        hint = QLabel("La recherche s'ouvre dans votre navigateur : SnapBox n'accède pas lui-même à internet.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        lk.addWidget(hint)
+        dv.addWidget(self.lookup_box)
+        self.lookup_dialog = None
         dv.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -607,6 +631,7 @@ class LibraryWindow(QWidget):
         e = self.library.get(uid) if uid else None
         self._props_uid = e.uuid if e is not None else None
         self.props_box.setEnabled(e is not None)
+        self.lookup_box.setEnabled(e is not None)
         if e is None:
             self.preview.clear()
             self.props.set_properties({}, "")
@@ -627,8 +652,8 @@ class LibraryWindow(QWidget):
             ("URL", f"<a href='{d.url}'>{d.url}</a>" if d.url else ""),
             ("Matériau", f"{d.material} — {d.density:g} g/cm³"),
             ("Encombrement", f"{b[3] - b[0]:.1f} × {b[4] - b[1]:.1f} × {b[5] - b[2]:.1f} mm" if len(b) == 6 else ""),
-            ("Ancres", ", ".join(a.name for a in d.anchors) or "—"),
-            ("Accroches", ", ".join(MOUNT_RULES[r] for r in d.mount_rules if r in MOUNT_RULES) or "Libre (Gizmo et aimants)"),
+            ("Modes de pose", ", ".join(MOUNT_RULES[r] for r in d.mount_rules if r in MOUNT_RULES) or "Pose libre (Gizmo et aimants)"),
+            ("Points d'ancrage", ", ".join(a.name for a in d.anchors) or "—"),
             ("Empreinte", f"{len(d.cutout.features)} élément(s)" if d.cutout else "—"),
             ("Keep-Out", d.keepout.label if d.keepout else "—"),
             ("Révision", f"r{d.revision} — {d.modified[:16].replace('T', ' ')}"),
@@ -672,6 +697,36 @@ class LibraryWindow(QWidget):
             return
         self.ctl.master_updated({uid})
         self.ctl.status(f"Propriétés de « {d.name} » enregistrées", 4000)
+
+    def open_lookup(self, mode: str) -> None:
+        """« Récupérer métadonnées » / « Vérifier obsolescence / disponibilité » du composant sélectionné."""
+        from .part_lookup_dialog import PartLookupDialog
+
+        uid = self.current_uid()
+        e = self.library.get(uid) if uid else None
+        if e is None:
+            return
+        if self.lookup_dialog is not None:
+            self.lookup_dialog.close()
+            self.lookup_dialog.deleteLater()
+        locked = self.library.read_only or e.origin != "main"
+        dlg = PartLookupDialog(self.library.definition(uid), self.ctl.settings.lookup.custom_search, mode, locked, parent=self)
+        dlg.saved.connect(lambda nd, u=uid: self._store_lookup(u, nd))
+        self.lookup_dialog = dlg
+        dlg.open()
+
+    def _store_lookup(self, uid: str, new: ComponentDefinition) -> None:
+        """Relevé de la fenêtre de recherche : écrit dans le .scmp (géométrie et miniature inchangées)."""
+        if self.library.get(uid) is None:
+            return
+        try:
+            self.library.update_definition(new, keep_thumbnail=True)
+        except (ReadOnlyLibraryError, LibraryError, OSError) as exc:
+            QMessageBox.warning(self, "Recherche web", f"Enregistrement impossible : {exc}")
+            return
+        self.ctl.master_updated({uid})
+        self._select_uid(uid)
+        self.ctl.status(f"Informations de « {new.name} » enregistrées", 4000)
 
     # ---------------------------------------------------------------- actions
     def refresh(self) -> None:

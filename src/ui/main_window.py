@@ -633,7 +633,7 @@ class MainWindow(QMainWindow):
     def _insert_from_library(self, uid: str) -> None:
         if self.ctl.insert_library(uid):
             self.viewport.set_tool("mate")
-            self.ctl.status("Composant inséré — Aimant actif : cliquez son ancre puis la face cible (Échap pour quitter)", 8000)
+            self.ctl.status("Composant inséré — Aimant actif : cliquez son point d'ancrage puis la face cible (Échap pour quitter)", 8000)
             self.activateWindow()
 
     def edit_master(self, uid: str) -> None:

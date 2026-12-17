@@ -104,6 +104,18 @@ class SettingsDialog(QDialog):
         f2.addRow("Projets (.sasm)", self.projects_dir[0])
         f2.addRow("Exports", self.exports_dir[0])
         v.addWidget(g2)
+        g3 = QGroupBox("Recherche web des références (dans votre navigateur)")
+        f3 = QFormLayout(g3)
+        self.custom_search = QLineEdit(self.settings.lookup.custom_search)
+        self.custom_search.setPlaceholderText("https://www.monfournisseur.fr/recherche?q={ref}")
+        self.custom_search.setToolTip("{ref} est remplacé par la référence du composant")
+        f3.addRow("Site personnel", self.custom_search)
+        note = QLabel("<span style='color:#64748b'>Ajouté à Google, Octopart, Mouser, DigiKey, Farnell et RS dans "
+                      "« Récupérer métadonnées » et « Vérifier obsolescence ». SnapBox n'accède pas lui-même à internet : "
+                      "ni API, ni clé.</span>")
+        note.setWordWrap(True)
+        f3.addRow(note)
+        v.addWidget(g3)
         v.addWidget(self._assoc_box())
         v.addStretch(1)
         self._test_access()
@@ -339,6 +351,7 @@ class SettingsDialog(QDialog):
         s.projects_dir = self.projects_dir[1].text().strip()
         s.exports_dir = self.exports_dir[1].text().strip()
         s.check_file_associations = self.assoc_check.isChecked()
+        s.lookup.custom_search = self.custom_search.text().strip()
         a = s.assembly
         a.translate_step = float(self.t_step.currentData())
         a.rotate_step = float(self.r_step.currentData())

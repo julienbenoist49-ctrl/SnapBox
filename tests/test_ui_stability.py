@@ -723,6 +723,64 @@ def test_library_list_view_columns_filters_and_custom_properties(tmp_path):
     """)
 
 
+def test_magnet_tab_and_web_lookup_without_api(tmp_path):
+    """Éditeur : modes de pose et points d'ancrage réunis dans l'onglet Aimantation (plus d'onglet Ancres) ;
+    « Récupérer métadonnées » ouvre la recherche dans le navigateur et reporte le relevé dans les champs. Bibliothèque :
+    « Vérifier obsolescence / disponibilité » enregistre aussitôt un relevé daté, qui devient une colonne ; en lecture
+    seule, la recherche reste possible mais pas l'enregistrement. SnapBox n'accède jamais lui-même au réseau."""
+    run(tmp_path, """
+        import datetime
+        from PySide6.QtWidgets import QPushButton
+        from src.core import library_table as lt
+        from src.ui import part_lookup_dialog as pld
+        from src.ui.component_editor import ComponentEditor
+        opened = []
+        pld.open_url = lambda url: (opened.append(url), True)[1]
+        uid = next(e.uuid for e in g.lib.search("RJ45"))
+        ed = ComponentEditor(g.lib, g.lib.shape(uid), g.lib.definition(uid), False, ctl, win); ed.show(); g.pump(50)
+        names = [ed.tabs.tabText(i) for i in range(ed.tabs.count())]
+        assert "Aimantation" in names and "Ancres" not in names and len(names) == 7, names
+        page = ed.tabs.widget(names.index("Aimantation"))
+        assert all(page.isAncestorOf(cb) for cb in ed.f_rules.values()) and page.isAncestorOf(ed.anchor_list)
+        assert not ed.tabs.widget(0).isAncestorOf(ed.f_rules["face"]), "plus de modes de pose dans Infos"
+        det = page.findChild(QPushButton, "detectMounting"); assert det.text() == "Détecter points et modes de pose"
+        ed.tabs.setCurrentWidget(page); g.pump(); det.click(); g.pump()
+        assert ed.detect_label.text().startswith("Détecté :"), ed.detect_label.text()
+        # Récupérer métadonnées : navigateur, puis relevé reporté dans les champs (écrit seulement à la compilation)
+        ed.tabs.setCurrentIndex(0); g.pump()
+        ed.findChild(QPushButton, "lookup_metadata").click(); g.pump()
+        dlg = ed.lookup_dialog; assert dlg.isVisible() and dlg.save_button.text() == "Reporter dans la fiche"
+        dlg.site_buttons["Google"].click(); g.pump()
+        assert opened and opened[-1].startswith("https://www.google.com/search?q="), opened
+        dlg.fields["manufacturer"].setText("Würth Elektronik"); dlg.fields["prop:Réf. fabricant"].setText("615008137421")
+        dlg.save_button.click(); g.pump()
+        assert not dlg.isVisible() and ed.f_man.text() == "Würth Elektronik"
+        assert ed.f_props.properties().get("Réf. fabricant") == "615008137421", ed.f_props.properties()
+        assert g.lib.definition(uid).manufacturer != "Würth Elektronik", "rien d'écrit avant la compilation"
+        ed.close(); ed.deleteLater(); g.pump()
+        # bibliothèque : vérification enregistrée aussitôt et datée
+        win.actions["library"].trigger(); g.pump(); lw = win.library_window
+        lw._select_uid(uid); g.pump(); assert lw.lookup_box.isEnabled()
+        lw.lookup_buttons["status"].click(); g.pump()
+        dlg = lw.lookup_dialog
+        assert dlg.isVisible() and {"Google", "Octopart", "Mouser", "DigiKey", "Farnell", "RS"} <= set(dlg.site_buttons)
+        dlg.ref.setText("RJ45 8P8C"); dlg.site_buttons["Octopart"].click(); g.pump()
+        assert opened[-1] == "https://octopart.com/search?q=RJ45+8P8C", opened[-1]
+        dlg.fields["prop:Cycle de vie"].setCurrentText("Obsolète"); dlg.fields["prop:Disponibilité"].setText("Plus fabriqué")
+        dlg.save_button.click(); g.pump(20)
+        props = g.lib.definition(uid).properties
+        assert props["Cycle de vie"] == "Obsolète" and props["Disponibilité"] == "Plus fabriqué", props
+        assert props["Vérifié le"] == datetime.date.today().isoformat() and "Remplacement" not in props, props
+        assert lw.current_uid() == uid and "prop:Cycle de vie" in [c.key for c in lt.available_columns(g.lib)]
+        # lecture seule : on cherche, on n'enregistre pas
+        g.lib.read_only = True
+        lw.lookup_buttons["metadata"].click(); g.pump(); dlg = lw.lookup_dialog
+        assert not dlg.save_button.isEnabled() and "Lecture seule" in dlg.state.text()
+        dlg.site_buttons["Mouser"].click(); g.pump(); assert opened[-1].startswith("https://www.mouser.fr/"), opened[-1]
+        dlg.close(); g.lib.read_only = False; lw.close(); g.pump()
+    """)
+
+
 def test_supplier_assembly_unfolds_in_the_tree(tmp_path):
     run(tmp_path, """
         from step_factory import write_nested_step

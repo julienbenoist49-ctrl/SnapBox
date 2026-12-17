@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QTableWidget,
@@ -154,11 +155,11 @@ ANCHOR_GREEN = (0.10, 0.68, 0.25)
 ANCHOR_BLUE = (0.10, 0.42, 0.95)
 RULE_TIPS = {
     "face": "Plaquée sur une face plane, elle y glisse en 2D sans s'en décoller (cartes, voyants, alimentations).",
-    "holes": "Ses trous (ancres « trou » ou « axe » sur l'appui) se centrent sur les trous de la face.\n"
+    "holes": "Ses trous (points d'ancrage « trou » ou « axe » sur l'appui) se centrent sur les trous de la face.\n"
              "Seule cochée : vis, entretoise ou bouton, posé de trou en trou.",
     "edges": "Ses bords affleurent ceux de la face ou s'alignent sur ceux des voisines.\n"
              "Pendant le glissement, Alt donne la priorité aux arêtes (sinon : trou > arête > face).",
-    "rail": "Clipsée sur un rail DIN 35 mm, elle ne glisse que le long du rail\n(ancre « Clip rail DIN » si l'encoche est détectée, sinon le dos du module).",
+    "rail": "Clipsée sur un rail DIN 35 mm, elle ne glisse que le long du rail\n(point « Clip rail DIN » si l'encoche est détectée, sinon le dos du module).",
     "rack": "Centrée dans une baie 19\", par crans de 1U (façade vers −Y, dessus vers +Z).",
 }
 
@@ -277,10 +278,12 @@ class ComponentEditor(QDialog):
         self.bodies_tab = BodiesTab(self)
         self.tabs.addTab(self.bodies_tab, "Sous-pièces")
         self.tabs.addTab(self._color_tab(), "Couleurs")
-        self.tabs.addTab(self._anchor_tab(), "Ancres")
+        self.magnet_tab = self._magnet_tab()
+        self.tabs.addTab(self.magnet_tab, "Aimantation")
         self.tabs.addTab(self._cutout_tab(), "Empreinte")
         self.tabs.addTab(self._keepout_tab(), "Keep-Out")
         self.tabs.setTabToolTip(1, "Réorienter les axes et replacer l'origine X/Y/Z du composant")
+        self.tabs.setTabToolTip(self.tabs.indexOf(self.magnet_tab), "Modes de pose (Aimant auto, G) et points d'ancrage (Aimant 2 clics, M)")
         self._lock_rebase()
         rv.addWidget(self.tabs, 1)
         row = QHBoxLayout()
@@ -358,32 +361,26 @@ class ComponentEditor(QDialog):
         self.f_density = _spin(1.0, 0.01, 30.0, 3, " g/cm³")
         self.f_tags = QLineEdit()
         self.f_tags.setPlaceholderText("mots-clés séparés par des virgules")
-        rules_box = QWidget()  # Aimant auto : règles cumulables, aucune cochée = libre (Gizmo et aimants seulement)
-        rb = QVBoxLayout(rules_box)
-        rb.setContentsMargins(0, 0, 0, 0)
-        rb.setSpacing(2)
-        self.f_rules: dict[str, QCheckBox] = {}
-        for key, label in MOUNT_RULES.items():
-            cb = QCheckBox(label.replace("&", "&&"))  # « arêtes & bords » : pas de raccourci clavier
-            cb.setToolTip(RULE_TIPS[key])
-            rb.addWidget(cb)
-            self.f_rules[key] = cb
-        detect = QPushButton("Détecter les accroches")
-        detect.setIcon(icon("magnet"))
-        detect.setToolTip("Cherche les trous de fixation (Ø 2 à 9 mm), le plan d'appui (vers −Z) et une encoche de clipsage DIN 35 mm.\n"
-                          "Remplace les ancres détectées auparavant, garde les vôtres, et coche les règles qui conviennent.")
-        detect.clicked.connect(lambda: self._detect())
-        rb.addWidget(detect)
-        self.detect_label = QLabel("Aucune case cochée : composant libre (Gizmo et aimants seulement).")
-        self.detect_label.setObjectName("hint")
-        self.detect_label.setWordWrap(True)
-        rb.addWidget(self.detect_label)
         f.addRow("Nom", self.f_name)
         f.addRow("Référence interne", self.f_ref)
         f.addRow("Catégorie", self.f_cat)
         f.addRow("Fabricant / vendeur", self.f_man)
         f.addRow("Fournisseur", self.f_sup)
         f.addRow("URL produit", self.f_url)
+        look = QWidget()  # recherche dans le navigateur, relevé reporté dans les champs (enregistré à la compilation)
+        lh = QHBoxLayout(look)
+        lh.setContentsMargins(0, 0, 0, 0)
+        for mode, text, ic in (("metadata", "Récupérer métadonnées", "search"), ("status", "Vérifier obsolescence", "warning")):
+            b = QPushButton(text)
+            b.setObjectName(f"lookup_{mode}")
+            b.setIcon(icon(ic))
+            b.setToolTip("Cherche la référence dans votre navigateur (Google, Octopart, distributeurs…) et reporte ce que "
+                         "vous notez dans cette fiche ; ni API, ni clé")
+            b.clicked.connect(lambda _c=False, m=mode: self._lookup(m))
+            lh.addWidget(b)
+        lh.addStretch(1)
+        f.addRow("Recherche web", look)
+        self.lookup_dialog = None
         f.addRow("Description", self.f_desc)
         f.addRow("Matériau", self.f_mat)
         f.addRow("Densité", self.f_density)
@@ -392,7 +389,6 @@ class ComponentEditor(QDialog):
                                         lambda _cat: self.library.property_names(self.f_cat.currentText().strip() or None))
         self.f_props.setToolTip("Propriétés personnalisées (ex. tension de bobine, courant de contact) : colonnes de la vue Liste")
         f.addRow("Propriétés", self.f_props)
-        f.addRow("Accroches (G)", rules_box)
         self.bbox_label = QLabel()
         f.addRow("Encombrement", self.bbox_label)
         return w
@@ -554,22 +550,68 @@ class ComponentEditor(QDialog):
         v.addStretch(1)
         return w
 
-    def _anchor_tab(self) -> QWidget:
-        w = QWidget()
-        v = QVBoxLayout(w)
-        v.addWidget(QLabel("Points d'aimantation : origine + normale de plaquage (sortante) + axe directeur."))
+    def _magnet_tab(self) -> QWidget:
+        """Onglet Aimantation : les deux notions qui font aimanter une pièce, réunies sur une page.
+
+        - **Modes de pose** (``mount_rules``) : *comment* la pièce se pose et glisse avec l'Aimant auto (face, trous, arêtes,
+          rail DIN, baie 19") ; aucune case = pose libre.
+        - **Points d'ancrage** (``anchors``) : *où* elle s'accroche, des repères précis (appui, trou avec son Ø, clip DIN, axe)
+          proposés par l'Aimant 2 clics et utilisés par les modes de pose (trou sur trou, encoche sur le rail).
+        """
+        page = QWidget()
+        v = QVBoxLayout(page)
+        intro = QLabel("<b>Modes de pose</b> : comment la pièce se pose et glisse (Aimant auto, G).<br>"
+                       "<b>Points d'ancrage</b> : les repères précis où elle s'accroche (Aimant 2 clics, M) ; "
+                       "les modes de pose s'en servent (trou sur trou, encoche sur le rail DIN).")
+        intro.setWordWrap(True)
+        v.addWidget(intro)
+        detect = QPushButton("Détecter points et modes de pose")
+        detect.setObjectName("detectMounting")
+        detect.setIcon(icon("magnet"))
+        detect.setToolTip("Cherche les trous de fixation (Ø 2 à 9 mm), le plan d'appui (vers −Z) et une encoche de clipsage DIN 35 mm.\n"
+                          "Remplace les points détectés auparavant, garde les vôtres, et coche les modes de pose qui conviennent.\n"
+                          "Le modèle doit être recalé base vers −Z (onglet Recalage).")
+        detect.clicked.connect(lambda: self._detect())
+        v.addWidget(detect)
+        self.detect_label = QLabel("Le modèle doit être recalé base vers −Z avant la détection (onglet Recalage).")
+        self.detect_label.setObjectName("hint")
+        self.detect_label.setWordWrap(True)
+        v.addWidget(self.detect_label)
+        rules = QGroupBox("Modes de pose (Aimant auto, G)")
+        rb = QVBoxLayout(rules)
+        rb.setSpacing(2)
+        self.f_rules: dict[str, QCheckBox] = {}
+        for key, label in MOUNT_RULES.items():
+            cb = QCheckBox(label.replace("&", "&&"))  # « arêtes & bords » : pas de raccourci clavier
+            cb.setToolTip(RULE_TIPS[key])
+            rb.addWidget(cb)
+            self.f_rules[key] = cb
+        free = QLabel("Aucune case cochée : pose libre (Gizmo et aimants seulement).")
+        free.setObjectName("hint")
+        free.setWordWrap(True)
+        rb.addWidget(free)
+        v.addWidget(rules)
+        points = QGroupBox("Points d'ancrage (Aimant 2 clics, M)")
+        pv = QVBoxLayout(points)
+        legend = QLabel("Origine + normale de plaquage (sortante) + axe directeur. Vert : appui et clip rail DIN · "
+                        "bleu : trous et axes (l'Aimant auto les centre sur les trous de la face).")
+        legend.setObjectName("hint")
+        legend.setWordWrap(True)
+        pv.addWidget(legend)
         self.anchor_list = QListWidget()
+        self.anchor_list.setMinimumHeight(96)
+        self.anchor_list.setMaximumHeight(150)  # le formulaire « Point sélectionné » reste visible sans défiler
         self.anchor_list.currentRowChanged.connect(self._load_anchor)
-        v.addWidget(self.anchor_list)
-        row = QHBoxLayout()
-        v.addWidget(QLabel("Vert : appui et clip rail DIN · bleu : trous et axes (l'Aimant auto les centre sur les trous de la face)."))
-        for text, fn in (("Sur la face sélectionnée", self._anchor_from_face), ("Au connecteur cliqué", self._anchor_from_pick),
-                         ("Appui à la base", self._anchor_base), ("Détecter", lambda: self._detect()), ("Supprimer", self._anchor_delete)):
+        pv.addWidget(self.anchor_list)
+        grid = QGridLayout()
+        for i, (text, fn) in enumerate((("Sur la face sélectionnée", self._anchor_from_face),
+                                        ("Au connecteur cliqué", self._anchor_from_pick),
+                                        ("Appui à la base", self._anchor_base), ("Supprimer", self._anchor_delete))):
             b = QPushButton(text)
             b.clicked.connect(fn)
-            row.addWidget(b)
-        v.addLayout(row)
-        g = QGroupBox("Ancre sélectionnée")
+            grid.addWidget(b, i // 2, i % 2)
+        pv.addLayout(grid)
+        g = QGroupBox("Point sélectionné")
         f = QFormLayout(g)
         self.a_name = QLineEdit()
         self.a_kind = QComboBox()
@@ -593,8 +635,15 @@ class ComponentEditor(QDialog):
         apply = QPushButton("Appliquer")
         apply.clicked.connect(self._anchor_apply)
         f.addRow(apply)
-        v.addWidget(g)
-        return w
+        pv.addWidget(g)
+        v.addWidget(points)
+        v.addStretch(1)
+        scroll = QScrollArea()  # page haute : elle défile sur un petit écran au lieu d'écraser la liste des points
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidget(page)
+        return scroll
 
     def _cutout_tab(self) -> QWidget:
         w = QWidget()
@@ -602,7 +651,7 @@ class ComponentEditor(QDialog):
         self.c_enable = QCheckBox("Définir un contour d'empreinte (perçage automatique de la paroi support)")
         self.c_enable.toggled.connect(self._cutout_changed)
         v.addWidget(self.c_enable)
-        plane = QLabel("Plan de découpe = ancre de plaquage (origine, normale = sens de pénétration dans la paroi).")
+        plane = QLabel("Plan de découpe = point d'ancrage de plaquage (origine, normale = sens de pénétration dans la paroi).")
         plane.setWordWrap(True)
         v.addWidget(plane)
         self.c_table = QTableWidget(0, 6)
@@ -726,6 +775,32 @@ class ComponentEditor(QDialog):
         d.cutout = self._cutout_from_table() if self.c_enable.isChecked() else None
         d.keepout = self._keepout_from_fields() if self.k_enable.isChecked() else None
         return d
+
+    def _lookup(self, mode: str) -> None:
+        """Fenêtre de recherche web sur l'état actuel des champs ; le relevé revient dans les champs (voir _apply_lookup)."""
+        from .part_lookup_dialog import PartLookupDialog
+
+        snap = self.d.copy()
+        snap.name = self.f_name.text().strip() or snap.name
+        snap.reference = self.f_ref.text().strip()
+        snap.manufacturer = self.f_man.text().strip()
+        snap.url = self.f_url.text().strip()
+        snap.description = self.f_desc.toPlainText().strip()
+        snap.properties = self.f_props.properties()
+        if self.lookup_dialog is not None:
+            self.lookup_dialog.close()
+            self.lookup_dialog.deleteLater()
+        custom = self.ctl.settings.lookup.custom_search if self.ctl is not None else ""
+        dlg = PartLookupDialog(snap, custom, mode, save_text="Reporter dans la fiche", parent=self)
+        dlg.saved.connect(self._apply_lookup)
+        self.lookup_dialog = dlg
+        dlg.open()
+
+    def _apply_lookup(self, new: ComponentDefinition) -> None:
+        self.f_man.setText(new.manufacturer)
+        self.f_url.setText(new.url)
+        self.f_desc.setPlainText(new.description)
+        self.f_props.set_properties(new.properties, self.f_cat.currentText().strip())
 
     def _on_material(self, _i) -> None:
         name = self.f_mat.currentData()
@@ -1035,14 +1110,14 @@ class ComponentEditor(QDialog):
         info = self._selected_planar()
         if info is None:
             return
-        self.d.anchors.append(Anchor(f"Ancre {len(self.d.anchors) + 1}", info.center, info.normal,
+        self.d.anchors.append(Anchor(f"Point {len(self.d.anchors) + 1}", info.center, info.normal,
                                      info.xdir or tf.any_perpendicular(info.normal), "mount"))
         self._refresh_anchors()
         self._refresh_overlays()
 
     def _anchor_from_pick(self) -> None:
         if self.last_pick is None:
-            QMessageBox.information(self, "Ancres", "Cliquez d'abord près d'un perçage, d'une arête ou d'un sommet.")
+            QMessageBox.information(self, "Points d'ancrage", "Cliquez d'abord près d'un perçage, d'une arête ou d'un sommet.")
             return
         face, point = self.last_pick
         c = nearest(face_connectors(self.topo, face), point)
@@ -1062,20 +1137,20 @@ class ComponentEditor(QDialog):
         self._refresh_overlays()
 
     def _detect(self) -> None:
-        """Accroches proposées par :mod:`src.core.mount_detect` : remplace les ancres détectées, garde celles de l'utilisateur."""
+        """Points d'ancrage et modes de pose proposés par :mod:`src.core.mount_detect` : remplace les points détectés,
+        garde ceux de l'utilisateur."""
         from ..core.mount_detect import detect, is_detected
 
         try:
             det = detect(self.shape, self.topo)
         except Exception as exc:
-            crashlog.log_exception("Détection des accroches", exc)
+            crashlog.log_exception("Détection des points et modes de pose", exc)
             self.detect_label.setText("Détection impossible sur ce modèle (détail dans crash.log).")
             return
         self.d.anchors = [a for a in self.d.anchors if not is_detected(a)] + det.anchors
         for key, cb in self.f_rules.items():
             cb.setChecked(key in det.rules)
-        self.detect_label.setText(f"Détecté : {det.summary}. Vert : appui et clip DIN, bleu : trous (onglet Ancres pour les "
-                                  "ajuster ou les supprimer).")
+        self.detect_label.setText(f"Détecté : {det.summary}. Ajustez ou supprimez les points ci-dessous.")
         self._refresh_anchors()
         self._refresh_overlays()
 

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "SnapBox"
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.7.1"
 
 #: délai maximal (s) pour tester l'accès à un partage réseau avant de basculer en repli.
 NETWORK_TIMEOUT_S = 3.0
