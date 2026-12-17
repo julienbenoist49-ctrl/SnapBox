@@ -4,6 +4,9 @@ La barre ne contient aucune logique : elle émet des signaux que le Viewport tra
 """
 from __future__ import annotations
 
+import html
+import re
+
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
@@ -20,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.workshop import SHAPES
+from .gizmo import AXIS_COLORS
 from .icons import icon
 from .numeric import NumberSpin
 
@@ -35,6 +39,21 @@ TITLES = {
 
 SHAPE_ICONS = {"hole": "shape_hole", "rect": "shape_rect", "slot": "shape_slot", "polygon": "shape_polygon", "notch": "shape_notch",
                "profile": "shape_profile"}
+
+#: couleurs des axes du Gizmo et des projections de mesure (rouge X, vert Y, bleu Z)
+AXIS_HEX = {name: "#%02x%02x%02x" % tuple(round(255 * c) for c in AXIS_COLORS[k]) for k, name in enumerate(("ΔX", "ΔY", "ΔZ"))}
+_DELTA = re.compile(r"(Δ[XYZ] = -?[\d.]+)")
+
+
+def _axis_colored(text: str) -> str:
+    """Bandeau de mesure en texte riche : chaque ΔX / ΔY / ΔZ dans la couleur de son axe."""
+    out = []
+    for piece in _DELTA.split(text):
+        if _DELTA.fullmatch(piece):
+            out.append(f"<span style='color:{AXIS_HEX[piece[:2]]}'>{html.escape(piece)}</span>")
+        else:
+            out.append(html.escape(piece))
+    return "".join(out).replace("   ", "&nbsp;&nbsp;&nbsp;")
 
 
 def _button(text: str, ic: str, tip: str, slot=None, checkable: bool = False) -> QToolButton:
@@ -269,9 +288,11 @@ class ToolHud(QFrame):
         return w
 
     def set_measure(self, banner: str, copied: str) -> None:
-        """Valeurs de la dernière mesure (vides : consigne) et texte que « Copier les mesures » met au presse-papiers."""
+        """Valeurs de la dernière mesure (vides : consigne) et texte que « Copier les mesures » met au presse-papiers.
+        ΔX, ΔY et ΔZ prennent la couleur de leur axe, comme leurs lignes de projection dans la vue."""
         self._measure_clip = copied
-        self.measure_values.setText(banner or "d · ΔX · ΔY · ΔZ : mesurez une arête ou deux entités")
+        self.measure_plain = banner or "d · ΔX · ΔY · ΔZ : mesurez une arête ou deux entités"
+        self.measure_values.setText(_axis_colored(self.measure_plain))
         self._copied.stop()
         self.measure_copy.setText("Copier les mesures")
         self.measure_copy.setEnabled(bool(copied))

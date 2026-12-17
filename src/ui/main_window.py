@@ -52,13 +52,13 @@ TOOLBARS: tuple[tuple[str, str, tuple], ...] = (
     ("library", "Bibliothèque && Générateurs", ("library", "fastener", "plate", "din")),
     ("assembly", "Assemblage && Aimantation", ("exit_tool", "move", "snap_slide", "lock", "mate", "dims", None, "duplicate", "pattern", "group",
                                               "ungroup", None, "detach", "explode")),
-    ("align", "Alignement Direct", ("align_hole", "align_edge", "center_x", "center_y", "distribute", "mirror")),
+    ("align", "Alignement Direct", ("align_hole", "align_edge", "center_x", "center_y", "center_z", "distribute", "mirror")),
     ("machining", "Usinage && Mesure", ("drill", "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions")),
-    ("display", "Affichage, Coupe && Exports", ("mode_shaded_edges", "mode_wireframe", "mode_xray", "section", "fit", "color", None,
+    ("display", "Affichage, Coupe && Exports", ("mode_shaded_edges", "mode_wireframe", "mode_xray", "section", "fit", None,
                                                "export", "export2d")),
 )
 TOOLBAR_BREAK = "align"  # disposition d'origine sur deux rangées : celle-ci commence la seconde
-LAYOUT_VERSION = 3  # une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
+LAYOUT_VERSION = 4  # une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
 
 
 def _safe_slot(context: str, slot):
@@ -173,10 +173,11 @@ class MainWindow(QMainWindow):
           "Aligner Trou-Trou : axes de deux trous ou cylindres confondus, en 2 clics", checkable=True, short="Trou-Trou")
         A("align_edge", "Bord sur bord (affleurement)", "coplanar", lambda on: self.viewport.set_tool("align_edge" if on else "select"), "Shift+B",
           "Aligner Bord-Bord : deux bords ou deux faces au même niveau, en 2 clics", checkable=True, short="Bord-Bord")
-        A("center_x", "Centrer en X", "center_x", lambda: self.center_selection("x"), None,
-          "Centrer X : la pièce au milieu de sa paroi (gauche/droite), ou les pièces sélectionnées sur la première", short="Centrer X")
-        A("center_y", "Centrer en Y", "center_y", lambda: self.center_selection("y"), None,
-          "Centrer Y : la pièce au milieu de sa paroi (haut/bas), ou les pièces sélectionnées sur la première", short="Centrer Y")
+        for k in "xyz":
+            A(f"center_{k}", f"Centrer en {k.upper()}", f"center_{k}", lambda _c=False, a=k: self.center_selection(a), None,
+              f"Centrer {k.upper()} : la pièce (même dans un sous-assemblage) au milieu de sa paroi selon {k.upper()}, ou de la paroi "
+              "de référence choisie dans l'inspecteur (Centrage ▸ Autre paroi…) ; plusieurs pièces : centres alignés sur la première",
+              short=f"Centrer {k.upper()}")
         A("distribute", "Répartir", "distribute", self.distribute_selection, None,
           "Répartir : écarts égaux entre les pièces sélectionnées (3 au minimum), dans leur direction d'étalement")
         A("dims", "Cotes", "ruler", c.set_live_dims, "C",
@@ -224,7 +225,6 @@ class MainWindow(QMainWindow):
         A("settings", "Paramètres", "settings", self.show_settings, "Ctrl+,", "Paramètres généraux")
         A("delete", "Supprimer", "delete", c.delete_selection, "Del")
         A("fit", "Centrer la vue", "fit", self.viewport.fit, None, "Cadrer la scène (F)", short="Cadrer")
-        A("color", "Couleur…", "colors", self.pick_color, None, "Couleur de la sélection (matières MatLib : menu Édition)")
         A("select_all", "Tout sélectionner", None, lambda: c.select(list(c.document.assembly.roots)), "Ctrl+A")
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusionPolicy(QActionGroup.ExclusionPolicy.ExclusiveOptional)
@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
         f.addAction("Quitter", self.close)
         e = mb.addMenu("&Édition")
         for k in ("undo", "redo", "delete", "select_all", None, "duplicate", "duplicate_offset", "pattern", "mirror", None, "group", "ungroup",
-                  "detach", None, "color"):
+                  "detach"):
             e.addSeparator() if k is None else e.addAction(self.actions[k])
         mats = e.addMenu(icon("palette"), "Matière (MatLib)")
         for m in all_materials():
@@ -394,6 +394,7 @@ class MainWindow(QMainWindow):
         self.tree.opContextMenuRequested.connect(self.op_menu)
         self.tree.bodyContextMenuRequested.connect(self.body_menu)
         self.inspector.editMasterRequested.connect(self.edit_master)
+        self.inspector.pickCenterFaceRequested.connect(self.viewport.start_face_pick)
         self.inspector.exportPartRequested.connect(lambda ids: self.export("step", ids))
         self.inspector.editOpRequested.connect(self.edit_op)
 
@@ -696,8 +697,7 @@ class MainWindow(QMainWindow):
     def edit_dims(self) -> None:
         sel = self.ctl.selection
         if len(sel) == 1 and sel[0] in self.ctl.document.assembly.nodes:
-            rel = self.ctl.document.assembly.node(sel[0]).constraint
-            if isinstance(rel, SupportRelation) and self.viewport.dim_items:
+            if self.viewport.dim_items:  # pièce posée, ou élément d'un sous-assemblage posé
                 self.viewport._open_dim_editor(self.viewport.dim_items[0])
                 self.ctl.status("Saisissez la cote puis Entrée — clic droit sur une cote : bord de référence / centre / bord extérieur", 8000)
                 return
@@ -712,15 +712,9 @@ class MainWindow(QMainWindow):
         return bool(self.ctl.run(command(ids)))
 
     def center_selection(self, axis: str) -> None:
-        """Un clic : une pièce seule se centre sur sa paroi, plusieurs pièces alignent leur centre sur la première."""
-        asm = self.ctl.document.assembly
-        ids = [i for i in self.ctl.selection if i in asm.nodes]
-        if len(ids) == 1 and isinstance(asm.node(ids[0]).constraint, SupportRelation):
-            self.ctl.run(C.CenterOnSupport(ids[0], "u" if axis == "x" else "v"))
-        elif len(ids) == 1:
-            self.ctl.status("Centrer : posez d'abord la pièce sur une paroi (Aimant), ou sélectionnez plusieurs pièces (Maj+clic)", 6000)
-        else:
-            self._on_selection_of(2, lambda sel: C.Align(sel, axis, "center"))
+        """Un clic : une pièce (même dans un sous-assemblage) se centre selon cet axe sur sa paroi ou sur la paroi de
+        référence choisie ; plusieurs pièces alignent leur centre sur la première."""
+        self.ctl.center_axis(axis.upper())
 
     def distribute_selection(self) -> None:
         """Répartit dans la direction où les pièces sont le plus étalées : aucun choix d'axe à faire."""
@@ -814,15 +808,6 @@ class MainWindow(QMainWindow):
         solid = sum(1 for c in cols if c.kind == "solid")
         self.ctl.status(f"Contrôle des collisions : {solid} collision(s), {sum(1 for c in cols if c.kind == 'keepout')} intrusion(s) Keep-Out", 8000)
 
-    def pick_color(self) -> None:
-        if not self.ctl.selection:
-            return
-        from PySide6.QtWidgets import QColorDialog
-
-        c = QColorDialog.getColor(parent=self, title="Couleur", options=QColorDialog.ShowAlphaChannel)
-        if c.isValid():
-            self.ctl.run(C.SetColor(list(self.ctl.selection), (c.redF(), c.greenF(), c.blueF(), c.alphaF())))
-
     def export(self, preset: str | None = None, ids: list[str] | None = None, keep: dict | None = None) -> None:
         """``ids`` : pièces ou groupes ; ``keep`` : pièces et sous-pièces (voir ``core.exporters.subset``)."""
         if preset in FORMATS_2D:
@@ -900,7 +885,6 @@ class MainWindow(QMainWindow):
         menu.addAction("Isoler", lambda: self._isolate(sel))
         menu.addAction("Tout afficher", lambda: c.run(C.SetVisible(list(asm.nodes), True)))
         menu.addSeparator()
-        menu.addAction(self.actions["color"])
         self._add_block_actions(menu, sel)
         if len(sel) == 1 and isinstance(asm.nodes[sel[0]], Part) and asm.nodes[sel[0]].source.kind == "library":
             menu.addAction(icon("library"), "Éditer le modèle maître…", lambda: self.edit_master(asm.part(sel[0]).source.component_uuid))
@@ -975,8 +959,8 @@ class MainWindow(QMainWindow):
         """Menu flottant sous le curseur (S / Espace)."""
         menu = QMenu(self)
         menu.setStyleSheet("QMenu { font-size: 11pt; } QMenu::item { padding: 6px 24px 6px 12px; }")
-        for k in ("move", "lock", "rot_minus", "rot_plus", "mate", "align_hole", "align_edge", "center_x", "center_y", "redim", "duplicate",
-                  "detach", "footprint", "drill", "measure"):
+        for k in ("move", "lock", "rot_minus", "rot_plus", "mate", "align_hole", "align_edge", "center_x", "center_y", "center_z", "redim",
+                  "duplicate", "detach", "footprint", "drill", "measure"):
             menu.addAction(self.actions[k])
         menu.addMenu(self.align_menu)
         menu.addSeparator()

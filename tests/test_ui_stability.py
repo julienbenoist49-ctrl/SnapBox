@@ -92,20 +92,31 @@ def test_caliper_points_edges_and_faces(tmp_path):
         assert any("ΔX = 120.000" in s for s in lines[-1]), lines[-1]
         assert not win.measure_dialog.isVisible(), "plus de fenêtre au milieu de la vue : tout est dans le bandeau"
         hud = v.hud; assert hud.isVisible() and hud.pages["measure"].isVisible() and hud.title.text() == "Pied à coulisse"
-        assert hud.measure_values.text().startswith("d = 144.22   ΔX = 120.00   ΔY = 80.00   ΔZ = 0.00"), hud.measure_values.text()
-        assert text.splitlines()[1].strip() == "ΔX 120.00   ΔY 80.00   ΔZ 0.00", text
+        assert hud.measure_plain.startswith("d = 144.22   ΔX = 120.00   ΔY = 80.00   ΔZ = 0.00"), hud.measure_plain
+        from src.ui.gizmo import AXIS_COLORS
+        from src.ui.tool_hud import AXIS_HEX
+        shown = hud.measure_values.text()
+        assert f"color:{AXIS_HEX['ΔX']}'>ΔX = 120.00" in shown and f"color:{AXIS_HEX['ΔY']}'>ΔY = 80.00" in shown, shown
+        assert len(text.strip().splitlines()) == 1, "ΔX / ΔY / ΔZ ne sont plus sous d : ils sont sur leurs projections"
         assert v.measure_axes[0].GetVisibility() and v.measure_axes[1].GetVisibility() and not v.measure_axes[2].GetVisibility()
+        for k, want in ((0, "ΔX 120.00"), (1, "ΔY 80.00")):
+            t = v.measure_deltas[k]
+            assert t.GetVisibility() and t.GetInput().strip() == want, t.GetInput()
+            assert tuple(round(c, 3) for c in t.GetTextProperty().GetColor()) == tuple(round(c, 3) for c in AXIS_COLORS[k]), "couleur du trait"
+            assert tuple(round(c, 3) for c in v.measure_axes[k].GetProperty().GetColor()) == tuple(round(c, 3) for c in AXIS_COLORS[k])
+        assert not v.measure_deltas[2].GetVisibility(), "ΔZ nul : ni projection ni étiquette"
         assert hud.measure_copy.isEnabled() and hud.measure_copy.text() == "Copier les mesures"
         hud.measure_copy.click(); g.pump()
         assert QApplication.clipboard().text().splitlines()[0] == "d = 144.222 mm" and hud.measure_copy.text() == "Copié !"
         g.pump(1700); assert hud.measure_copy.text() == "Copier les mesures"
         g.click(g.at((b[0] + 30, b[1] + 0.15, b[5]))); g.pump()
         assert v.measure_first.kind == "edge" and v.measure_text.GetInput().strip() == "L = 120.00 mm", v.measure_text.GetInput()
-        assert hud.measure_values.text().startswith("L = 120.00") and not any(a.GetVisibility() for a in v.measure_axes)
+        assert hud.measure_plain.startswith("L = 120.00") and not any(a.GetVisibility() for a in v.measure_axes)
+        assert not any(t.GetVisibility() for t in v.measure_deltas), "arête parallèle à X : une seule grandeur"
         ctl.select([a]); ctl.delete_selection(); g.pump(); cb = g.bounds(c)
         g.click(g.at(((cb[0] + cb[3]) / 2, (cb[1] + cb[4]) / 2, cb[5]))); g.pump(); g.hover(QPoint(300, 300))
         g.click(g.at(((cb[0] + cb[3]) / 2, (cb[1] + cb[4]) / 2, cb[5]))); g.pump()
-        v.exit_tool(); assert not v.measure_text.GetVisibility() and not any(a.GetVisibility() for a in v.measure_axes)
+        v.exit_tool(); assert not v.measure_text.GetVisibility() and not any(a.GetVisibility() for a in v.measure_axes + v.measure_deltas)
     """)
 
 
@@ -575,6 +586,140 @@ def test_selected_machining_keeps_live_dimensions(tmp_path):
         ctl.run(C.MateNodes(rid, (anchor.origin, anchor.normal, anchor.xdir), a, (top.center, top.normal, top.xdir), support=(top.center, top.normal, top.xdir, top.uv_bounds)))
         ctl.select([rid]); v.view("top"); v.fit(); g.pump(); item = next(i for i in v.dim_items if i.get("axis") == "u")
         g.click(center(item["actor"])); typed("31"); assert abs(part(rid).constraint.du - 31) < 1e-6, part(rid).constraint
+    """)
+
+
+def test_subassembly_element_dims_and_centering_on_another_wall(tmp_path):
+    """Un élément d'un sous-assemblage posé a ses cotes aux bords (vue et inspecteur), modifiables au clic ; Centrer X / Y / Z
+    sur sa paroi ou sur une autre paroi choisie d'un clic ; plus de sélecteur de couleur dans la fenêtre principale."""
+    run(tmp_path, """
+        from PySide6.QtWidgets import QLabel, QPushButton, QToolBar, QWidget
+        from src.core import geometry as geo
+        a = g.plate(160, 100, 3, (0, 0, 0)); other = g.plate(60, 40, 3, (150, 0, 0)); v.view("top"); v.fit()
+        part = g.doc.assembly.part
+        top = max((f for f in g.doc.provider.topology(part(a)).face_infos() if f.kind == "plane"), key=lambda f: (round(f.normal[2], 6), f.area))
+        ids = []
+        for k in range(2):
+            rid = ctl.insert_library(next(e.uuid for e in g.lib.search("RJ45")))
+            anchor = next(i for i in g.doc.provider.info(part(rid)).anchors if i.kind == "mount")
+            ctl.run(C.MateNodes(rid, (anchor.origin, anchor.normal, anchor.xdir), a, (top.center, top.normal, top.xdir), support=(top.center, top.normal, top.xdir, top.uv_bounds)))
+            ctl.run(C.SetRelation(rid, {"du": 30 + 60 * k, "dv": 50}))
+            ids.append(rid)
+        ctl.select(ids); ctl.group(); grp = ctl.selection[0]; ctl.select([]); v.fit(); g.pump()
+        rj, rj2 = ids; mid = lambda n: geo.bounds_center(g.bounds(n))
+        b = g.bounds(rj)
+        p = next(q for q in (g.at((b[0] + fx * (b[3] - b[0]), b[1] + fy * (b[4] - b[1]), b[5])) for fx in (0.5, 0.2, 0.8) for fy in (0.5, 0.2, 0.8))
+                 if (v.pick(QPointF(q)) or {}).get("part_id") == rj)  # l'ouverture du jack laisse voir la platine
+        g.click(p); assert ctl.selection == [grp], ctl.selection
+        g.click(p); assert ctl.selection == [rj], "deuxième clic : l'élément du sous-assemblage"
+        assert g.doc.assembly.node(rj).constraint is None, "la pose est portée par le groupe"
+        assert len(v.dim_items) == 2 and all(i["virtual"] for i in v.dim_items), v.dim_items
+        item = next(i for i in v.dim_items if i["axis"] == "u")
+        assert abs(item["value"] - (mid(rj)[0] + 80)) < 1e-6, item["value"]
+        def center(actor):
+            (x, y), r = actor.GetPosition(), v._ratio()
+            return QPoint(int(x / r), int(v.vtk.height() - 1 - y / r))
+        g.click(center(item["actor"])); assert v.dim_edit.isVisible()
+        v.dim_edit.setText("40"); QApplication.sendEvent(v.dim_edit, QKeyEvent(QEvent.KeyPress, Qt.Key_Return, Qt.NoModifier)); g.pump()
+        assert abs(mid(rj)[0] - (-40)) < 1e-6, mid(rj)
+        assert abs(next(i for i in v.dim_items if i["axis"] == "u")["value"] - 40) < 1e-6, "la cote suit"
+        # menu de la cote (clic droit) : bord de référence gardé sur l'élément
+        menu = v.build_dim_menu(next(i for i in v.dim_items if i["axis"] == "u"))
+        next(x for x in menu.actions() if x.text() == "Bord droit").trigger(); g.pump()
+        assert g.doc.assembly.node(rj).dim_refs == {"ref_u": "max"} and abs(mid(rj)[0] - (-40)) < 1e-6
+        assert abs(next(i for i in v.dim_items if i["axis"] == "u")["value"] - 120) < 1e-6
+        # inspecteur : mêmes cotes, bloc Centrage sur la paroi du groupe
+        insp = win.inspector; g.pump(50)
+        def shown(kind, name):  # page affichée de l'inspecteur (les pages précédentes peuvent rester en mémoire)
+            found = [w for w in insp.findChildren(kind, name) if w.isVisible()]
+            assert found, name
+            return found[0]
+        box = shown(QWidget, "centeringBox")
+        cx = next(w for w in box.findChildren(QPushButton) if w.objectName() == "center_u"); assert cx.text() == "Centrer X", cx.text()
+        cx.click(); g.pump(50); assert abs(mid(rj)[0]) < 1e-6, "centré en X sur la paroi support du groupe"
+        win.actions["center_y"].trigger(); g.pump(50); assert abs(mid(rj)[1]) < 1e-6, "Centrer Y de la barre, sur un élément de groupe"
+        win.actions["center_z"].trigger(); g.pump(); assert "perpendiculaire" in win.statusBar().currentMessage(), win.statusBar().currentMessage()
+        # autre paroi : un clic sur la face de la petite platine
+        shown(QPushButton, "pickCenterFace").click(); g.pump()
+        assert v._face_pick and v.hud.title.text() == "Paroi de référence"
+        g.key(Qt.Key_Escape); assert not v._face_pick and ctl.center_face is None, "Échap annule le choix"
+        shown(QPushButton, "pickCenterFace").click(); g.pump()
+        ob = g.bounds(other); g.click(g.at((ob[3] - 6, ob[4] - 6, ob[5])))
+        assert not v._face_pick and ctl.center_face is not None and ctl.center_face[0] == other, ctl.center_face
+        assert ctl.selection == [rj], "le clic de choix ne change pas la sélection"
+        g.pump(50); assert "face choisie" in shown(QWidget, "centeringBox").findChildren(QLabel)[0].text()
+        win.actions["center_x"].trigger(); g.pump()
+        assert abs(mid(rj)[0] - (ob[0] + ob[3]) / 2) < 1e-6 and abs(mid(rj)[2] - (b[2] + b[5]) / 2) < 1e-6, "sur l'autre paroi, sans quitter la sienne"
+        ctl.undo(); g.pump(); assert abs(mid(rj)[0]) < 1e-6
+        g.pump(50); shown(QPushButton, "supportCenterFace").click(); g.pump(); assert ctl.center_face is None
+        # le groupe entier garde ses cotes et son centrage habituels
+        ctl.select([grp]); g.pump(); assert len(v.dim_items) == 2 and not any(i["virtual"] for i in v.dim_items)
+        # point 5 : plus de sélecteur de couleur dans la fenêtre principale (il reste dans la bibliothèque)
+        assert "color" not in win.actions
+        assert not any("Couleur" in a.text() for bar in win.findChildren(QToolBar) for a in bar.actions())
+        ctl.select([rj2]); g.pump(50)
+        texts = [w.text() for w in insp.findChildren(QPushButton) if w.isVisible()]
+        assert "Personnaliser les couleurs" not in texts and "Couleur…" not in texts and "Revenir au modèle maître" in texts, texts
+    """)
+
+
+def test_library_list_view_columns_filters_and_custom_properties(tmp_path):
+    """Bibliothèque : bascule Vignettes / Liste mémorisée, propriété personnalisée ajoutée dans le panneau (enregistrée
+    aussitôt), devenue colonne, filtrée par comparaison, triée ; double-clic sur une ligne = insertion."""
+    run(tmp_path, """
+        from PySide6.QtWidgets import QLabel
+        from src.core.settings import load_settings
+        from src.ui.component_editor import ComponentEditor
+        win.actions["library"].trigger(); g.pump(); lw = win.library_window
+        assert lw.isVisible() and not lw.list_mode and not lw.columns_button.isVisible()
+        n = len(g.lib)
+        lw.mode_buttons["list"].click(); g.pump()
+        assert lw.list_mode and lw.columns_button.isVisible() and lw.proxy.rowCount() == n
+        assert load_settings().library_view.mode == "list", "mode mémorisé dans settings.json"
+        titles = [lw.model.horizontalHeaderItem(i).text() for i in range(lw.model.columnCount())]
+        assert titles == ["Nom", "Référence", "Catégorie", "Fabricant", "Fournisseur", "Dimensions (mm)"], titles
+        uid = next(e.uuid for e in g.lib.search("RJ45")); lw._select_uid(uid); g.pump()
+        assert lw.current_uid() == uid and lw.props_box.isEnabled()
+        # propriété personnalisée : nom, puis valeur ; enregistrée aussitôt (miniature gardée)
+        thumb = g.lib.thumbnail(uid)
+        lw.props.add_row(); t = lw.props.table; r = t.rowCount() - 1
+        t.item(r, 0).setText("Tension"); g.pump(); t.item(r, 1).setText("24 V"); g.pump(20)
+        assert g.lib.definition(uid).properties == {"Tension": "24 V"}, g.lib.definition(uid).properties
+        assert g.lib.thumbnail(uid) == thumb and lw.current_uid() == uid
+        # elle devient une colonne : menu Colonnes
+        menu = lw.columns_menu(); act = next(a for a in menu.actions() if a.text() == "Tension")
+        assert not act.isChecked(); act.setChecked(True); g.pump(20)
+        titles = [lw.model.horizontalHeaderItem(i).text() for i in range(lw.model.columnCount())]
+        assert titles[-1] == "Tension" and "prop:Tension" in load_settings().library_view.columns, titles
+        # filtre par colonne : comparaison numérique, puis texte
+        ed = lw.filter_bar.editors["prop:Tension"]
+        lw.table.scrollTo(lw.proxy.index(0, len(titles) - 1)); g.pump()
+        assert ed.isVisible(), "le filtre suit sa colonne quand la liste défile"
+        h = lw.table.horizontalHeader(); col = len(titles) - 1
+        assert abs(ed.x() - (h.sectionViewportPosition(col) + lw.table.frameWidth())) <= 1, (ed.x(), h.sectionViewportPosition(col))
+        ed.setText(">20"); g.pump(); assert lw.proxy.rowCount() == 1 and lw.current_uid() == uid
+        ed.setText(">30"); g.pump(); assert lw.proxy.rowCount() == 0 and lw.footer.text().startswith("0 affiché"), lw.footer.text()
+        ed.clear(); lw.filter_bar.editors["name"].setText("rj"); g.pump(); assert lw.proxy.rowCount() == 1
+        lw.filter_bar.clear(); g.pump(); assert lw.proxy.rowCount() == n
+        # tri : dimensions décroissantes, la plus grosse pièce d'abord
+        dims = titles.index("Dimensions (mm)"); lw.table.sortByColumn(dims, Qt.DescendingOrder); g.pump()
+        biggest = max(g.lib.entries(), key=lambda e: (e.definition.bbox[3] - e.definition.bbox[0]) * (e.definition.bbox[4] - e.definition.bbox[1]) * (e.definition.bbox[5] - e.definition.bbox[2]))
+        assert lw.proxy.index(0, 0).data(Qt.UserRole + 1) == biggest.uuid
+        # recherche globale : lit aussi les propriétés
+        lw.search.setText("24 v"); g.pump(); assert lw.proxy.rowCount() == 1; lw.search.clear(); g.pump()
+        # vignettes : la sélection suit
+        lw._select_uid(uid); lw.mode_buttons["grid"].click(); g.pump(); assert not lw.list_mode and lw.current_uid() == uid
+        lw.mode_buttons["list"].click(); g.pump(); assert lw.current_uid() == uid
+        # double-clic sur une ligne : insertion dans l'assemblage, l'inspecteur montre la propriété
+        before = len(list(g.doc.assembly.parts()))
+        idx = next(lw.proxy.index(r, 1) for r in range(lw.proxy.rowCount()) if lw.proxy.index(r, 0).data(Qt.UserRole + 1) == uid)
+        lw.table.doubleClicked.emit(idx); g.pump(50)
+        assert len(list(g.doc.assembly.parts())) == before + 1
+        assert any(w.text() == "24 V" and w.isVisible() for w in win.inspector.findChildren(QLabel)), "propriété dans l'inspecteur"
+        # l'éditeur de composant reprend et enregistre les propriétés
+        ed = ComponentEditor(g.lib, g.lib.shape(uid), g.lib.definition(uid), False, ctl, lw)
+        assert ed.f_props.properties() == {"Tension": "24 V"} and ed._collect().properties == {"Tension": "24 V"}
+        ed.close(); ed.deleteLater(); lw.close(); g.pump()
     """)
 
 

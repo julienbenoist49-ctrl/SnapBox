@@ -56,6 +56,15 @@ class FabricationSettings:
 
 
 @dataclass
+class LibraryViewSettings:
+    """Fenêtre Bibliothèque : vignettes ou liste, colonnes affichées (dans l'ordre) et leurs largeurs."""
+
+    mode: str = "grid"  # "grid" (vignettes) | "list" (tableau)
+    columns: list[str] = field(default_factory=lambda: ["name", "reference", "category", "manufacturer", "supplier", "dimensions"])
+    widths: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
 class Settings:
     schema_version: int = SCHEMA_VERSION
     library_path: str = "./lib"
@@ -66,6 +75,7 @@ class Settings:
     assembly: AssemblySettings = field(default_factory=AssemblySettings)
     display: DisplaySettings = field(default_factory=DisplaySettings)
     fabrication: FabricationSettings = field(default_factory=FabricationSettings)
+    library_view: LibraryViewSettings = field(default_factory=LibraryViewSettings)
     recent_projects: list[str] = field(default_factory=list)
     window_state: dict[str, Any] = field(default_factory=dict)
 

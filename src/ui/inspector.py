@@ -2,10 +2,9 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
-    QColorDialog,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -31,12 +30,13 @@ from ..core import bodies as bd
 from ..core import commands as C
 from ..core import crashlog
 from ..core import geometry as geo
+from ..core import placement
 from ..core import transform as tf
 from ..core.analysis import format_mass
 from ..core.assembly import Group, Part
 from ..core.constraints import MateRelation, SupportRelation
 from ..core.fasteners import SIZES, din_rail_types, fastener_types, lengths_for, type_family
-from ..core.materials import all_materials, rgba_to_hex
+from ..core.materials import all_materials
 from .icons import icon
 from .numeric import NumberSpin
 
@@ -106,6 +106,7 @@ def _label(text: str, obj: str | None = None) -> QLabel:
 
 class Inspector(QWidget):
     editMasterRequested = Signal(str)
+    pickCenterFaceRequested = Signal()  # « Autre paroi… » : la vue attend un clic sur une face plane
     exportPartRequested = Signal(list)
     editOpRequested = Signal(str, str)
     alignRequested = Signal(str, str)
@@ -140,6 +141,7 @@ class Inspector(QWidget):
         self.ctl.opSelected.connect(self._on_op)
         self.ctl.bodySelected.connect(self._on_body)
         self.ctl.libraryChanged.connect(lambda _c: self.schedule_refresh())
+        self.ctl.centerFaceChanged.connect(self.schedule_refresh)
         self.refresh()
 
     # ---------------------------------------------------------------- aiguillage
@@ -316,10 +318,12 @@ class Inspector(QWidget):
             f.addRow("Norme", QLabel(info.standard))
         if part.source.kind == "library" and not info.missing:
             f.addRow("Révision maître", QLabel(f"r{info.revision}"))
+        for name, value in info.properties.items():  # propriétés personnalisées du modèle maître (bibliothèque)
+            f.addRow(name, _label(value or "—"))
         v.addWidget(g)
 
-        # matière et couleurs
-        g = QGroupBox("Matière && couleur")
+        # matière (les couleurs se règlent dans la bibliothèque, sur le modèle maître)
+        g = QGroupBox("Matière")
         f = QFormLayout(g)
         mat = QComboBox()
         mat.addItem("(matière du modèle)", "")
@@ -329,18 +333,11 @@ class Inspector(QWidget):
         mat.setCurrentIndex(max(0, idx))
         mat.currentIndexChanged.connect(lambda _i: self.ctl.run(C.SetMaterial([part.id], mat.currentData())))
         f.addRow("Matière", mat)
-        row = QHBoxLayout()
-        col = QPushButton()
-        hexcol = rgba_to_hex(info.body_color)
-        col.setStyleSheet(f"background:{hexcol};min-width:60px;")
-        col.setToolTip("Personnaliser la couleur de l'instance")
-        col.clicked.connect(lambda: self._pick_color([part.id], info.body_color))
-        row.addWidget(col)
-        reset = QPushButton("Réinitialiser")
-        reset.setToolTip("Revenir aux couleurs, matière et métadonnées du modèle maître")
+        reset = QPushButton("Revenir au modèle maître")
+        reset.setToolTip("Revenir à la matière, aux couleurs et aux métadonnées du modèle maître "
+                         "(les couleurs se modifient dans la bibliothèque, sur le modèle maître)")
         reset.clicked.connect(lambda: self.ctl.run(C.ResetOverrides([part.id])))
-        row.addWidget(reset)
-        f.addRow("Couleur", row)
+        f.addRow("", reset)
         v.addWidget(g)
 
         if part.source.kind == "generated":
@@ -351,11 +348,6 @@ class Inspector(QWidget):
         v.addWidget(self._actions_box(part, info))
         v.addStretch(1)
         return w
-
-    def _pick_color(self, ids, current) -> None:
-        c = QColorDialog.getColor(QColor.fromRgbF(*current[:3]), self, "Couleur de la pièce", QColorDialog.ShowAlphaChannel)
-        if c.isValid():
-            self.ctl.run(C.SetColor(ids, (c.redF(), c.greenF(), c.blueF(), c.alphaF())))
 
     # ---------------------------------------------------------------- paramètres (visserie, platines, rails)
     def _params_box(self, part: Part) -> QGroupBox:
@@ -473,36 +465,11 @@ class Inspector(QWidget):
         v.addLayout(grid)
 
         rel = node.constraint
+        virtual = placement.placement_relation(self.doc, node.id) if rel is None else None
         if isinstance(rel, SupportRelation):
             target = asm.nodes.get(rel.target)
             v.addWidget(_label(f"Posé sur : {target.name if target else '?'}", "hint"))
-            dims = QGridLayout()
-            dims.setColumnStretch(1, 1)
-            dims.setColumnStretch(2, 1)
-            for k, axis in enumerate(("u", "v")):
-                row = 2 * k
-                value = rel.du if axis == "u" else rel.dv
-                dims.addWidget(QLabel("<b>Cote H</b>" if axis == "u" else "<b>Cote V</b>"), row, 0)
-                s = _spin(value, -1e5, 1e5, 2, " mm", 0.5)
-                s.setToolTip("Distance au bord de référence de la paroi support (modifiable à tout moment)")
-                _on_commit(s, lambda val, a=axis: self.ctl.run(C.SetRelation(node.id, {("du" if a == "u" else "dv"): val}, label="Cote au bord")))
-                dims.addWidget(s, row, 1, 1, 2)
-                ref = QComboBox()
-                ref.setToolTip("Bord de référence de la paroi")
-                names = ("Bord gauche", "Bord droit") if axis == "u" else ("Bord bas", "Bord haut")
-                ref.addItem(names[0], "min")
-                ref.addItem(names[1], "max")
-                ref.setCurrentIndex(0 if (rel.ref_u if axis == "u" else rel.ref_v) == "min" else 1)
-                ref.currentIndexChanged.connect(lambda _i, a=axis, c=ref: self.ctl.run(C.SetEdgeReference(node.id, a, ref=c.currentData())))
-                dims.addWidget(ref, row + 1, 1)
-                mode = QComboBox()
-                mode.setToolTip("Mesurer jusqu'au centre ou au bord extérieur du composant")
-                mode.addItem("Centre", "center")
-                mode.addItem("Bord extérieur", "edge")
-                mode.setCurrentIndex(0 if (rel.mode_u if axis == "u" else rel.mode_v) == "center" else 1)
-                mode.currentIndexChanged.connect(lambda _i, a=axis, c=mode: self.ctl.run(C.SetEdgeReference(node.id, a, mode=c.currentData())))
-                dims.addWidget(mode, row + 1, 2)
-            v.addLayout(dims)
+            v.addLayout(self._dims_grid(node, rel, False))
             extra = QHBoxLayout()
             extra.addWidget(QLabel("Rotation"))
             ang = _spin(rel.angle, -360, 360, 1, " °", 90.0)
@@ -513,16 +480,17 @@ class Inspector(QWidget):
             _on_commit(off, lambda val: self.ctl.run(C.SetRelation(node.id, {"offset": val}, label="Décalage")))
             extra.addWidget(off)
             v.addLayout(extra)
-            row = QHBoxLayout()
-            b = QPushButton("Centrer sur la paroi")
-            b.setIcon(icon("center"))
-            b.clicked.connect(lambda: self.ctl.run(C.CenterOnSupport(node.id)))
-            row.addWidget(b)
             fl = QPushButton("Inverser")
             fl.setIcon(icon("flip"))
             fl.clicked.connect(lambda: self.ctl.run(C.SetRelation(node.id, {"flip": not rel.flip}, label="Inverser")))
-            row.addWidget(fl)
-            v.addLayout(row)
+            v.addWidget(fl)
+        elif virtual is not None:
+            carrier = placement.carrier_support(asm, node.id)
+            group = asm.nodes.get(carrier[0]) if carrier else None
+            target = asm.nodes.get(virtual.target)
+            v.addWidget(_label(f"Élément de « {group.name if group else '?'} », posé sur « {target.name if target else '?'} » : "
+                               "ses cotes le déplacent dans son sous-assemblage.", "hint"))
+            v.addLayout(self._dims_grid(node, virtual, True))
         elif isinstance(rel, MateRelation):
             target = asm.nodes.get(rel.target)
             v.addWidget(_label(f"Aimanté sur : {target.name if target else '?'}", "hint"))
@@ -560,10 +528,93 @@ class Inspector(QWidget):
         if deps:
             lst.addWidget(_label(f"{len(deps)} pièce(s) aimantée(s) sur cet élément (elles suivent ses déplacements).", "hint"))
         v.addLayout(lst)
+        v.addWidget(self._centering_box(node))
         if frozen:  # tout reste lisible, rien n'est modifiable tant que le cadenas est fermé
             for w in g.findChildren(QWidget):
                 if w is not lock and not isinstance(w, QLabel):
                     w.setEnabled(False)
+        return g
+
+    def _dims_grid(self, node, rel: SupportRelation, virtual: bool) -> QGridLayout:
+        """Cotes H et V aux bords de la paroi, bord de référence et centre / bord extérieur. ``virtual`` : élément d'un
+        sous-assemblage, dont la pose est portée par le groupe (la cote le déplace dans son groupe)."""
+
+        def set_dim(axis, val):
+            key = "du" if axis == "u" else "dv"
+            self.ctl.run(C.SetVirtualDims(node.id, {key: val}) if virtual else C.SetRelation(node.id, {key: val}, label="Cote au bord"))
+
+        def set_ref(axis, ref=None, mode=None):
+            if virtual:
+                changes = {k: x for k, x in ((f"ref_{axis}", ref), (f"mode_{axis}", mode)) if x}
+                self.ctl.run(C.SetVirtualDims(node.id, changes, label="Référence de cote"))
+            else:
+                self.ctl.run(C.SetEdgeReference(node.id, axis, ref=ref, mode=mode))
+
+        dims = QGridLayout()
+        dims.setColumnStretch(1, 1)
+        dims.setColumnStretch(2, 1)
+        for k, axis in enumerate(("u", "v")):
+            row = 2 * k
+            value = rel.du if axis == "u" else rel.dv
+            dims.addWidget(QLabel("<b>Cote H</b>" if axis == "u" else "<b>Cote V</b>"), row, 0)
+            s = _spin(value, -1e5, 1e5, 2, " mm", 0.5)
+            s.setObjectName(f"dim_{axis}")
+            s.setToolTip("Distance au bord de référence de la paroi support (modifiable à tout moment)")
+            _on_commit(s, lambda val, a=axis: set_dim(a, val))
+            dims.addWidget(s, row, 1, 1, 2)
+            ref = QComboBox()
+            ref.setToolTip("Bord de référence de la paroi")
+            names = ("Bord gauche", "Bord droit") if axis == "u" else ("Bord bas", "Bord haut")
+            ref.addItem(names[0], "min")
+            ref.addItem(names[1], "max")
+            ref.setCurrentIndex(0 if (rel.ref_u if axis == "u" else rel.ref_v) == "min" else 1)
+            ref.currentIndexChanged.connect(lambda _i, a=axis, c=ref: set_ref(a, ref=c.currentData()))
+            dims.addWidget(ref, row + 1, 1)
+            mode = QComboBox()
+            mode.setToolTip("Mesurer jusqu'au centre ou au bord extérieur du composant")
+            mode.addItem("Centre", "center")
+            mode.addItem("Bord extérieur", "edge")
+            mode.setCurrentIndex(0 if (rel.mode_u if axis == "u" else rel.mode_v) == "center" else 1)
+            mode.currentIndexChanged.connect(lambda _i, a=axis, c=mode: set_ref(a, mode=c.currentData()))
+            dims.addWidget(mode, row + 1, 2)
+        return dims
+
+    def _centering_box(self, node) -> QGroupBox:
+        """Centrer axe par axe, sur la paroi support (la sienne ou celle de son sous-assemblage) ou sur une autre paroi."""
+        asm = self.doc.assembly
+        face, custom = self.ctl.centering_face(node.id)
+        g = QGroupBox("Centrage")
+        g.setObjectName("centeringBox")
+        v = QVBoxLayout(g)
+        if face is None:
+            v.addWidget(_label("Aucune paroi : posez la pièce sur une face (Aimant), ou choisissez une paroi de référence.", "hint"))
+        else:
+            owner = asm.nodes[face[0]].name
+            v.addWidget(_label(f"Sur la face choisie de « {owner} »" if custom else f"Sur sa paroi support : « {owner} »", "hint"))
+            a, b = placement.face_axis_names(asm, face)
+            row = QHBoxLayout()
+            for axes, text in (("u", f"Centrer {a}"), ("v", f"Centrer {b}"), ("uv", f"{a} et {b}")):
+                bt = QPushButton(text)
+                bt.setObjectName(f"center_{axes}")
+                bt.setIcon(icon("center"))
+                bt.setToolTip(f"Centrer selon {text.replace('Centrer ', '')} sur cette paroi ; la pièce ne quitte pas la sienne")
+                bt.clicked.connect(lambda _c=False, ax=axes: self.ctl.center_on([node.id], ax, face if custom else None))
+                row.addWidget(bt)
+            v.addLayout(row)
+        row = QHBoxLayout()
+        pick = QPushButton("Autre paroi…")
+        pick.setObjectName("pickCenterFace")
+        pick.setIcon(icon("plate"))
+        pick.setToolTip("Choisir la paroi de référence : cliquez ensuite une face plane dans la vue (Échap : annuler)")
+        pick.clicked.connect(self.pickCenterFaceRequested.emit)
+        row.addWidget(pick)
+        if custom:
+            back = QPushButton("Paroi support")
+            back.setObjectName("supportCenterFace")
+            back.setToolTip("Revenir au centrage sur la paroi support de la pièce")
+            back.clicked.connect(self.ctl.clear_center_face)
+            row.addWidget(back)
+        v.addLayout(row)
         return g
 
     # ---------------------------------------------------------------- usinage
@@ -635,10 +686,6 @@ class Inspector(QWidget):
             b.setIcon(icon("library"))
             b.clicked.connect(lambda: self.editMasterRequested.emit(part.source.component_uuid))
             v.addWidget(b)
-        b = QPushButton("Personnaliser les couleurs")
-        b.setIcon(icon("colors"))
-        b.clicked.connect(lambda: self._pick_color([part.id], info.body_color))
-        v.addWidget(b)
         b = QPushButton("Exporter la pièce modifiée (STEP)")
         b.setIcon(icon("export"))
         b.clicked.connect(lambda: self.exportPartRequested.emit([part.id]))
@@ -713,7 +760,7 @@ class Inspector(QWidget):
             b.clicked.connect(lambda _c=False, f=fn: f())
             row.addWidget(b)
         v.addLayout(row)
-        g2 = QGroupBox("Couleur / matière")
+        g2 = QGroupBox("Matière")
         h = QHBoxLayout(g2)
         mat = QComboBox()
         mat.addItem("(inchangée)", None)
@@ -721,9 +768,6 @@ class Inspector(QWidget):
             mat.addItem(m.name, m.name)
         mat.currentIndexChanged.connect(lambda _i: mat.currentData() and self.ctl.run(C.SetMaterial(list(self.ctl.selection), mat.currentData())))
         h.addWidget(mat, 1)
-        b = QPushButton("Couleur…")
-        b.clicked.connect(lambda: self._pick_color(list(self.ctl.selection), (0.7, 0.7, 0.7, 1.0)))
-        h.addWidget(b)
         v.addWidget(g2)
         v.addStretch(1)
         return w

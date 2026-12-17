@@ -21,6 +21,14 @@ def new_id(prefix: str = "n") -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
+def _dim_refs(value) -> dict:
+    """Réglages de cote d'un élément de sous-assemblage relus d'un projet (valeurs inconnues ignorées)."""
+    if not isinstance(value, dict):
+        return {}
+    keys = {"ref_u": ("min", "max"), "ref_v": ("min", "max"), "mode_u": ("center", "edge"), "mode_v": ("center", "edge")}
+    return {k: v for k, v in value.items() if k in keys and v in keys[k]}
+
+
 @dataclass
 class PartSource:
     kind: str = "library"  # "library" | "generated" | "imported"
@@ -70,6 +78,7 @@ class Node:
     visible: bool = True
     constraint: Relation | None = None
     locked: bool = False  # figée (cadenas) : ni déplacement, ni décrochage, tant qu'elle n'est pas déverrouillée
+    dim_refs: dict = field(default_factory=dict)  # élément de sous-assemblage : bord de référence et mode de ses cotes
 
     @property
     def is_group(self) -> bool:
@@ -335,6 +344,8 @@ class Assembly:
         d["constraint"] = n.constraint.to_dict() if n.constraint is not None else None
         if n.locked:
             d["locked"] = True  # clé ignorée par les versions antérieures : le projet reste lisible (schema_version 1)
+        if n.dim_refs:
+            d["dim_refs"] = dict(n.dim_refs)  # idem : cotes d'un élément de sous-assemblage
         if isinstance(n, Group):
             d["type"] = "group"
             d["expanded"] = n.expanded
@@ -373,7 +384,8 @@ class Assembly:
         if d.get("type") == "group":
             g = Group(d["id"], d.get("name", "Sous-assemblage"), None, local, bool(d.get("visible", True)),
                       constraint=relation_from_dict(d.get("constraint")), children=[],
-                      expanded=bool(d.get("expanded", True)), locked=bool(d.get("locked", False)))
+                      expanded=bool(d.get("expanded", True)), locked=bool(d.get("locked", False)),
+                      dim_refs=_dim_refs(d.get("dim_refs")))
             self.add(g, parent)
             for c in d.get("children", []):
                 self._load_node(c, g.id)
@@ -392,6 +404,7 @@ class Assembly:
                 block=bool(d.get("block", False)),
                 constraint=relation_from_dict(d.get("constraint")),
                 locked=bool(d.get("locked", False)),
+                dim_refs=_dim_refs(d.get("dim_refs")),
             )
             self.add(p, parent)
 

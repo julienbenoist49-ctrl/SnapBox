@@ -399,10 +399,25 @@ def _selftest(app, win, ctl, out: Path) -> int:
         step("fenêtre Export 2D", lambda: _export2d(win, out))
         lib_win = step("fenêtre bibliothèque", lambda: win.show_library() and None)
         if win.library_window is not None:
-            win.library_window.resize(1100, 700)
+            lw = win.library_window
+            lw.resize(1100, 700)
             app.processEvents()
-            win.library_window.grab().save(str(out / "library.png"))
-            win.library_window.close()
+            lw.grab().save(str(out / "library.png"))
+
+            def _list_view() -> str:
+                mode = ctl.settings.library_view.mode
+                lw.set_view_mode("list")
+                for _ in range(3):  # la mise en page du panneau de détails se termine en plusieurs passes
+                    app.processEvents()
+                lw.grab().save(str(out / "library_list.png"))
+                rows, cols = lw.proxy.rowCount(), lw.model.columnCount()
+                lw.set_view_mode(mode)  # le choix de l'utilisateur n'est pas changé par l'autotest
+                if rows != len(ctl.library) or cols < 1:
+                    raise RuntimeError(f"liste incomplète : {rows} ligne(s), {cols} colonne(s)")
+                return f"{rows} composant(s), {cols} colonnes"
+
+            step("bibliothèque en mode Liste", _list_view)
+            lw.close()
         if rj:
             from .component_editor import ComponentEditor
 

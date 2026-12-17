@@ -63,12 +63,13 @@ def test_projections_and_readout_for_the_banner_and_the_3d_label(plate):
     assert axes[0][1][0] == pytest.approx((0, 0, 10)) and axes[0][1][1] == pytest.approx((100, 0, 10))
     assert axes[2][1][1] == pytest.approx((100, 60, 15))
     label, banner, copied = caliper.readout(r)
-    assert label.splitlines()[0] == r.label and label.splitlines()[1] == "ΔX 100.00   ΔY 60.00   ΔZ 5.00"
+    assert label == r.label, "une seule ligne : ΔX / ΔY / ΔZ sont écrits sur leurs projections, dans la couleur de leur axe"
+    assert caliper.delta_labels(r) == [(0, "ΔX 100.00"), (1, "ΔY 60.00"), (2, "ΔZ 5.00")]
     assert banner == f"d = {r.distance:.2f}   ΔX = 100.00   ΔY = 60.00   ΔZ = 5.00 mm"
     assert copied.splitlines() == [f"d = {r.distance:.3f} mm", "ΔX = 100.000 mm", "ΔY = 60.000 mm", "ΔZ = 5.000 mm"]
     e = _pick(plate, (20.0, 0.4, 10.0))  # arête droite selon X : pas de seconde ligne, pas de projection
     r = caliper.single(e)
-    assert len(caliper.projections(*r.segment)) == 1 and caliper.readout(r)[0] == "L = 100.00 mm"
+    assert len(caliper.projections(*r.segment)) == 1 and caliper.readout(r)[0] == "L = 100.00 mm" and caliper.delta_labels(r) == []
     assert caliper.readout(r)[1] == "L = 100.00   ΔX = 100.00   ΔY = 0.00   ΔZ = 0.00 mm"
     c = caliper.single(_pick(plate, (34.2, 30.0, 10.0)))  # cercle : le diamètre seul
     assert caliper.readout(c) == ("Ø 8.00 mm", "Ø 8.00 mm", "Ø 8.000 mm")

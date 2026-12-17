@@ -49,6 +49,7 @@ class PartInfo:
     mount_behavior: str = "surface_2d"
     guide: tuple | None = None  # rail DIN généré : face d'accrochage connue exactement
     mount_rules: tuple = ("face", "holes")  # Snap & Slide : règles cumulables (face, trous, arêtes, rail, baie)
+    properties: dict = field(default_factory=dict)  # propriétés personnalisées du modèle maître
 
     def face_color(self, index: int) -> RGBA:
         return self.face_colors.get(index, self.body_color)
@@ -370,7 +371,7 @@ class GeometryProvider:
                     d.name, d.reference, d.category, d.manufacturer, d.supplier, d.url, d.description, d.material,
                     d.density, d.body_color, dict(d.face_colors), list(d.anchors), d.cutout, d.keepout,
                     source_label="Bibliothèque", revision=d.revision, mount_behavior=d.mount_behavior,
-                    mount_rules=tuple(d.mount_rules),
+                    mount_rules=tuple(d.mount_rules), properties=dict(d.properties),
                 )
         elif src.kind == "generated":
             g = generate(src.generator, src.params)

@@ -12,6 +12,7 @@ from typing import Any, Sequence
 
 from . import bodies as bd
 from . import geometry as geo
+from . import placement
 from . import transform as tf
 from .assembly import Assembly, Group, Node, Part, PartSource, new_id
 from .constraints import MateRelation, SupportRelation, relation_from_dict
@@ -224,6 +225,22 @@ def move_node_world(doc, node_id: str, new_world: tf.Mat) -> None:
         else:
             node.constraint = None
     asm.set_world(node_id, tf.orthonormalize(new_world))
+    if rel is None:
+        _keep_carrier_in_place(doc, node_id)
+
+
+def _keep_carrier_in_place(doc, node_id: str) -> None:
+    """Un élément déplacé dans son sous-assemblage change l'encombrement du groupe : la pose du groupe est relue à sa
+    position actuelle, pour qu'une cote au bord extérieur ne le fasse pas sauter à la prochaine résolution."""
+    asm = doc.assembly
+    for anc in asm.ancestors(node_id):
+        rel = asm.node(anc).constraint
+        if rel is None:
+            continue
+        if isinstance(rel, SupportRelation) and rel.target in asm.nodes:
+            group = asm.node(anc)
+            rel.update_from_world(asm.world(anc), asm.world(rel.target), lambda r: doc.node_extents(group, r))
+        return
 
 
 def make_library_part(doc, uid: str, world: tf.Mat | None = None, name: str | None = None) -> Part:
@@ -724,6 +741,41 @@ class SetEdgeReference(Command):
 
 
 @dataclass
+class SetVirtualDims(Command):
+    """Cotes d'un élément de sous-assemblage, dont la pose sur la paroi est portée par le groupe : saisir une cote
+    déplace l'élément dans son groupe ; bord de référence et mode sont gardés sur l'élément (``Node.dim_refs``).
+    Sur une pièce qui a sa propre relation de pose, se comporte comme la saisie habituelle."""
+
+    node_id: str
+    changes: dict
+    label: str = "Cote au bord"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        node = asm.node(self.node_id)
+        refs = {k: v for k, v in self.changes.items() if k in placement.DIM_KEYS}
+        dims = {k: float(v) for k, v in self.changes.items() if k in ("du", "dv")}
+        rel = node.constraint
+        if isinstance(rel, SupportRelation):
+            for axis in ("u", "v"):
+                ref, mode = refs.get(f"ref_{axis}"), refs.get(f"mode_{axis}")
+                if ref or mode:
+                    rel.set_reference(axis, ref, mode, doc.node_extents(node, rel))
+            for key, value in dims.items():
+                setattr(rel, key, value)
+            return
+        if placement.placement_relation(doc, self.node_id) is None:
+            raise CommandError("L'élément n'est posé sur aucune paroi (ni lui, ni son sous-assemblage)")
+        if refs:
+            node.dim_refs = {**node.dim_refs, **refs}
+        if dims:
+            v = placement.placement_relation(doc, self.node_id)
+            for key, value in dims.items():
+                setattr(v, key, value)
+            move_node_world(doc, self.node_id, v.world(asm.world(v.target), lambda r: doc.node_extents(node, r)))
+
+
+@dataclass
 class CenterOnSupport(Command):
     node_id: str
     axes: str = "uv"
@@ -733,12 +785,52 @@ class CenterOnSupport(Command):
         node = doc.assembly.node(self.node_id)
         rel = node.constraint
         if not isinstance(rel, SupportRelation):
-            raise CommandError("La pièce n'est pas posée sur une face")
+            v = placement.placement_relation(doc, self.node_id) if rel is None else None
+            if v is None:
+                raise CommandError("La pièce n'est pas posée sur une face")
+            umin, umax, vmin, vmax = v.bounds  # élément de sous-assemblage : centré sur la paroi de son groupe
+            changes = {}
+            if "u" in self.axes:
+                changes.update(ref_u="min", mode_u="center", du=(umax - umin) / 2.0)
+            if "v" in self.axes:
+                changes.update(ref_v="min", mode_v="center", dv=(vmax - vmin) / 2.0)
+            SetVirtualDims(self.node_id, changes).apply(doc)
+            return
         umin, umax, vmin, vmax = rel.bounds
         if "u" in self.axes:
             rel.ref_u, rel.mode_u, rel.du = "min", "center", (umax - umin) / 2.0
         if "v" in self.axes:
             rel.ref_v, rel.mode_v, rel.dv = "min", "center", (vmax - vmin) / 2.0
+
+
+@dataclass
+class CenterOnFace(Command):
+    """Centre la sélection sur une autre paroi (face plane d'une pièce), axe par axe : chaque élément reste sur sa propre
+    paroi ; un axe perpendiculaire à celle-ci est ignoré."""
+
+    ids: list[str]
+    axes: str  # « u », « v » ou « uv » : axes de la face de référence
+    face: tuple  # (pièce, origine, normale, axe x, (umin, umax, vmin, vmax)) dans le repère de la pièce
+    label: str = "Centrer sur la paroi de référence"
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        pid = self.face[0]
+        if pid not in asm.nodes:
+            raise CommandError("La paroi de référence n'existe plus : choisissez-en une autre")
+        center, _n, u, v = placement.face_frame(asm, tuple(self.face))
+        axes = [u if a == "u" else v for a in self.axes]
+        ids = asm.top_level(self.ids)
+        if not ids:
+            raise CommandError("Sélection vide")
+        for nid in ids:
+            if nid == pid or pid in asm.descendants(nid):
+                raise CommandError("La paroi de référence appartient à la pièce à centrer : choisissez la face d'une autre pièce")
+            try:
+                t = placement.centering_translation(doc, nid, center, axes)
+            except ValueError:
+                raise CommandError("Centrage impossible sur cet axe : la pièce quitterait sa paroi") from None
+            move_node_world(doc, nid, tf.mul(tf.translation(*t), asm.world(nid)))
 
 
 # ====================================================================== alignements mécaniques en 2 clics

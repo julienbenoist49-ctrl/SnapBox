@@ -10,6 +10,7 @@ from ..core import bodies as bd
 from ..core import commands as C
 from ..core import crashlog
 from ..core import geometry as geo
+from ..core import placement
 from ..core import transform as tf
 from ..core.assembly import Group, Part
 from ..core.document import Document
@@ -35,6 +36,7 @@ class Controller(QObject):
     alertRaised = Signal(str)             # alerte discrète dans la barre d'état
     titleChanged = Signal(str)
     toolRequested = Signal(str)           # "select" | "mate" | "drill" | "measure"
+    centerFaceChanged = Signal()          # paroi de référence du centrage choisie ou rendue
 
     def __init__(self, settings: Settings, library: Library):
         super().__init__()
@@ -43,6 +45,7 @@ class Controller(QObject):
         self.document = Document(library, settings, MeshStore(get_cache_dir() / "meshes"))
         self.document.listeners.append(self._on_document_event)
         self.selection: list[str] = []
+        self.center_face: tuple | None = None  # (pièce, origine, normale, axe x, bornes uv) ; None = paroi support
         self.worker = Worker()  # processus de calcul des exports, démarré à la première demande
         self._body: tuple[str, str] | None = None
         self.bodySelected.connect(lambda pid, bid: setattr(self, "_body", (pid, bid) if bid else None))
@@ -55,6 +58,7 @@ class Controller(QObject):
     def _on_document_event(self, event: str, payload) -> None:
         if event == "reset":
             self.selection = []
+            self.center_face = None
             self.documentReset.emit()
             self.selectionChanged.emit([])
         else:
@@ -158,6 +162,62 @@ class Controller(QObject):
     def primary(self) -> str | None:
         return self.selection[0] if self.selection else None
 
+    # ---------------------------------------------------------------- centrage
+    def set_center_face(self, face: tuple) -> None:
+        """« Autre paroi… » : face plane (repère de sa pièce) sur laquelle centrer, jusqu'à « Paroi support »."""
+        self.center_face = tuple(face)
+        name = self.document.assembly.node(face[0]).name if face[0] in self.document.assembly.nodes else "?"
+        self.status(f"Paroi de référence du centrage : face de « {name} » (Centrer X / Y / Z)", 6000)
+        self.centerFaceChanged.emit()
+
+    def clear_center_face(self) -> None:
+        self.center_face = None
+        self.status("Centrage : retour à la paroi support", 4000)
+        self.centerFaceChanged.emit()
+
+    def centering_face(self, node_id: str) -> tuple[tuple | None, bool]:
+        """Face sur laquelle centrer ce nœud : la paroi choisie (``True``), sinon sa paroi support ou celle de son
+        sous-assemblage (``False``) ; ``None`` si aucune."""
+        f = self.center_face
+        if f is not None and f[0] in self.document.assembly.nodes and f[0] != node_id:
+            return f, True
+        if node_id not in self.document.assembly.nodes:
+            return None, False
+        return placement.support_face(self.document, node_id), False
+
+    def center_on(self, ids: list[str], axes: str, face: tuple | None = None) -> bool:
+        """Centre sur la face choisie (``face``) ou, à défaut, sur la paroi support ; ``axes`` : « u », « v » ou « uv »."""
+        asm = self.document.assembly
+        ids = asm.top_level([i for i in ids if i in asm.nodes])
+        if not ids:
+            return False
+        if face is not None:
+            return self.run(C.CenterOnFace(ids, axes, face))
+        return all([self.run(C.CenterOnSupport(i, axes)) for i in ids])
+
+    def center_axis(self, letter: str) -> bool:
+        """Centrer X / Y / Z (barre Alignement) : une pièce, même dans un sous-assemblage, se centre sur la paroi de
+        référence (choisie, sinon sa paroi support) ; plusieurs pièces alignent leurs centres sur la première, ou se
+        centrent toutes sur la paroi choisie."""
+        asm = self.document.assembly
+        ids = asm.top_level([i for i in self.selection if i in asm.nodes])
+        if not ids:
+            self.status("Sélectionnez d'abord la pièce à centrer", 4000)
+            return False
+        face, custom = self.centering_face(ids[0])
+        if len(ids) > 1 and not custom:
+            return self.run(C.Align(ids, letter.lower(), "center"))
+        if face is None:
+            self.status("Centrer : posez la pièce sur une paroi (Aimant), ou choisissez une paroi de référence "
+                        "(inspecteur ▸ Centrage ▸ Autre paroi…)", 6000)
+            return False
+        axis = placement.face_axis_for(asm, face, letter)
+        if axis is None:
+            self.status(f"La paroi de référence ne porte pas l'axe {letter.upper()} (elle lui est perpendiculaire) : "
+                        "choisissez une autre paroi", 6000)
+            return False
+        return self.center_on(ids, axis, face if custom else None)
+
     def pick_target(self, part_id: str) -> str:
         """Clic dans la vue : sélectionne le groupe rigide racine (sauf si déjà dans le groupe)."""
         asm = self.document.assembly
@@ -228,6 +288,13 @@ class Controller(QObject):
         n = len(self.library)
         self.status(f"Bibliothèque actualisée : {n} composant(s), {len(changed)} modifié(s)")
         return changed
+
+    def master_updated(self, uids: set[str]) -> None:
+        """Modèles maîtres réécrits sans relire tout le dossier (propriétés, métadonnées) : instances et vues à jour."""
+        self.document.provider.invalidate_components(set(uids))
+        self.document.solve()
+        self.document.notify("changed", None)
+        self.libraryChanged.emit(set(uids))
 
     def set_library(self, library: Library) -> None:
         self.library = library

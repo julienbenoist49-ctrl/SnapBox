@@ -63,6 +63,7 @@ from .icons import icon  # noqa: E402
 from .mouse_profiles import DEFAULT_PROFILE, is_drag  # noqa: E402
 from .navigation import CameraNavigator  # noqa: E402
 from .numeric import NumberSpin  # noqa: E402
+from .properties_editor import PropertiesEditor  # noqa: E402
 
 NORMALS = [("−Z", (0.0, 0.0, -1.0)), ("+Z", (0.0, 0.0, 1.0)), ("−X", (-1.0, 0.0, 0.0)), ("+X", (1.0, 0.0, 0.0)),
            ("−Y", (0.0, -1.0, 0.0)), ("+Y", (0.0, 1.0, 0.0))]
@@ -387,6 +388,10 @@ class ComponentEditor(QDialog):
         f.addRow("Matériau", self.f_mat)
         f.addRow("Densité", self.f_density)
         f.addRow("Mots-clés", self.f_tags)
+        self.f_props = PropertiesEditor(lambda: self.library.property_names(),
+                                        lambda _cat: self.library.property_names(self.f_cat.currentText().strip() or None))
+        self.f_props.setToolTip("Propriétés personnalisées (ex. tension de bobine, courant de contact) : colonnes de la vue Liste")
+        f.addRow("Propriétés", self.f_props)
         f.addRow("Accroches (G)", rules_box)
         self.bbox_label = QLabel()
         f.addRow("Encombrement", self.bbox_label)
@@ -680,6 +685,7 @@ class ComponentEditor(QDialog):
         self.f_mat.blockSignals(False)
         self.f_density.setValue(d.density)
         self.f_tags.setText(", ".join(d.tags))
+        self.f_props.set_properties(d.properties, d.category)
         for key, cb in self.f_rules.items():
             cb.setChecked(key in d.mount_rules)
         self._refresh_anchors()
@@ -716,6 +722,7 @@ class ComponentEditor(QDialog):
         d.material = self.f_mat.currentData() or ""
         d.density = self.f_density.value()
         d.tags = [t.strip() for t in self.f_tags.text().split(",") if t.strip()]
+        d.properties = self.f_props.properties()
         d.cutout = self._cutout_from_table() if self.c_enable.isChecked() else None
         d.keepout = self._keepout_from_fields() if self.k_enable.isChecked() else None
         return d

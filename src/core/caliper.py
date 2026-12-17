@@ -86,16 +86,23 @@ def projections(a: tf.Vec, b: tf.Vec, eps: float = 1e-6) -> list[tuple[int, tupl
 
 def readout(res: Result) -> tuple[str, str, str]:
     """(étiquette 3D, bandeau d'une ligne, texte copié une valeur par ligne) : grandeur principale puis ΔX, ΔY, ΔZ.
-    L'étiquette 3D ajoute une seconde ligne ΔX / ΔY / ΔZ dès que la mesure n'est pas parallèle à un axe."""
+    ΔX / ΔY / ΔZ ne sont plus dans l'étiquette principale : chacun s'écrit sur sa ligne de projection, dans la couleur de
+    son axe (:func:`delta_labels`)."""
     v = res.distance if res.value is None else res.value
     deltas = list(zip(AXIS_NAMES, res.delta)) if res.has_delta else []
     head = f"{res.key} = " if res.key in ("d", "L") else f"{res.key} "
     banner = "   ".join([f"{head}{v:.2f}"] + [f"{k} = {x:.2f}" for k, x in deltas]) + " mm"
     copied = "\n".join([f"{head}{v:.3f} mm"] + [f"{k} = {x:.3f} mm" for k, x in deltas])
-    label = res.label
-    if sum(abs(x) > 1e-6 for _k, x in deltas) >= 2:
-        label += "\n" + "   ".join(f"{k} {x:.2f}" for k, x in deltas)
-    return label, banner, copied
+    return res.label, banner, copied
+
+
+def delta_labels(res: Result | None) -> list[tuple[int, str]]:
+    """Étiquettes ΔX / ΔY / ΔZ posées au milieu de leur ligne de projection (indice d'axe, texte) ; aucune quand la mesure
+    est parallèle à un axe (l'écart unique est alors la grandeur principale)."""
+    if res is None or not res.has_delta:
+        return []
+    deltas = [(k, x) for k, x in enumerate(res.delta) if abs(x) > 1e-6]
+    return [(k, f"{AXIS_NAMES[k]} {x:.2f}") for k, x in deltas] if len(deltas) >= 2 else []
 
 
 # ---------------------------------------------------------------- géométrie élémentaire

@@ -179,7 +179,8 @@ class Library:
             d = e.definition
             if category and d.category != category:
                 continue
-            hay = _fold(" ".join([d.name, d.reference, d.category, d.manufacturer, d.supplier, d.description, " ".join(d.tags)]))
+            props = " ".join(f"{k} {v}" for k, v in d.properties.items())
+            hay = _fold(" ".join([d.name, d.reference, d.category, d.manufacturer, d.supplier, d.description, " ".join(d.tags), props]))
             if all(w in hay for w in words):
                 out.append(e)
         return out
@@ -217,10 +218,25 @@ class Library:
         self._mesh_cache.pop(definition.uuid, None)
         return path
 
-    def update_definition(self, definition: ComponentDefinition) -> Path:
-        """Met à jour métadonnées/couleurs/ancres sans toucher à la géométrie immuable."""
+    def update_definition(self, definition: ComponentDefinition, keep_thumbnail: bool = False) -> Path:
+        """Met à jour métadonnées/couleurs/ancres sans toucher à la géométrie immuable. ``keep_thumbnail`` : l'image
+        n'a pas changé (métadonnées, propriétés) et n'est pas recalculée."""
         shape, known = self.shape(definition.uuid), self.mesh(definition.uuid)
-        return self.save(definition, shape, thumbnail=None, mesh=known[0] if known else None)
+        thumb = self.thumbnail(definition.uuid) if keep_thumbnail else None
+        return self.save(definition, shape, thumbnail=thumb, mesh=known[0] if known else None)
+
+    def property_names(self, category: str | None = None) -> list[str]:
+        """Noms des propriétés personnalisées en usage (d'une catégorie si demandé), les plus fréquentes d'abord."""
+        count: dict[str, int] = {}
+        first: dict[str, str] = {}
+        for e in self.entries():
+            if category is not None and e.definition.category != category:
+                continue
+            for name in e.definition.properties:
+                key = name.lower()
+                first.setdefault(key, name)
+                count[key] = count.get(key, 0) + 1
+        return [first[k] for k in sorted(count, key=lambda k: (-count[k], k))]
 
     def delete(self, uid: str) -> None:
         self._check_writable()

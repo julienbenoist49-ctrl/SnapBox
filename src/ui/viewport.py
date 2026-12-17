@@ -43,6 +43,7 @@ from vtkmodules.vtkRenderingCore import (  # noqa: E402
 from ..core import caliper  # noqa: E402
 from ..core import commands as C  # noqa: E402
 from ..core import crashlog  # noqa: E402
+from ..core import placement  # noqa: E402
 from ..core import transform as tf  # noqa: E402
 from ..core.alignment import Reference, axis_reference, plane_reference  # noqa: E402
 from ..core.connectors import Connector, anchor_connectors, face_connectors, nearest  # noqa: E402
@@ -296,11 +297,28 @@ class Viewport(QWidget):
             a.SetVisibility(False)
             self.overlay.AddActor(a)
             self.measure_axes.append(a)
+        # ΔX / ΔY / ΔZ écrits au milieu de leur projection, dans la couleur du trait (rouge, vert, bleu)
+        self.measure_deltas: list[vtkTextActor] = []
+        self.measure_delta_mids: list[tf.Vec | None] = [None, None, None]
+        for k in range(3):
+            t = vtkTextActor()
+            tp = t.GetTextProperty()
+            tp.SetFontSize(14)
+            tp.SetBold(True)
+            tp.SetColor(*AXIS_COLORS[k])
+            tp.SetBackgroundColor(1.0, 1.0, 1.0)
+            tp.SetBackgroundOpacity(0.85)
+            tp.SetJustificationToCentered()
+            tp.SetVerticalJustificationToCentered()
+            t.SetVisibility(False)
+            self.overlay.AddActor2D(t)
+            self.measure_deltas.append(t)
 
         self._init_widgets()
 
         # états d'interaction
         self.press = None
+        self._face_pick = False  # « Autre paroi… » : le prochain clic désigne la paroi de référence du centrage
         self.drag = None
         self.nav = CameraNavigator(self.renderer, self._ratio, lambda: self.ctl.settings.display.mouse_preset)
         self.mate_first = None
@@ -480,6 +498,7 @@ class Viewport(QWidget):
         self._clear_first_click()
         self.align_last = None
         self.hud_node = None
+        self._face_pick = False
         self.tool = tool
         self.machining.stop()
         if tool != "measure":
@@ -508,6 +527,8 @@ class Viewport(QWidget):
 
     def exit_tool(self) -> None:
         """Flèche « Quitter » et Échap : retour à la sélection standard."""
+        if self._face_pick:
+            self._end_face_pick()
         self.hide_hud()
         if self.tool != "select":
             self.set_tool("select")
@@ -857,6 +878,8 @@ class Viewport(QWidget):
         if cube is not None:
             self.press["cube"] = cube
             return
+        if self._face_pick:
+            return  # un simple clic : ni Gizmo, ni glissement, ni cote
         self.flush_render()
         if self.machining.shown is not None:  # cotes et arêtes de l'usinage : au-dessus de tout le reste
             edge = self.machining.label_at(x, y)
@@ -944,8 +967,12 @@ class Viewport(QWidget):
         pos = press["pos"]
         x, y = self._display(pos)
         if press["button"] == Qt.RightButton:
+            if self._face_pick:
+                self._end_face_pick()
+                self.ctl.status("Choix de la paroi de référence annulé", 3000)
+                return
             item = self._dim_item_at(x, y) if self.tool in GIZMO_TOOLS else None
-            if item is not None and "item" in item:
+            if item is not None and "node" in item:
                 self.dim_context_menu(item, self.vtk.mapToGlobal(pos.toPoint()))
             else:
                 self._right_click(pos)
@@ -955,6 +982,10 @@ class Viewport(QWidget):
         if press.get("cube") is not None:
             if self.cube.hit(x, y) == press["cube"]:
                 self.apply_cube_hit(press["cube"])
+            return
+        if self._face_pick:
+            self.flush_render()
+            self._face_pick_click(self.pick(pos))
             return
         if press.get("dim") is not None:
             self._open_value_editor(press["dim"], pos)
@@ -1482,16 +1513,23 @@ class Viewport(QWidget):
             self.marker.GetProperty().SetColor(1.0, 0.82, 0.0)
         self.tool_label.setText(e.describe if e is not None else "")
 
-    def _show_measure(self, segs: list, label: str | None, anchor, axes=()) -> None:
-        """Segment mesuré, étiquette (une ou deux lignes) et projections ΔX / ΔY / ΔZ en rouge, vert et bleu."""
+    def _show_measure(self, segs: list, label: str | None, anchor, axes=(), deltas=()) -> None:
+        """Segment mesuré, étiquette principale et projections ΔX / ΔY / ΔZ en rouge, vert et bleu, chacune avec sa valeur
+        écrite dans la couleur de son trait."""
         self.measure_actor.SetVisibility(bool(segs))
         if segs:
             self.measure_mapper.SetInputData(lines_polydata(segs))
+        texts = dict(deltas) if axes else {}
         for k, actor in enumerate(self.measure_axes):
             mine = [seg for i, seg in axes if i == k]
             actor.SetVisibility(bool(mine))
             if mine:
                 actor.GetMapper().SetInputData(lines_polydata(mine))
+            shown = bool(mine) and k in texts
+            self.measure_deltas[k].SetVisibility(shown)
+            self.measure_delta_mids[k] = tf.scale(tf.add(*mine[0]), 0.5) if shown else None
+            if shown:
+                self.measure_deltas[k].SetInput(f" {texts[k]} ")
         self.measure_mid = anchor
         self.measure_text.SetVisibility(bool(label) and anchor is not None)
         if label:
@@ -1508,7 +1546,7 @@ class Viewport(QWidget):
             res = caliper.single(e)
             anchor = tf.scale(tf.add(*res.segment), 0.5) if res is not None else e.point
             label, banner, copied = caliper.readout(res) if res is not None else (None, "", "")
-            self._show_measure(self._measure_segments(e), label, anchor, self._measure_axes(res))
+            self._show_measure(self._measure_segments(e), label, anchor, self._measure_axes(res), caliper.delta_labels(res))
             if res is not None:
                 self.measureDone.emit(res.lines)
             self.hud.present("measure", f"A : {e.describe}. Cliquez l'entité B", options=True)
@@ -1530,7 +1568,7 @@ class Viewport(QWidget):
             return
         segs = [res.segment] + self._measure_segments(a) + self._measure_segments(e)
         label, banner, copied = caliper.readout(res)
-        self._show_measure(segs, label, tf.scale(tf.add(*res.segment), 0.5), self._measure_axes(res))
+        self._show_measure(segs, label, tf.scale(tf.add(*res.segment), 0.5), self._measure_axes(res), caliper.delta_labels(res))
         self.hud.present("measure", TOOL_HINTS["measure"], options=True)
         self.hud.set_measure(banner, copied)
         self.measureDone.emit(res.lines)
@@ -1758,9 +1796,14 @@ class Viewport(QWidget):
         if self.tool not in (*GIZMO_TOOLS, "mate") or len(sel) != 1 or sel[0] not in self.doc.assembly.nodes:
             return
         node = self.doc.assembly.node(sel[0])
-        rel = node.constraint
-        if not isinstance(rel, SupportRelation) or rel.target not in self.doc.assembly.nodes:
+        try:
+            rel = placement.placement_relation(self.doc, node.id)  # la sienne, ou celle de son sous-assemblage
+        except Exception as exc:
+            crashlog.log_exception("Cotes aux bords", exc, notify=False)
             return
+        if rel is None or rel.target not in self.doc.assembly.nodes:
+            return
+        virtual = rel is not node.constraint
         try:
             lines = rel.dimension_lines(self.doc.assembly.world(rel.target), self.doc.node_extents(node, rel))
         except Exception:
@@ -1791,8 +1834,10 @@ class Viewport(QWidget):
             tp.SetVerticalJustificationToCentered()
             self.overlay.AddActor2D(ta)
             mid = tuple((a + b) / 2.0 for a, b in zip(s, e))
-            self.dim_items.append({"axis": dl["axis"], "value": dl["value"], "mid": mid, "actor": ta, "node": node.id,
-                                   "tooltip": f"Bord {ref} ({'centre' if mode == 'center' else 'bord extérieur'})"})
+            self.dim_items.append({"axis": dl["axis"], "value": dl["value"], "mid": mid, "actor": ta, "node": node.id, "virtual": virtual,
+                                   "ref": rel.ref_u if dl["axis"] == "u" else rel.ref_v, "mode": mode,
+                                   "tooltip": f"Bord {ref} ({'centre' if mode == 'center' else 'bord extérieur'})"
+                                              + (" — élément du sous-assemblage" if virtual else "")})
         self.dim_mapper.SetInputData(lines_polydata(segs))
         self.dim_actor.SetVisibility(True)
         self._update_dim_labels()
@@ -1804,6 +1849,10 @@ class Viewport(QWidget):
         if self.measure_mid is not None and self.measure_text.GetVisibility():
             d = world_to_display(self.renderer, self.measure_mid)
             self.measure_text.SetPosition(d[0], d[1] + 16.0 * self._ratio())
+        for t, mid in zip(self.measure_deltas, self.measure_delta_mids):
+            if mid is not None and t.GetVisibility():
+                d = world_to_display(self.renderer, mid)
+                t.SetPosition(d[0], d[1] - 12.0 * self._ratio())
         self.machining.update_labels()
 
     def _dim_item_at(self, x: float, y: float):
@@ -1867,30 +1916,72 @@ class Viewport(QWidget):
         if item["node"] not in self.doc.assembly.nodes:
             return
         key = "du" if item["axis"] == "u" else "dv"
-        self.ctl.run(C.SetRelation(item["node"], {key: value}, label="Cote au bord"))
+        if item.get("virtual"):
+            self.ctl.run(C.SetVirtualDims(item["node"], {key: value}))
+        else:
+            self.ctl.run(C.SetRelation(item["node"], {key: value}, label="Cote au bord"))
 
     def dim_context_menu(self, item, global_pos) -> None:
-        node = self.doc.assembly.node(item["node"])
-        rel = node.constraint
-        axis = item["axis"]
+        menu = self.build_dim_menu(item)
+        if menu is not None:
+            menu.exec(global_pos)
+
+    def build_dim_menu(self, item) -> QMenu | None:
+        """Clic droit sur une cote : bord de référence, centre / bord extérieur, centrer sur la paroi selon cet axe."""
+        if item["node"] not in self.doc.assembly.nodes:
+            return None
+        node_id, axis = item["node"], item["axis"]
+
+        def change(ref=None, mode=None):
+            if item.get("virtual"):
+                key = {k: v for k, v in ((f"ref_{axis}", ref), (f"mode_{axis}", mode)) if v}
+                return self.ctl.run(C.SetVirtualDims(node_id, key, label="Référence de cote"))
+            return self.ctl.run(C.SetEdgeReference(node_id, axis, ref=ref, mode=mode))
+
         menu = QMenu(self)
         names = ("Bord gauche", "Bord droit") if axis == "u" else ("Bord bas", "Bord haut")
         for ref, label in zip(("min", "max"), names):
             a = QAction(label, menu)
             a.setCheckable(True)
-            a.setChecked((rel.ref_u if axis == "u" else rel.ref_v) == ref)
-            a.triggered.connect(lambda _c=False, r=ref: self.ctl.run(C.SetEdgeReference(node.id, axis, ref=r)))
+            a.setChecked(item.get("ref") == ref)
+            a.triggered.connect(lambda _c=False, r=ref: change(ref=r))
             menu.addAction(a)
         menu.addSeparator()
         for mode, label in (("center", "Coter le centre du composant"), ("edge", "Coter le bord extérieur")):
             a = QAction(label, menu)
             a.setCheckable(True)
-            a.setChecked((rel.mode_u if axis == "u" else rel.mode_v) == mode)
-            a.triggered.connect(lambda _c=False, m=mode: self.ctl.run(C.SetEdgeReference(node.id, axis, mode=m)))
+            a.setChecked(item.get("mode") == mode)
+            a.triggered.connect(lambda _c=False, m=mode: change(mode=m))
             menu.addAction(a)
         menu.addSeparator()
-        menu.addAction("Centrer sur la paroi", lambda: self.ctl.run(C.CenterOnSupport(node.id, axis)))
-        menu.exec(global_pos)
+        menu.addAction("Centrer sur la paroi selon cet axe", lambda: self.ctl.run(C.CenterOnSupport(node_id, axis)))
+        return menu
+
+    # ================================================================ paroi de référence du centrage
+    def start_face_pick(self) -> None:
+        """« Autre paroi… » : le prochain clic sur une face plane devient la paroi de référence du centrage."""
+        self._face_pick = True
+        self.hud.present("pick_face", "Cliquez la face plane sur laquelle centrer — Échap ou clic droit : annuler", options=False,
+                         title="Paroi de référence")
+        self.vtk.setCursor(Qt.PointingHandCursor)
+        self.vtk.setFocus()
+
+    def _end_face_pick(self) -> None:
+        self._face_pick = False
+        self.vtk.setCursor(Qt.ArrowCursor if self.tool in GIZMO_TOOLS else Qt.CrossCursor)
+        if self.tool == "select":
+            self.hud.hide()
+        else:
+            self.hud.present(self.tool, TOOL_HINTS[self.tool], options=self.tool in ("move", "drill", "measure"))
+
+    def _face_pick_click(self, hit) -> None:
+        info = self._face_info(hit)
+        if info is None or info.kind != "plane":
+            self.ctl.status("Cliquez une face plane : paroi, platine, fond de boîtier… (Échap : annuler)", 4000)
+            return
+        self._end_face_pick()
+        x = info.xdir or tf.any_perpendicular(info.normal)
+        self.ctl.set_center_face((hit["part_id"], tuple(info.center), tuple(info.normal), tuple(x), tuple(info.uv_bounds)))
 
     # ================================================================ clavier
     def on_key(self, ev) -> None:
@@ -1899,6 +1990,10 @@ class Viewport(QWidget):
         if self.drag is not None and self.drag.get("slide"):
             if key == Qt.Key_Escape:
                 self._finish_drag(cancel=True)
+            return
+        if self._face_pick and key == Qt.Key_Escape:
+            self._end_face_pick()
+            self.ctl.status("Choix de la paroi de référence annulé", 3000)
             return
         if self.drag is not None:
             if key in (Qt.Key_Return, Qt.Key_Enter):

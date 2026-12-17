@@ -69,6 +69,24 @@ def behavior_for_rules(rules) -> str:
     return "free"
 
 
+def clean_properties(value) -> dict[str, str]:
+    """Propriétés personnalisées : noms non vides et uniques (casse ignorée), valeurs en texte, ordre conservé."""
+    out: dict[str, str] = {}
+    seen: set[str] = set()
+    items = value.items() if isinstance(value, dict) else (value or [])
+    for item in items:
+        try:
+            name, val = item
+        except (TypeError, ValueError):
+            continue
+        name = " ".join(str(name).split())
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+        out[name] = "" if val is None else str(val).strip()
+    return out
+
+
 def now_iso() -> str:
     return _dt.datetime.now().replace(microsecond=0).isoformat()
 
@@ -259,6 +277,7 @@ class ComponentDefinition:
     volume: float = 0.0  # mm³, calculé à la compilation (masse affichée sans relire le B-Rep)
     centroid: tf.Vec = (0.0, 0.0, 0.0)
     mount_rules: list[str] = field(default_factory=lambda: rules_for_behavior(DEFAULT_MOUNT))  # Snap & Slide, cumulables
+    properties: dict[str, str] = field(default_factory=dict)  # propriétés personnalisées (ex. tension bobine), dans l'ordre
 
     @property
     def mount_behavior(self) -> str:
@@ -310,6 +329,8 @@ class ComponentDefinition:
             "modified": self.modified,
             "source_file": self.source_file,
             "tags": list(self.tags),
+            # clé ignorée par les versions antérieures : le composant reste lisible (schema_version 1)
+            "properties": clean_properties(self.properties),
             "files": {"geometry": "geometry.brep", "thumbnail": "thumbnail.png"},
         }
 
@@ -345,6 +366,7 @@ class ComponentDefinition:
             centroid=_v(data.get("centroid_mm")),
             mount_rules=(normalize_rules(data["mount_rules"]) if isinstance(data.get("mount_rules"), list)
                          else rules_for_behavior(data.get("mount_behavior"))),
+            properties=clean_properties(data.get("properties")),
         )
 
     def copy(self) -> "ComponentDefinition":
