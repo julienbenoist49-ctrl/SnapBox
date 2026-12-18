@@ -367,20 +367,6 @@ class ComponentEditor(QDialog):
         f.addRow("Fabricant / vendeur", self.f_man)
         f.addRow("Fournisseur", self.f_sup)
         f.addRow("URL produit", self.f_url)
-        look = QWidget()  # recherche dans le navigateur, relevé reporté dans les champs (enregistré à la compilation)
-        lh = QHBoxLayout(look)
-        lh.setContentsMargins(0, 0, 0, 0)
-        for mode, text, ic in (("metadata", "Récupérer métadonnées", "search"), ("status", "Vérifier obsolescence", "warning")):
-            b = QPushButton(text)
-            b.setObjectName(f"lookup_{mode}")
-            b.setIcon(icon(ic))
-            b.setToolTip("Cherche la référence dans votre navigateur (Google, Octopart, distributeurs…) et reporte ce que "
-                         "vous notez dans cette fiche ; ni API, ni clé")
-            b.clicked.connect(lambda _c=False, m=mode: self._lookup(m))
-            lh.addWidget(b)
-        lh.addStretch(1)
-        f.addRow("Recherche web", look)
-        self.lookup_dialog = None
         f.addRow("Description", self.f_desc)
         f.addRow("Matériau", self.f_mat)
         f.addRow("Densité", self.f_density)
@@ -775,32 +761,6 @@ class ComponentEditor(QDialog):
         d.cutout = self._cutout_from_table() if self.c_enable.isChecked() else None
         d.keepout = self._keepout_from_fields() if self.k_enable.isChecked() else None
         return d
-
-    def _lookup(self, mode: str) -> None:
-        """Fenêtre de recherche web sur l'état actuel des champs ; le relevé revient dans les champs (voir _apply_lookup)."""
-        from .part_lookup_dialog import PartLookupDialog
-
-        snap = self.d.copy()
-        snap.name = self.f_name.text().strip() or snap.name
-        snap.reference = self.f_ref.text().strip()
-        snap.manufacturer = self.f_man.text().strip()
-        snap.url = self.f_url.text().strip()
-        snap.description = self.f_desc.toPlainText().strip()
-        snap.properties = self.f_props.properties()
-        if self.lookup_dialog is not None:
-            self.lookup_dialog.close()
-            self.lookup_dialog.deleteLater()
-        custom = self.ctl.settings.lookup.custom_search if self.ctl is not None else ""
-        dlg = PartLookupDialog(snap, custom, mode, save_text="Reporter dans la fiche", parent=self)
-        dlg.saved.connect(self._apply_lookup)
-        self.lookup_dialog = dlg
-        dlg.open()
-
-    def _apply_lookup(self, new: ComponentDefinition) -> None:
-        self.f_man.setText(new.manufacturer)
-        self.f_url.setText(new.url)
-        self.f_desc.setPlainText(new.description)
-        self.f_props.set_properties(new.properties, self.f_cat.currentText().strip())
 
     def _on_material(self, _i) -> None:
         name = self.f_mat.currentData()

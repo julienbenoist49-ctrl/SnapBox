@@ -430,12 +430,7 @@ def _selftest(app, win, ctl, out: Path) -> int:
                 for _ in range(3):
                     app.processEvents()
                 ed.grab().save(str(out / "editor_magnet.png"))
-                ed._lookup("status")  # fenêtre de relevé : aucun site n'est ouvert par l'autotest
-                for _ in range(3):
-                    app.processEvents()
-                ed.lookup_dialog.grab().save(str(out / "lookup.png"))
                 tabs = ", ".join(ed.tabs.tabText(i) for i in range(ed.tabs.count()))
-                ed.lookup_dialog.reject()
                 ed.reject()
                 return f"onglets : {tabs}"
             step("éditeur de composant", _editor)
