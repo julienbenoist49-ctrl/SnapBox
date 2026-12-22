@@ -97,7 +97,9 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 Dans *Paramètres* (`Ctrl+,`) ▸ *Bibliothèque & réseau* :
 
 - Indiquer un dossier partagé (`\\serveur\CAO\SnapBox_Lib` ou `Z:\…`).
-- Cocher *Lecture seule* pour protéger les composants validés par l'équipe.
+- Les **formes partagées** sont dans le sous-dossier `shapes\` de ce même dossier : un seul chemin pour les deux.
+- **Travail à plusieurs, sans réglage** : ouvrir un composant dans l'éditeur le réserve. Un collègue qui veut le modifier au même moment reçoit le message « … est en cours de modification par *nom* (poste *PC*) depuis *heure* » ; il peut le consulter et le poser dans ses projets, pas le modifier ni le supprimer. La réservation se libère quand l'éditeur se ferme, ou d'elle-même au bout de 5 minutes si le poste a planté ou perdu le réseau.
+- *Lecture seule* n'est plus nécessaire pour travailler à plusieurs : la garder pour un poste qui ne doit jamais rien modifier.
 - Cliquer *Actualiser* (`F5`) dans la bibliothèque pour voir les composants ajoutés par les collègues.
 
 Les écritures sont atomiques (fichier temporaire puis remplacement). Si le partage est indisponible, SnapBox se replie sur `.\lib` et vous prévient.

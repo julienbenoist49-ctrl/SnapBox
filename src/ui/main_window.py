@@ -1078,6 +1078,10 @@ class MainWindow(QMainWindow):
             if w is not None:
                 w.close()
         crashlog.set_notifier(None)
+        try:
+            self.ctl.library.locks.release_all()  # aucun collègue ne reste bloqué par un éditeur fermé de force
+        except Exception as exc:
+            crashlog.log_exception("Verrous de la bibliothèque", exc, notify=False)
         self.ctl.worker.stop()
         self.viewport.shutdown()
         ev.accept()

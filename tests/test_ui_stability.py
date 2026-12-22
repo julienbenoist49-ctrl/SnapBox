@@ -1230,6 +1230,41 @@ def test_lock_button_freezes_parts_against_every_gesture(tmp_path):
     """.replace("%TMP%", str(tmp_path).replace("\\", "/")))
 
 
+def test_library_edit_lock_between_colleagues(tmp_path):
+    """Composant ouvert dans l'éditeur sur un autre poste : message clair, pas d'éditeur, propriétés en consultation ;
+    sur ce poste, l'éditeur pose le verrou et le retire en se fermant."""
+    run(tmp_path, """
+        import json
+        from PySide6.QtCore import QTimer
+        from src.ui.component_editor import ComponentEditor
+        uid = g.lib.search("RJ45")[0].uuid
+        lw = win.show_library(); g.pump()
+        lock = g.lib.locks.directory / f"{uid}.lock"; lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(json.dumps({"user": "martin", "computer": "PC-ATELIER", "pid": 4242, "since": "2026-12-22T14:32:00"}), encoding="utf-8")
+        opened = []
+        QTimer.singleShot(150, lambda: (opened.append(QApplication.activeModalWidget()), isinstance(QApplication.activeModalWidget(), ComponentEditor) and QApplication.activeModalWidget().reject()))
+        lw.open_editor_for(uid); g.pump(300)
+        assert not any(isinstance(w, ComponentEditor) for w in opened), "pas d'éditeur sur un composant pris"
+        assert g.boxes and "en cours de modification par martin (poste PC-ATELIER) depuis 14:32" in g.boxes[-1][1], g.boxes
+        g.boxes.clear()
+        lw._select_uid(uid); g.pump(30)
+        assert "En cours de modification par martin" in lw.props_hint.text(), lw.props_hint.text()
+        # le collègue a fini : le composant s'ouvre, le verrou est posé pendant l'édition et retiré après
+        lock.unlink(); seen = {}
+        def drive():
+            ed = QApplication.activeModalWidget()
+            seen["editor"] = isinstance(ed, ComponentEditor); seen["locked"] = lock.exists()
+            ed.reject()
+        QTimer.singleShot(150, drive)
+        lw.open_editor_for(uid); g.pump(50)
+        assert seen == {"editor": True, "locked": True}, seen
+        assert not lock.exists() and not g.lib.locks.held
+        assert "Enregistrées aussitôt" in lw.props_hint.text()
+        lw.close(); g.pump()
+        assert not g.crash_log()
+    """)
+
+
 def test_auto_drill_checkbox_in_editor_and_placement(tmp_path):
     """v0.8 : « Percer automatiquement la paroi à la pose » cochée dans l'éditeur (vraie bibliothèque) ; le composant posé
     perce sa platine, la découpe suit la cote, disparaît avec la pièce et revient avec Annuler."""

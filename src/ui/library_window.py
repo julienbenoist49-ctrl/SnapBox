@@ -39,7 +39,8 @@ from ..core import crashlog
 from ..core import library_table as lt
 from ..core import transform as tf
 from ..core.component import MOUNT_RULES, ComponentDefinition
-from ..core.library import LibraryError, ReadOnlyLibraryError
+from ..core.edit_lock import HEARTBEAT_MS
+from ..core.library import LibraryError, LockedError, ReadOnlyLibraryError
 from ..core.paths import is_network_path
 from ..core.settings import save_settings
 from ..core.step_io import import_cad
@@ -648,10 +649,12 @@ class LibraryWindow(QWidget):
             lb.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             self.details.addRow("Description", lb)
         self.props.set_properties(d.properties, d.category)
-        locked = self.library.read_only or e.origin != "main"
+        busy = self.library.locks.other(e.uuid) if e.origin == "main" else None
+        locked = self.library.read_only or e.origin != "main" or busy is not None
         self.props.set_read_only(locked)
         self.props_hint.setText("Lecture seule : décochez l'option dans les Paramètres généraux (Ctrl+,)." if self.library.read_only else
                                 "Composant d'un Pack & Go : copiez-le dans la bibliothèque pour le modifier." if e.origin != "main" else
+                                f"En cours de modification par {busy.who()} : consultation seulement." if busy is not None else
                                 "Enregistrées aussitôt dans le composant ; chaque propriété devient une colonne de la Liste.")
 
     def _store_properties(self) -> None:
@@ -666,6 +669,10 @@ class LibraryWindow(QWidget):
         d.properties = new
         try:
             self.library.update_definition(d, keep_thumbnail=True)
+        except LockedError as exc:  # un collègue vient d'ouvrir ce composant
+            QMessageBox.information(self, "Composant en cours de modification", str(exc))
+            self.show_details()
+            return
         except (ReadOnlyLibraryError, LibraryError, OSError) as exc:
             QMessageBox.warning(self, "Propriétés", f"Enregistrement impossible : {exc}")
             self.show_details()
@@ -712,7 +719,23 @@ class LibraryWindow(QWidget):
             QMessageBox.information(self, "Bibliothèque", "La bibliothèque est en lecture seule : modification impossible.\n"
                                                          "Décochez l'option dans les Paramètres généraux (Ctrl+,).")
             return
-        self._open_editor(self.library.shape(uid), self.library.definition(uid), False)
+        d = self.library.definition(uid)
+        busy = self.library.locks.acquire(uid, d.name)  # un collègue l'a ouvert : message, rien n'est verrouillé ici
+        if busy is not None:
+            QMessageBox.information(self, "Composant en cours de modification", busy.message(d.name))
+            self.show_details()
+            return
+        beat = QTimer(self)  # signe de vie : le verrou n'expire pas tant que l'éditeur est ouvert
+        beat.setInterval(HEARTBEAT_MS)
+        beat.timeout.connect(lambda: self.library.locks.touch(uid))
+        beat.start()
+        try:
+            self._open_editor(self.library.shape(uid), d, False)
+        finally:
+            beat.stop()
+            beat.deleteLater()
+            self.library.locks.release(uid)
+            self.show_details()
 
     def edit_selected(self) -> None:
         uid = self.current_uid()

@@ -93,9 +93,16 @@ class SettingsDialog(QDialog):
         f.addWidget(self.access)
         self.read_only = QCheckBox("Ouvrir la bibliothèque réseau en lecture seule (protection des composants validés par l'équipe)")
         self.read_only.setChecked(self.settings.library_read_only)
+        self.read_only.setToolTip("Inutile pour travailler à plusieurs : un composant ouvert par un collègue est réservé "
+                                  "automatiquement. Cochez-la seulement pour un poste qui ne doit jamais rien modifier.")
         f.addWidget(self.read_only)
-        f.addWidget(QLabel("<span style='color:#64748b'>Les composants (.scmp) sont écrits de façon atomique (fichier .tmp puis "
-                           "remplacement) pour éviter toute corruption lors d'accès simultanés.</span>"))
+        shared = QLabel("<span style='color:#64748b'>Travail à plusieurs, sans réglage : un composant ouvert dans l'éditeur est "
+                        "réservé ; un collègue qui veut le modifier au même moment est prévenu (« en cours de modification "
+                        "par … ») et peut seulement le consulter et l'utiliser. La réservation se libère à la fermeture de "
+                        "l'éditeur, ou seule après 5 minutes si le poste a planté. Les composants (.scmp) sont écrits de façon "
+                        "atomique. Les formes partagées sont dans le sous-dossier <i>shapes</i> de ce même dossier.</span>")
+        shared.setWordWrap(True)
+        f.addWidget(shared)
         v.addWidget(g)
         g2 = QGroupBox("Dossiers par défaut")
         f2 = QFormLayout(g2)

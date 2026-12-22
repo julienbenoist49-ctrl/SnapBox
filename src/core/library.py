@@ -18,6 +18,7 @@ from . import geometry as geo
 from . import meshing
 from .bodies import from_shape, hidden_faces
 from .component import ComponentDefinition, now_iso
+from .edit_lock import EditLocks
 from .shape_library import ShapeLibrary
 from .scmp import SCMP_EXT, ScmpError, display_mesh, read_manifest, read_mesh, read_shape, read_thumbnail, write_scmp
 
@@ -28,6 +29,14 @@ class LibraryError(RuntimeError):
 
 class ReadOnlyLibraryError(LibraryError):
     pass
+
+
+class LockedError(LibraryError):
+    """Composant en cours de modification sur un autre poste (verrou d'édition, voir ``edit_lock``)."""
+
+    def __init__(self, info, label: str = ""):
+        super().__init__(info.message(label))
+        self.info = info
 
 
 @dataclass
@@ -61,6 +70,7 @@ class Library:
         self._mesh_cache: dict[str, tuple[tuple[float, int], tuple | None]] = {}
         self.errors: list[str] = []
         self.shapes = ShapeLibrary(self)  # formes de découpe partagées (.sshp)
+        self.locks = EditLocks(self)  # verrous d'édition entre collègues (.locks/)
 
     # ---------------------------------------------------------------- construction
     @classmethod
@@ -186,9 +196,13 @@ class Library:
         return out
 
     # ---------------------------------------------------------------- écriture
-    def _check_writable(self) -> None:
+    def _check_writable(self, uid: str | None = None) -> None:
         if self.read_only:
             raise ReadOnlyLibraryError("La bibliothèque est ouverte en lecture seule.")
+        if uid is not None and uid in self._entries:
+            busy = self.locks.other(uid)
+            if busy is not None:
+                raise LockedError(busy, self._entries[uid].definition.name)
 
     def path_for(self, definition: ComponentDefinition) -> Path:
         existing = self._entries.get(definition.uuid)
@@ -198,8 +212,9 @@ class Library:
 
     def save(self, definition: ComponentDefinition, shape: TopoDS_Shape, thumbnail: bytes | None = None, bump: bool = True,
              mesh: meshing.MeshData | None = None) -> Path:
-        """Compile un composant en ``.scmp`` (écriture atomique) dans la bibliothèque active."""
-        self._check_writable()
+        """Compile un composant en ``.scmp`` (écriture atomique) dans la bibliothèque active. Refusé (:class:`LockedError`)
+        si un collègue le modifie en ce moment."""
+        self._check_writable(definition.uuid)
         definition = definition.copy()
         if bump and definition.uuid in self._entries:
             definition.revision = self._entries[definition.uuid].definition.revision + 1
@@ -239,7 +254,7 @@ class Library:
         return [first[k] for k in sorted(count, key=lambda k: (-count[k], k))]
 
     def delete(self, uid: str) -> None:
-        self._check_writable()
+        self._check_writable(uid)
         entry = self._entries.pop(uid, None)
         self._shape_cache.pop(uid, None)
         self._mesh_cache.pop(uid, None)
