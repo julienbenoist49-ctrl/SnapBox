@@ -640,6 +640,13 @@ class ComponentEditor(QDialog):
         self.c_enable = QCheckBox("Définir un contour d'empreinte (perçage automatique de la paroi support)")
         self.c_enable.toggled.connect(self._cutout_changed)
         v.addWidget(self.c_enable)
+        self.c_auto = QCheckBox("Percer automatiquement la paroi à la pose")
+        self.c_auto.setToolTip(
+            "Posée sur une paroi, une façade ou une platine (Aimant auto, aimant 2 clics, dépôt depuis la bibliothèque), "
+            "la pièce y découpe d'office cette empreinte.\nLa découpe suit la pièce, change de paroi avec elle et "
+            "disparaît avec elle. Supprimer la découpe d'une pièce posée l'en dispense.")
+        self.c_auto.toggled.connect(lambda on: on and not self.c_enable.isChecked() and self.c_enable.setChecked(True))
+        v.addWidget(self.c_auto)
         plane = QLabel("Plan de découpe = point d'ancrage de plaquage (origine, normale = sens de pénétration dans la paroi).")
         plane.setWordWrap(True)
         v.addWidget(plane)
@@ -730,6 +737,9 @@ class ComponentEditor(QDialog):
         self.c_enable.blockSignals(True)
         self.c_enable.setChecked(d.cutout is not None)
         self.c_enable.blockSignals(False)
+        self.c_auto.blockSignals(True)
+        self.c_auto.setChecked(d.cutout is not None and d.cutout.auto)
+        self.c_auto.blockSignals(False)
         self.c_table.blockSignals(True)
         self.c_table.setRowCount(0)
         for feat in (d.cutout.features if d.cutout else []):
@@ -908,7 +918,7 @@ class ComponentEditor(QDialog):
             cut = self._cutout_from_table()
             if cut is not None:
                 d.cutout = CutoutProfile(tf.apply_point(m, cut.origin), tf.normalize(tf.apply_vector(m, cut.normal)),
-                                         tf.normalize(tf.apply_vector(m, cut.xdir)), cut.features)
+                                         tf.normalize(tf.apply_vector(m, cut.xdir)), cut.features, cut.auto)
         ko = self._keepout_from_fields() if self.k_enable.isChecked() else None
         if ko is not None:
             nb = tf.transform_bounds(m, ko.bounds())
@@ -1185,9 +1195,10 @@ class ComponentEditor(QDialog):
                 feats.append(CutoutFeature(shape, vals[0], vals[1], max(0.01, vals[2]), max(0.01, vals[3]), corner_radius=max(0.0, vals[4])))
         a = self._mount_anchor()
         base = self.d.cutout
+        auto = self.c_auto.isChecked()
         if base is not None:
-            return CutoutProfile(base.origin, base.normal, base.xdir, feats)
-        return CutoutProfile(a.origin, tf.normalize(a.normal), a.xdir, feats)
+            return CutoutProfile(base.origin, base.normal, base.xdir, feats, auto)
+        return CutoutProfile(a.origin, tf.normalize(a.normal), a.xdir, feats, auto)
 
     def _cutout_changed(self, *_):
         self._refresh_overlays()

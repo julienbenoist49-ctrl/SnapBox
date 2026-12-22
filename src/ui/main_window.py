@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 from ..core import commands as C
 from ..core import crashlog
 from ..core import geometry as geo
+from ..core import layout_tools as lt
 from ..core.analysis import find_collisions, format_mass
 from ..core.assembly import Group, Part
 from ..core.constraints import SupportRelation
@@ -36,6 +37,7 @@ from .export2d_dialog import Export2DDialog
 from .export_dialog import FORMATS, FORMATS_2D, ExportDialog
 from .icons import app_icon, icon
 from .inspector import Inspector
+from .layout_dialogs import EquipPanelDialog, ImplantListDialog
 from .library_window import LibraryWindow
 from .machining_panel import MachiningPanel
 from .mouse_profiles import PROFILES
@@ -49,16 +51,17 @@ TOOL_ACTIONS = ("move", "mate", "align_hole", "align_edge", "drill", "measure")
 #: barres d'outils indépendantes : (identifiant, titre, actions) ; ``None`` = séparateur. Une commande = un clic.
 TOOLBARS: tuple[tuple[str, str, tuple], ...] = (
     ("project", "Fichier && Projet", ("new", "open", "save", "import_cad", "pack", None, "undo", "redo", None, "settings")),
-    ("library", "Bibliothèque && Générateurs", ("library", "fastener", "plate", "din")),
+    ("library", "Bibliothèque && Générateurs", ("library", "fastener", "plate", "din", "duct")),
     ("assembly", "Assemblage && Aimantation", ("exit_tool", "move", "snap_slide", "lock", "mate", "dims", None, "duplicate", "pattern", "group",
                                               "ungroup", None, "detach", "explode")),
-    ("align", "Alignement Direct", ("align_hole", "align_edge", "center_x", "center_y", "center_z", "distribute", "mirror")),
+    ("align", "Alignement && Implantation", ("align_hole", "align_edge", "center_x", "center_y", "center_z", "distribute", "mirror", None,
+                                            "panel_layout", "bom_layout")),
     ("machining", "Usinage && Mesure", ("drill", "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions")),
     ("display", "Affichage, Coupe && Exports", ("mode_shaded_edges", "mode_wireframe", "mode_xray", "section", "fit", None,
                                                "export", "export2d")),
 )
 TOOLBAR_BREAK = "align"  # disposition d'origine sur deux rangées : celle-ci commence la seconde
-LAYOUT_VERSION = 4  # une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
+LAYOUT_VERSION = 5  # v0.8 : goulotte, gabarit, implantation ; une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
 
 
 def _safe_slot(context: str, slot):
@@ -147,6 +150,12 @@ class MainWindow(QMainWindow):
         A("fastener", "Visserie", "fastener", lambda: self.insert_parts(0), None, "Visserie ISO M2–M10, écrous, rondelles, entretoises")
         A("plate", "Platine…", "plate", lambda: self.insert_parts(1), None, "Platine / façade rectangulaire")
         A("din", "Rail DIN…", "din", lambda: self.insert_parts(2), None, "Rail DIN symétrique 35 mm (EN 60715) : TH 35-7,5 ou TH 35-15")
+        A("duct", "Goulotte…", "duct", lambda: self.insert_parts(3), None, "Goulotte de câblage à peigne, 25 × 40 à 100 × 100 mm")
+        A("panel_layout", "Équiper la platine…", "panel_layout", self.equip_panel, None,
+          "Rails DIN et goulottes posés d'un coup sur la platine sélectionnée (gabarit d'armoire)", short="Équiper")
+        A("bom_layout", "Implanter une liste…", "bom_layout", self.implant_list, None,
+          "Coller une nomenclature (référence, quantité, repère) : les composants de la bibliothèque sont clipsés sur les rails DIN",
+          short="Implanter")
         A("exit_tool", "Retour", "back", self.viewport.exit_tool, None, "Quitter l'outil actif et revenir à la sélection (Échap)")
         A("move", "Déplacer", "move", lambda on: self.viewport.set_tool("move" if on else "select"), "T",
           "Déplacer / Transformer la pièce ou le groupe : flèches, rotations et saisie des valeurs", checkable=True)
@@ -317,7 +326,7 @@ class MainWindow(QMainWindow):
         e.addAction("Réinitialiser couleurs et matière", lambda: self.ctl.selection and self.ctl.run(C.ResetOverrides(list(self.ctl.selection))))
         o = mb.addMenu("&Outils")
         self.align_menu = self._build_align_menu()
-        for k in ("library", "fastener", "plate", "din", None, "move", "snap_slide", "lock", "mate", "rot_minus", "rot_plus", "align_hole", "align_edge",
+        for k in ("library", "fastener", "plate", "din", "duct", "panel_layout", "bom_layout", None, "move", "snap_slide", "lock", "mate", "rot_minus", "rot_plus", "align_hole", "align_edge",
                   "dims", "redim", "align", None, "drill",
                   "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions", None, "exit_tool"):
             if k is None:
@@ -654,6 +663,55 @@ class MainWindow(QMainWindow):
                 if gen == "fastener":
                     self.viewport.set_tool("mate")
 
+    # ---------------------------------------------------------------- implantation (v0.8)
+    def _run_placed(self, items: list[dict], label: str) -> list[str]:
+        from PySide6.QtWidgets import QApplication
+
+        cmd = C.InsertPlacedParts(items, label=label)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            ok = self.ctl.run(cmd, quiet=True)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if ok:
+            self.ctl.select(cmd.created)
+        return cmd.created if ok else []
+
+    def equip_panel(self) -> None:
+        """Rails DIN et goulottes sur la platine sélectionnée, en une commande."""
+        asm = self.ctl.document.assembly
+        sel = [s for s in self.ctl.selection if isinstance(asm.nodes.get(s), Part)]
+        if len(sel) != 1:
+            self.ctl.alert("Équiper la platine : sélectionnez d'abord la platine (une seule pièce).")
+            return
+        dlg = EquipPanelDialog(self.ctl, sel[0], self)
+        if not dlg.exec():
+            return
+        try:
+            plan = lt.equip_plan(self.ctl.document, sel[0], **dlg.options())
+        except lt.LayoutError as exc:
+            self.ctl.alert(f"Équiper la platine : {exc}")
+            return
+        if self._run_placed(plan.items, "Équiper la platine"):
+            self.ctl.status(f"Platine équipée : {plan.summary()}", 8000)
+
+    def implant_list(self) -> None:
+        """Nomenclature collée -> modules de la bibliothèque clipsés sur les rails DIN."""
+        doc = self.ctl.document
+        picked = [s for s in self.ctl.selection if s in doc.assembly.nodes]
+        rails = [r.id for r in lt.find_rails(doc, picked)] if picked else []
+        dlg = ImplantListDialog(self.ctl, rails, self)
+        if not dlg.exec() or not dlg.items:
+            return
+        created = self._run_placed(dlg.items, "Implanter une liste")
+        if created:
+            text = f"{len(created)} module(s) clipsé(s) sur les rails"
+            if dlg.skipped:
+                self.ctl.alert(f"{text} ; {len(dlg.skipped)} ligne(s) non posée(s) : " + " ; ".join(dlg.skipped[:3])
+                               + (" ; …" if len(dlg.skipped) > 3 else ""))
+            else:
+                self.ctl.status(text, 8000)
+
     def _sync_assembly_actions(self) -> None:
         a = self.ctl.settings.assembly
         for action, on in ((self.actions["snap_slide"], a.snap_slide), (self.actions["dims"], a.live_dims)):
@@ -856,6 +914,9 @@ class MainWindow(QMainWindow):
             menu.addAction(self.actions["library"])
             menu.addAction(self.actions["fastener"])
             menu.addAction(self.actions["plate"])
+            menu.addAction(self.actions["din"])
+            menu.addAction(self.actions["duct"])
+            menu.addAction(self.actions["bom_layout"])
             menu.addAction(self.actions["import_cad"])
             menu.addSeparator()
             menu.addAction(self.actions["fit"])

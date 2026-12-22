@@ -64,6 +64,9 @@ _DRAWINGS: dict[str, tuple[str, str]] = {
     "fastener": ("fastener", f'<path {_M} d="M7 3h10v4.5H7z"/><path {_L} d="M9.6 7.5h4.8V19L12 21.5 9.6 19z"/><path {_S} d="M9.6 10.5l4.8 2M9.6 13.5l4.8 2M9.6 16.5l4.8 2"/>'),
     "plate": ("part", f'<path {_L} d="M3 9l9-4 9 4-9 4z"/><path {_M} d="M3 9v3.4l9 4 9-4V9l-9 4z"/><circle {_C} cx="7.6" cy="9" r="1.1"/><circle {_C} cx="16.4" cy="9" r="1.1"/>'),
     "din": ("part", f'<path {_M} d="M2 7h5.4v7.4h9.2V7H22v2.4h-3v7.4H5V9.4H2z"/><path {_T} d="M9.5 19.5h5"/>'),
+    "duct": ("part", f'<path {_L} d="M3 6h3v12h12V6h3v15H3z"/><path {_S} d="M6 9h-3M6 12h-3M6 15h-3M21 9h-3M21 12h-3M21 15h-3"/><path {_M} d="M2.4 4h19.2v2H2.4z"/>'),
+    "panel_layout": ("part", f'<rect {_L} x="3" y="3" width="18" height="18" rx="1"/><path {_M} d="M5.4 7.2h13.2v2.4H5.4zM5.4 14.4h13.2v2.4H5.4z"/><path {_G} d="M5.4 11.9h13.2M5.4 19.1h13.2"/>'),
+    "bom_layout": ("magnet", f'<rect {_L} x="2.6" y="3" width="9" height="12" rx="1"/><path {_S} d="M5 6.6h4.2M5 9.3h4.2M5 12h4.2"/><path {_M} d="M9 17.2h12.4v2.6H9z"/><rect fill="#4f8fc4" stroke="{{c}}" stroke-width="1.3" x="13.6" y="11.6" width="3.2" height="5.6"/><rect fill="#2faa6b" stroke="{{c}}" stroke-width="1.3" x="17.4" y="11.6" width="3.2" height="5.6"/><path {_B} d="M12.4 8.4h4.4l-1.6-1.6M16.8 8.4l-1.6 1.6"/>'),
     # ------------------------------------------------------------ assemblage et aimantation
     "select": ("neutral", f'<path {_L} d="M5 3l14 8-6 2-3 6z"/>'),
     "back": ("fastener", f'<path {_B} d="M10 5l-7 7 7 7M3.5 12H21"/>'),

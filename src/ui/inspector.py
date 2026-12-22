@@ -35,7 +35,7 @@ from ..core import transform as tf
 from ..core.analysis import format_mass
 from ..core.assembly import Group, Part
 from ..core.constraints import MateRelation, SupportRelation
-from ..core.fasteners import SIZES, din_rail_types, fastener_types, lengths_for, type_family
+from ..core.fasteners import SIZES, WIRE_DUCT_SIZES, din_rail_types, fastener_types, lengths_for, type_family
 from ..core.materials import all_materials
 from .icons import icon
 from .numeric import NumberSpin
@@ -413,6 +413,23 @@ class Inspector(QWidget):
             sl.setChecked(bool(p.get("slotted", True)))
             sl.toggled.connect(lambda on: change(slotted=on))
             f.addRow("", sl)
+        elif gen == "wire_duct":
+            size = QComboBox()
+            cur = (int(round(float(p.get("width", 40.0)))), int(round(float(p.get("height", 60.0)))))
+            sizes = list(WIRE_DUCT_SIZES) + ([cur] if cur not in WIRE_DUCT_SIZES else [])
+            for dw, dh in sizes:
+                size.addItem(f"{dw} × {dh} mm", (dw, dh))
+            size.setCurrentIndex(sizes.index(cur))  # findData ne retrouve pas un tuple
+            size.currentIndexChanged.connect(lambda _i: change(width=float(size.currentData()[0]), height=float(size.currentData()[1])))
+            f.addRow("Section", size)
+            s = _spin(float(p.get("length", 300.0)), 20, 3000)
+            _on_commit(s, lambda val: change(length=val))
+            f.addRow("Longueur", s)
+            for key, text in (("fingers", "Peigne (fentes)"), ("cover", "Couvercle")):
+                cb = QCheckBox(text)
+                cb.setChecked(bool(p.get(key, True)))
+                cb.toggled.connect(lambda on, k=key: change(**{k: on}))
+                f.addRow("", cb)
         mat = QComboBox()
         mat.addItem("(par défaut)", "")
         for m in all_materials():

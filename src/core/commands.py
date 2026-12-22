@@ -79,6 +79,7 @@ class CommandStack:
         self.last_command = None
         label, before, after = self._undo.pop()
         self.doc.assembly.restore(before)
+        self.doc.sync_auto_drills()  # un modèle maître recompilé entre-temps : découpes de pose à jour
         self._redo.append((label, before, after))
         self.doc.modified = True
         self.doc.notify("changed", None)
@@ -90,6 +91,7 @@ class CommandStack:
         self.last_command = None
         label, before, after = self._redo.pop()
         self.doc.assembly.restore(after)
+        self.doc.sync_auto_drills()
         self._undo.append((label, before, after))
         self.doc.modified = True
         self.doc.notify("changed", None)
@@ -307,6 +309,35 @@ class InsertGenerated(Command):
         doc.assembly.add(part, self.parent)
         doc.assembly.set_world(part.id, self.world)
         self.created_id = part.id
+
+
+@dataclass
+class InsertPlacedParts(Command):
+    """Pièces créées et posées d'un coup (gabarit de platine, implantation d'une liste) : une seule annulation.
+    ``items`` : dictionnaires de :func:`~.layout_tools.item` (source, générateur ou composant, repère monde, relation)."""
+
+    items: list[dict]
+    label: str = "Implantation"
+    created: list[str] = field(default_factory=list)
+
+    def apply(self, doc) -> None:
+        asm = doc.assembly
+        self.created = []
+        for it in self.items:
+            if it["source"] == "library":
+                part = make_library_part(doc, it["uid"], None, it.get("name"))
+            else:
+                part = make_generated_part(doc, it["generator"], it["params"], None, it.get("name"))
+            asm.add(part)
+            asm.set_world(part.id, it["world"])
+            rel = relation_from_dict(it.get("relation"))
+            if rel is not None and rel.target in asm.nodes:
+                part.constraint = rel
+                if not rel.update_from_world(it["world"], asm.world(rel.target), lambda r, p=part: doc.node_extents(p, r)):
+                    part.constraint = None
+            self.created.append(part.id)
+        if not self.created:
+            raise CommandError("Rien à poser.")
 
 
 @dataclass
@@ -967,7 +998,11 @@ class RemoveOp(Command):
     label: str = "Supprimer l'usinage"
 
     def apply(self, doc) -> None:
-        p = doc.assembly.part(self.part_id)
+        asm = doc.assembly
+        p = asm.part(self.part_id)
+        for op in p.ops:
+            if op.id == self.op_id and op.auto and isinstance(asm.nodes.get(op.linked_instance), Part):
+                asm.part(op.linked_instance).no_auto_drill = True  # sinon la découpe de pose reviendrait aussitôt
         p.ops = [op for op in p.ops if op.id != self.op_id]
 
 
@@ -992,10 +1027,12 @@ class UpdateOp(Command):
 
 
 def support_of(doc, node_id: str) -> str | None:
-    node = doc.assembly.node(node_id)
-    rel = node.constraint
-    if rel is not None and isinstance(doc.assembly.nodes.get(rel.target), Part):
-        return rel.target
+    """Pièce sur laquelle le nœud est posé : la sienne, ou celle du sous-assemblage qui le porte."""
+    asm = doc.assembly
+    for nid in (node_id, *asm.ancestors(node_id)):
+        rel = asm.node(nid).constraint
+        if rel is not None:
+            return rel.target if isinstance(asm.nodes.get(rel.target), Part) else None
     return None
 
 
@@ -1021,6 +1058,8 @@ class DrillFootprint(Command):
         frame = tf.chain(tf.inverse(asm.world(support.id)), asm.world(comp.id), info.cutout.frame())
         op = cutout_op(tf.get_translation(frame), tf.axis_z(frame), tf.axis_x(frame), info.cutout.features,
                        self.clearance, linked_instance=comp.id, label=f"Empreinte {comp.name}")
+        op.auto = info.cutout.auto  # modèle « percé à la pose » : la découpe redevient automatique
+        comp.no_auto_drill = False
         support.ops = [o for o in support.ops if o.linked_instance != comp.id]
         support.ops.append(op)
 

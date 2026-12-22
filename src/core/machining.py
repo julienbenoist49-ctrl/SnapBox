@@ -40,6 +40,7 @@ class MachiningOp:
     features: list[CutoutFeature] = field(default_factory=list)
     clearance: float = 0.0
     linked_instance: str | None = None
+    auto: bool = False  # percée d'office à la pose : suit son composant, change de paroi avec lui, part avec lui
     enabled: bool = True
     params: dict[str, Any] = field(default_factory=dict)  # réglages de l'atelier (ré-édition), sans effet géométrique
     id: str = field(default_factory=lambda: "op_" + uuid.uuid4().hex[:8])
@@ -69,6 +70,8 @@ class MachiningOp:
             d.update(features=[f.to_dict() for f in self.features], clearance=self.clearance)
         if self.linked_instance:
             d["linked_instance"] = self.linked_instance
+        if self.auto:
+            d["auto"] = True  # ignorée par les versions antérieures : l'empreinte y reste une découpe associée ordinaire
         if self.params:
             d["params"] = dict(self.params)
         return d
@@ -92,6 +95,7 @@ class MachiningOp:
             features=[CutoutFeature.from_dict(f) for f in d.get("features", [])],
             clearance=float(d.get("clearance", 0.0)),
             linked_instance=d.get("linked_instance"),
+            auto=bool(d.get("auto", False)),
             enabled=bool(d.get("enabled", True)),
             params=dict(d.get("params") or {}),
         )

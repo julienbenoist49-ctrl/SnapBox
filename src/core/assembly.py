@@ -110,6 +110,7 @@ class Part(Node):
     bodies: list[SubBody] = field(default_factory=list)  # arborescence d'un fichier importé (hors bibliothèque)
     body_visibility: dict[str, bool] = field(default_factory=dict)  # sous-corps affichés ou masqués dans cette instance
     block: bool = False  # figée en bloc : l'arborescence ne montre pas ses sous-corps
+    no_auto_drill: bool = False  # l'utilisateur a supprimé sa découpe de pose : elle n'est plus refaite d'office
 
     @property
     def is_part(self) -> bool:
@@ -368,6 +369,8 @@ class Assembly:
                 d["body_visibility"] = dict(n.body_visibility)
             if n.block:
                 d["block"] = True
+            if n.no_auto_drill:
+                d["no_auto_drill"] = True  # ignorée par les versions antérieures
             d["machining"] = [op.to_dict() for op in n.ops]
         return d
 
@@ -402,6 +405,7 @@ class Assembly:
                 bodies=[SubBody.from_dict(b) for b in d.get("bodies") or []],
                 body_visibility={str(k): bool(v) for k, v in (d.get("body_visibility") or {}).items()},
                 block=bool(d.get("block", False)),
+                no_auto_drill=bool(d.get("no_auto_drill", False)),
                 constraint=relation_from_dict(d.get("constraint")),
                 locked=bool(d.get("locked", False)),
                 dim_refs=_dim_refs(d.get("dim_refs")),

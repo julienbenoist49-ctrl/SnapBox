@@ -202,17 +202,21 @@ class CutoutProfile:
     normal: tf.Vec = (0.0, 0.0, -1.0)  # sens de pénétration dans la paroi support
     xdir: tf.Vec = (1.0, 0.0, 0.0)
     features: list[CutoutFeature] = field(default_factory=list)
+    auto: bool = False  # v0.8 : percée d'office dans la paroi support dès la pose (``Document.sync_auto_drills``)
 
     def frame(self) -> tf.Mat:
         return tf.from_frame(self.origin, self.xdir, self.normal)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d = {
             "origin": list(self.origin),
             "normal": list(self.normal),
             "xdir": list(self.xdir),
             "features": [f.to_dict() for f in self.features],
         }
+        if self.auto:
+            d["auto"] = True  # clé ignorée par les versions antérieures (schema_version 1 inchangé)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any] | None) -> "CutoutProfile | None":
@@ -223,6 +227,7 @@ class CutoutProfile:
             normal=tf.normalize(_v(d.get("normal"), (0, 0, -1))),
             xdir=tf.normalize(_v(d.get("xdir"), (1, 0, 0))),
             features=[CutoutFeature.from_dict(f) for f in d.get("features", [])],
+            auto=bool(d.get("auto", False)),
         )
 
 

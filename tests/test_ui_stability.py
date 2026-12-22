@@ -1228,3 +1228,132 @@ def test_lock_button_freezes_parts_against_every_gesture(tmp_path):
         win.actions["rot_minus"].trigger(); g.pump(); assert g.doc.stack.undo_label == "Pivoter de -90°"
         assert not g.crash_log()
     """.replace("%TMP%", str(tmp_path).replace("\\", "/")))
+
+
+def test_auto_drill_checkbox_in_editor_and_placement(tmp_path):
+    """v0.8 : « Percer automatiquement la paroi à la pose » cochée dans l'éditeur (vraie bibliothèque) ; le composant posé
+    perce sa platine, la découpe suit la cote, disparaît avec la pièce et revient avec Annuler."""
+    run(tmp_path, """
+        from PySide6.QtCore import QTimer
+        from src.ui.component_editor import ComponentEditor
+        uid = g.lib.search("RJ45")[0].uuid
+        lw = win.show_library(); g.pump()
+        seen = {}
+        def drive():
+            ed = QApplication.activeModalWidget()
+            try:
+                assert isinstance(ed, ComponentEditor), ed
+                seen["before"] = (ed.c_enable.isChecked(), ed.c_auto.isChecked())
+                ed.c_auto.click(); g.pump()
+                seen["after"] = (ed.c_enable.isChecked(), ed.c_auto.isChecked())
+                ed.compile()
+            except Exception as exc:
+                seen["error"] = repr(exc); ed.reject()
+        QTimer.singleShot(150, drive)
+        lw.open_editor_for(uid); g.pump(50)
+        assert "error" not in seen, seen
+        assert seen["before"] == (True, False) and seen["after"] == (True, True), seen
+        assert g.lib.definition(uid).cutout.auto
+        lw.close(); g.pump()
+        plate = g.plate(160, 100, 3, (0, 0, 0))
+        topo = g.doc.provider.topology(g.doc.assembly.part(plate))
+        top = max((f for f in topo.face_infos() if f.kind == "plane"), key=lambda f: (round(f.normal[2], 6), f.area))
+        rj = ctl.insert_library(uid, tf.translation(0, 0, 30)); g.pump()
+        ops = lambda: g.doc.assembly.part(plate).ops
+        assert not ops(), "posé en l'air : rien n'est percé"
+        anchor = next(a for a in g.doc.provider.info(g.doc.assembly.part(rj)).anchors if a.kind == "mount")
+        x = top.xdir or tf.any_perpendicular(top.normal)
+        ctl.run(C.MateNodes(rj, (anchor.origin, anchor.normal, anchor.xdir), plate, (top.center, top.normal, x),
+                            support=(top.center, top.normal, x, top.uv_bounds))); g.pump()
+        assert len(ops()) == 1 and ops()[0].auto and ops()[0].linked_instance == rj, ops()
+        o0 = ops()[0].origin
+        ctl.run(C.SetRelation(rj, {"du": 30.0, "dv": 25.0})); g.pump()
+        assert len(ops()) == 1 and ops()[0].origin != o0, "la découpe suit le composant"
+        ctl.select([rj]); ctl.delete_selection(); g.pump(); assert not ops(), "supprimé : la paroi est rebouchée"
+        ctl.undo(); g.pump(); assert len(ops()) == 1 and ops()[0].linked_instance == rj
+        assert not g.crash_log()
+    """)
+
+
+def test_wire_duct_equip_panel_and_implant_list(tmp_path):
+    """v0.8 : goulotte (dialogue et inspecteur), « Équiper la platine » (refus si trop petite, une annulation) et
+    « Implanter une liste » sur le rail sélectionné (aperçu ligne par ligne, repères, ligne introuvable signalée)."""
+    run(tmp_path, """
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QComboBox, QDialogButtonBox
+        from src.ui.dialogs import PartsDialog
+        from src.ui.layout_dialogs import EquipPanelDialog, ImplantListDialog
+        pd = PartsDialog(ctl.settings, win, 3); pd.show(); g.pump()
+        gen, p = pd.value(); assert gen == "wire_duct" and (p["width"], p["height"]) == (40.0, 60.0), p
+        pd._update_preview(); assert "Goulotte 40x60" in pd.desc.text(), pd.desc.text(); pd.reject(); g.pump()
+        duct = ctl.insert_generated("wire_duct", {"width": 40.0, "height": 60.0, "length": 300.0}); g.pump()
+        ctl.select([duct]); g.pump(30)
+        combo = next(c for c in win.inspector.findChildren(QComboBox) if c.isVisible() and c.findText("60 × 80 mm") >= 0)
+        assert combo.currentText() == "40 × 60 mm", combo.currentText()
+        combo.setCurrentIndex(combo.findText("60 × 80 mm")); g.pump(30)
+        assert g.doc.assembly.part(duct).source.params["width"] == 60.0 and g.doc.assembly.part(duct).source.params["height"] == 80.0
+        ctl.undo(); g.pump(); ctl.undo(); g.pump(); assert duct not in g.doc.assembly.nodes
+        # gabarit : rien de sélectionné -> message, pas de dialogue
+        plate = g.plate(600, 800, 3, (0, 0, 0)); v.view("top"); v.fit()
+        ctl.select([]); win.actions["panel_layout"].trigger(); g.pump()
+        assert g.alerts and "sélectionnez" in g.alerts[-1], g.alerts
+        ctl.select([plate]); g.pump()
+        seen = {}
+        def drive_equip():
+            dlg = QApplication.activeModalWidget()
+            try:
+                assert isinstance(dlg, EquipPanelDialog), dlg
+                ok = dlg.buttons.button(QDialogButtonBox.Ok)
+                dlg.rows.setValue(12); g.pump()
+                seen["refused"] = (ok.isEnabled(), dlg.summary.text())
+                dlg.rows.setValue(3); g.pump()
+                seen["summary"] = dlg.summary.text()
+                ok.click()
+            except Exception as exc:
+                seen["error"] = repr(exc); dlg.reject()
+        QTimer.singleShot(150, drive_equip)
+        win.actions["panel_layout"].trigger(); g.pump(50)
+        assert "error" not in seen, seen
+        assert not seen["refused"][0] and "hauteur" in seen["refused"][1], seen
+        assert "3 rail(s) de 500 mm" in seen["summary"] and "6 goulotte(s)" in seen["summary"], seen
+        asm = g.doc.assembly
+        made = list(ctl.selection)
+        assert len(made) == 9 and all(asm.node(n).constraint.target == plate for n in made)
+        rails = [n for n in made if asm.node(n).source.generator == "din_rail"]
+        assert g.doc.stack.undo_label == "Équiper la platine"
+        ctl.undo(); g.pump(); assert not any(n in asm.nodes for n in made), "une seule annulation"
+        ctl.redo(); g.pump(); assert all(n in asm.nodes for n in made)
+        # module DIN d'essai, puis liste implantée sur le rail du haut sélectionné
+        uid = g.lib.search("contrôleur")[0].uuid
+        d = g.lib.definition(uid).copy(); d.mount_rules = ["rail"]; d.reference = "MOD-DIN-60"
+        g.lib.update_definition(d, keep_thumbnail=True); ctl.master_updated({uid})
+        top_rail = max(rails, key=lambda r: g.bounds(r)[4])
+        ctl.select([top_rail]); g.pump()
+        def drive_list():
+            dlg = QApplication.activeModalWidget()
+            try:
+                assert isinstance(dlg, ImplantListDialog), dlg
+                seen["selected"] = dlg.on_selected.isChecked()
+                dlg.text.setPlainText("Repère;Réf;Qté\\nA1, A2;mod din 60;2\\nX9;inconnu;1\\n")
+                dlg._timer.stop(); dlg._update()
+                t = dlg.table
+                seen["rows"] = [[t.item(r, c).text() for c in range(t.columnCount())] for r in range(t.rowCount())]
+                seen["summary"] = dlg.summary.text()
+                dlg.buttons.button(QDialogButtonBox.Ok).click()
+            except Exception as exc:
+                seen["error"] = repr(exc); dlg.reject()
+        QTimer.singleShot(150, drive_list)
+        win.actions["bom_layout"].trigger(); g.pump(50)
+        assert "error" not in seen, seen
+        assert seen["selected"], "le rail sélectionné est proposé d'office"
+        (a, x9) = seen["rows"]
+        assert a[1:4] == ["A1, A2", "mod din 60", "2"] and a[5] == "rail 1", a
+        assert x9[4] == "introuvable" and "introuvable" in x9[5], x9
+        assert "2 module(s)" in seen["summary"] and "1 ligne(s) non posée(s)" in seen["summary"], seen["summary"]
+        mods = list(ctl.selection)
+        assert len(mods) == 2 and [asm.node(m).name.split(" – ")[0] for m in mods] == ["A1", "A2"]
+        assert all(asm.node(m).constraint.target == top_rail for m in mods)
+        assert "1 ligne(s) non posée(s)" in g.alerts[-1] and "inconnu" in g.alerts[-1], g.alerts[-1]
+        ctl.undo(); g.pump(); assert not any(m in asm.nodes for m in mods)
+        assert not g.crash_log()
+    """)

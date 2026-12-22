@@ -1,4 +1,4 @@
-"""Générateurs paramétriques légers : visserie ISO (M2..M10), platines/façades et rails DIN 35 mm.
+"""Générateurs paramétriques légers : visserie ISO (M2..M10), platines/façades, rails DIN 35 mm et goulottes de câblage.
 
 Les pièces sont des primitives B-Rep propres, sans hélice de filetage (exports légers, rendu fluide).
 Repère local des fixations : plan d'appui sous tête en z = 0, tige vers -Z.
@@ -350,4 +350,56 @@ def build_din_rail(params: dict[str, Any]) -> GeneratedPart:
     )
 
 
-GENERATORS = {"fastener": build_fastener, "plate": build_plate, "din_rail": build_din_rail}
+# ------------------------------------------------------------------ goulotte de câblage
+WIRE_DUCT_SIZES = ((25, 40), (25, 60), (40, 40), (40, 60), (40, 80), (60, 60), (60, 80), (80, 60), (80, 80), (100, 80),
+                   (100, 100))  # largeur × hauteur usuelles (mm)
+DUCT_SLOT = 4.0  # fente entre deux doigts du peigne
+DUCT_PITCH = 12.0  # pas des fentes
+
+
+def duct_wall(width: float) -> float:
+    return 1.6 if width < 40 else 2.0
+
+
+def build_wire_duct(params: dict[str, Any]) -> GeneratedPart:
+    """Goulotte en U à peigne : longueur en X, largeur en Y, dos sur Z = 0, ouverture (ou couvercle) vers +Z."""
+    w = float(params.get("width", 40.0))
+    h = float(params.get("height", 60.0))
+    length = float(params.get("length", 300.0))
+    fingers = bool(params.get("fingers", True))
+    cover = bool(params.get("cover", True))
+    mat = _mat(params, "Plastique gris")
+    e = duct_wall(w)
+    if w <= 2 * e + 1 or h <= e + 1 or length <= 1:
+        raise geo.GeometryError("goulotte trop petite")
+    body = geo.box_centered(length, w, h)
+    tools = [geo.box_centered(length + 2.0, w - 2 * e, h, z0=e)]
+    if fingers:
+        z0 = e + min(12.0, h * 0.3)  # les doigts partent au-dessus du fond
+        n = int(math.floor((length - 2 * DUCT_PITCH) / DUCT_PITCH / 2.0))
+        for i in range(-n, n + 1):
+            tools.append(geo.box_centered(DUCT_SLOT, w + 2.0, h - z0 + 1.0, z0=z0, center=(i * DUCT_PITCH, 0.0)))
+    body = geo.safe_cut(body, tools)
+    top = h
+    if cover:
+        lid = geo.box_centered(length, w, 2.0, z0=h)  # même largeur que le corps : deux goulottes se touchent sans chevauchement
+        body = geo.make_compound([body, lid])
+        top = h + 2.0
+    anchors = [
+        Anchor("Dos de la goulotte (montage)", (0, 0, 0), (0, 0, -1), (1, 0, 0), "mount"),
+        Anchor("Dessus", (0, 0, top), (0, 0, 1), (1, 0, 0), "mount"),
+    ]
+    size = f"{_fmt(w)}x{_fmt(h)}"
+    return GeneratedPart(
+        shape=body,
+        name=f"Goulotte {size} L={_fmt(length)} mm{' à couvercle' if cover else ''} – {mat.name}",
+        category="Goulotte",
+        reference=f"GOU-{size}-{_fmt(length)}",
+        material=mat.name,
+        body_color=mat.rgba,
+        density=mat.density,
+        anchors=anchors,
+    )
+
+
+GENERATORS = {"fastener": build_fastener, "plate": build_plate, "din_rail": build_din_rail, "wire_duct": build_wire_duct}

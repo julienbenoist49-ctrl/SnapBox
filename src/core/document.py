@@ -563,6 +563,7 @@ class Document:
             world = self.relation_world(node)
             if world is not None:
                 asm.set_world(nid, world)
+        self.sync_auto_drills()
         self.refresh_linked_ops()
         return broken
 
@@ -612,6 +613,41 @@ class Document:
                     extra.append(n.id)
                     changed = True
         return extra
+
+    def sync_auto_drills(self) -> None:
+        """Perçage à la pose : un composant dont le modèle maître coche « Percer automatiquement la paroi à la pose » a
+        toujours sa découpe dans sa paroi support actuelle. Elle change de paroi avec lui et disparaît avec lui ;
+        l'instance dont l'utilisateur a supprimé la découpe (``no_auto_drill``) n'est plus percée d'office."""
+        from .commands import support_of
+        from .machining import cutout_op
+
+        asm = self.assembly
+        parts = list(asm.parts())
+        wanted: dict[str, str] = {}  # composant -> paroi support à percer
+        for p in parts:
+            if p.no_auto_drill or p.source.kind != "library":
+                continue
+            cutout = self.provider.info(p).cutout
+            if cutout is None or not cutout.auto or not cutout.features:
+                continue
+            sup = support_of(self, p.id)
+            if sup is not None and sup != p.id:
+                wanted[p.id] = sup
+        for part in parts:
+            if any(op.auto and wanted.get(op.linked_instance) != part.id for op in part.ops):
+                part.ops = [op for op in part.ops if not (op.auto and wanted.get(op.linked_instance) != part.id)]
+        clearance = self.settings.fabrication.cutout_clearance
+        for cid, sid in wanted.items():
+            support = asm.part(sid)
+            if any(op.linked_instance == cid for op in support.ops):
+                continue  # déjà percée (d'office, ou par « Percer l'empreinte »)
+            comp = asm.part(cid)
+            cutout = self.provider.info(comp).cutout
+            frame = tf.chain(tf.inverse(asm.world(sid)), asm.world(cid), cutout.frame())
+            op = cutout_op(tf.get_translation(frame), tf.axis_z(frame), tf.axis_x(frame), cutout.features, clearance,
+                           linked_instance=cid, label=f"Empreinte à la pose : {comp.name}")
+            op.auto = True
+            support.ops.append(op)
 
     def refresh_linked_ops(self) -> None:
         """Empreintes associatives : suivent la position et le profil du composant source."""

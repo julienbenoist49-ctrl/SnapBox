@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from ..core import commands as C
 from ..core import geometry as geo
 from ..core import transform as tf
-from ..core.fasteners import din_rail_types, SIZES, fastener_types, generate, lengths_for, type_family
+from ..core.fasteners import WIRE_DUCT_SIZES, din_rail_types, SIZES, fastener_types, generate, lengths_for, type_family
 from ..core.materials import all_materials
 from ..core.thumbnail import render_mesh_png
 from .icons import icon
@@ -59,7 +59,7 @@ class PartsDialog(QDialog):
 
     def __init__(self, settings, parent=None, tab: int = 0):
         super().__init__(parent)
-        self.setWindowTitle("Visserie & Platines / Rails DIN")
+        self.setWindowTitle("Visserie & Platines / Rails DIN / Goulottes")
         self.setWindowIcon(icon("fastener"))
         self.settings = settings
         self.result_value: tuple[str, dict] | None = None
@@ -73,6 +73,7 @@ class PartsDialog(QDialog):
         self.tabs.addTab(self._fastener_tab(), icon("fastener"), "Visserie")
         self.tabs.addTab(self._plate_tab(), icon("plate"), "Platine / façade")
         self.tabs.addTab(self._rail_tab(), icon("din"), "Rail DIN 35")
+        self.tabs.addTab(self._duct_tab(), icon("duct"), "Goulotte")
         self.tabs.setCurrentIndex(tab)
         self.tabs.currentChanged.connect(lambda _i: self._schedule())
         left.addWidget(self.tabs)
@@ -185,8 +186,43 @@ class PartsDialog(QDialog):
         self.r_mat.currentIndexChanged.connect(lambda _i: self._schedule())
         return w
 
+    def _duct_tab(self) -> QWidget:
+        w = QWidget()
+        f = QFormLayout(w)
+        self.d_size = QComboBox()
+        for dw, dh in WIRE_DUCT_SIZES:
+            self.d_size.addItem(f"{dw} × {dh} mm (largeur × hauteur)", (dw, dh))
+        self.d_size.setCurrentIndex(WIRE_DUCT_SIZES.index((40, 60)))  # findData ne retrouve pas un tuple
+        self.d_len = _spin(300.0, 20, 3000)
+        self.d_fingers = QCheckBox("Peigne (fentes de 4 mm au pas de 12)")
+        self.d_fingers.setChecked(True)
+        self.d_cover = QCheckBox("Avec couvercle")
+        self.d_cover.setChecked(True)
+        self.d_mat = _material_combo("Plastique gris")
+        f.addRow("Section", self.d_size)
+        f.addRow("Longueur", self.d_len)
+        f.addRow("", self.d_fingers)
+        f.addRow("", self.d_cover)
+        f.addRow("Matière", self.d_mat)
+        hint = QLabel("Posée à plat sur la platine, longueur en X : l'Aimant auto la colle contre les rails et les autres goulottes.")
+        hint.setWordWrap(True)
+        f.addRow(hint)
+        self.d_size.currentIndexChanged.connect(lambda _i: self._schedule())
+        self.d_len.valueChanged.connect(lambda _v: self._schedule())
+        self.d_fingers.toggled.connect(lambda _v: self._schedule())
+        self.d_cover.toggled.connect(lambda _v: self._schedule())
+        self.d_mat.currentIndexChanged.connect(lambda _i: self._schedule())
+        return w
+
     def value(self) -> tuple[str, dict]:
         i = self.tabs.currentIndex()
+        if i == 3:
+            dw, dh = self.d_size.currentData()
+            p = {"width": float(dw), "height": float(dh), "length": self.d_len.value(),
+                 "fingers": self.d_fingers.isChecked(), "cover": self.d_cover.isChecked()}
+            if self.d_mat.currentData():
+                p["material"] = self.d_mat.currentData()
+            return "wire_duct", p
         if i == 0:
             p = {"type": self.f_type.currentData(), "size": self.f_size.currentText()}
             if self.f_len.isEnabled() and self.f_len.currentData() is not None:
