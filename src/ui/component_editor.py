@@ -314,7 +314,10 @@ class ComponentEditor(QDialog):
             self.tabs.setCurrentWidget(self.bodies_tab)
         self.vtk.Initialize()
         self.vtk.Start()
-        self.resize(1240, 780)  # la création de la fenêtre OpenGL native a ramené la boîte à sa taille minimale
+        # la création de la fenêtre OpenGL native a ramené la boîte à sa taille minimale ; sur un petit écran
+        # (1024 px, 1366 × 768) la fenêtre doit tenir entière, sinon Windows la rogne après coup
+        avail = self.screen().availableSize()
+        self.resize(min(1240, avail.width() - 40), min(780, avail.height() - 60))
         self._view("iso")
 
     # ================================================================ aperçu
