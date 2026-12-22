@@ -22,7 +22,7 @@ from ..core import commands as C
 from ..core import crashlog
 from ..core import geometry as geo
 from ..core import layout_tools as lt
-from ..core.analysis import find_collisions, format_mass
+from ..core.analysis import find_collisions
 from ..core.assembly import Group, Part
 from ..core.constraints import SupportRelation
 from ..core.library import Library
@@ -32,7 +32,7 @@ from ..core.project import SASM_EXT, SASMZ_EXT
 from ..core.scmp import SCMP_EXT
 from ..core.step_io import CAD_EXTENSIONS
 from ..render.scene import DISPLAY_MODES
-from .dialogs import CollisionsDialog, DuplicateDialog, MeasureDialog, MirrorDialog, PartsDialog, PatternDialog
+from .dialogs import CollisionsDialog, DuplicateDialog, MirrorDialog, PartsDialog, PatternDialog
 from .export2d_dialog import Export2DDialog
 from .export_dialog import FORMATS, FORMATS_2D, ExportDialog
 from .icons import app_icon, icon
@@ -56,12 +56,12 @@ TOOLBARS: tuple[tuple[str, str, tuple], ...] = (
                                               "ungroup", None, "detach", "explode")),
     ("align", "Alignement && Implantation", ("align_hole", "align_edge", "center_x", "center_y", "center_z", "distribute", "mirror", None,
                                             "panel_layout", "bom_layout")),
-    ("machining", "Usinage && Mesure", ("drill", "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions")),
+    ("machining", "Usinage && Mesure", ("drill", "shape_editor", "footprint", "fastener_holes", None, "measure", "collisions")),
     ("display", "Affichage, Coupe && Exports", ("mode_shaded_edges", "mode_wireframe", "mode_xray", "section", "fit", None,
                                                "export", "export2d")),
 )
 TOOLBAR_BREAK = "align"  # disposition d'origine sur deux rangées : celle-ci commence la seconde
-LAYOUT_VERSION = 5  # v0.8 : goulotte, gabarit, implantation ; une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
+LAYOUT_VERSION = 6  # v0.9 : plus de bouton Masse ; une disposition enregistrée par une autre version (ruban unique) est ignorée, pas mélangée
 
 
 def _safe_slot(context: str, slot):
@@ -95,7 +95,6 @@ class MainWindow(QMainWindow):
         self._dock_was_hidden = False
         self.library_window: LibraryWindow | None = None
         self.export2d: Export2DDialog | None = None
-        self.measure_dialog = MeasureDialog(self)
         self.collisions_dialog = CollisionsDialog(self)
         self.collisions_dialog.pairSelected.connect(lambda ids: self.ctl.select(ids))
         self.collisions_dialog.finished.connect(lambda _r: self.viewport.set_collision_tints([]))
@@ -212,7 +211,6 @@ class MainWindow(QMainWindow):
         A("fastener_holes", "Perçage vis", "op_hole", lambda: c.drill_fastener(), None, "Percer les trous de passage d'une vis aimantée", short="Trous vis")
         A("measure", "Mesurer", "measure", lambda on: self.viewport.set_tool("measure" if on else "select"), "Shift+M",
           "Pied à coulisse : distance, entraxe, diamètres", checkable=True)
-        A("mass", "Masse / CdG", "mass", self.show_mass, None, "Masse totale et centre de gravité", short="Masse")
         A("section", "Coupe", "section", lambda on: self.viewport.section_check.setChecked(on), None, "Plan de coupe dynamique", checkable=True)
         self.mode_actions = {}
         modes = QActionGroup(self)
@@ -328,7 +326,7 @@ class MainWindow(QMainWindow):
         self.align_menu = self._build_align_menu()
         for k in ("library", "fastener", "plate", "din", "duct", "panel_layout", "bom_layout", None, "move", "snap_slide", "lock", "mate", "rot_minus", "rot_plus", "align_hole", "align_edge",
                   "dims", "redim", "align", None, "drill",
-                  "shape_editor", "footprint", "fastener_holes", None, "measure", "mass", "collisions", None, "exit_tool"):
+                  "shape_editor", "footprint", "fastener_holes", None, "measure", "collisions", None, "exit_tool"):
             if k is None:
                 o.addSeparator()
             elif k == "align":
@@ -370,9 +368,9 @@ class MainWindow(QMainWindow):
     def _create_status(self) -> None:
         sb = self.statusBar()
         self.sel_label = QLabel()
-        self.mass_label = QLabel()
+        self.count_label = QLabel()
         self.lib_label = QLabel()
-        for w in (self.sel_label, self.mass_label, self.lib_label):
+        for w in (self.sel_label, self.count_label, self.lib_label):
             w.setContentsMargins(8, 0, 8, 0)
             sb.addPermanentWidget(w)
         self._update_status()
@@ -451,8 +449,7 @@ class MainWindow(QMainWindow):
             self.sel_label.setText(f"Sélection : {node.name}")
         else:
             self.sel_label.setText(f"Sélection : {n} élément(s)" if n else "Aucune sélection")
-        mass, _cog = c.document.total_mass()
-        self.mass_label.setText(f"Masse : {format_mass(mass)}  ·  {sum(1 for _ in asm.parts())} pièce(s)")
+        self.count_label.setText(f"{sum(1 for _ in asm.parts())} pièce(s)")
         lib = c.library
         state = "lecture seule" if lib.read_only else "lecture/écriture"
         self.lib_label.setText(f"Bibliothèque : {len(lib)} composant(s), {state}")
@@ -827,31 +824,6 @@ class MainWindow(QMainWindow):
             return
         if not self.viewport.edit_operation(part_id, op_id):
             self.ctl.opSelected.emit(part_id, op_id)  # empreinte liée à un composant : réglages dans l'inspecteur
-
-    def show_mass(self) -> None:
-        doc = self.ctl.document
-        parts = self.ctl.selected_parts() or [p for p in doc.assembly.parts() if doc.assembly.is_visible(p.id)]
-        lines = []
-        total = 0.0
-        cx = cy = cz = 0.0
-        from ..core import transform as tf
-
-        for p in parts:
-            m = doc.provider.mass_grams(p)
-            vol, c = doc.provider.volume(p)
-            wc = tf.apply_point(doc.assembly.world(p.id), c)
-            total += m
-            cx += m * wc[0]
-            cy += m * wc[1]
-            cz += m * wc[2]
-            lines.append(f"{p.name} : {format_mass(m)}  ({vol / 1000.0:.2f} cm³)")
-        if total > 0:
-            cog = (cx / total, cy / total, cz / total)
-            head = [f"Masse totale : {format_mass(total)}", f"Centre de gravité : X {cog[0]:.2f}  Y {cog[1]:.2f}  Z {cog[2]:.2f} mm", ""]
-        else:
-            head = ["Aucune pièce"]
-        self.measure_dialog.setWindowTitle("Masse & centre de gravité")
-        self.measure_dialog.show_lines(head + lines)
 
     def check_collisions(self) -> None:
         from PySide6.QtWidgets import QApplication

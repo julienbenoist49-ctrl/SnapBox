@@ -3,13 +3,16 @@
 Deux modes d'affichage : **Vignettes** (miniatures) et **Liste** (tableau dense : colonnes choisies, tri, un filtre par
 colonne). Les propriétés personnalisées d'un composant (tension de bobine, courant de contact…) s'éditent dans le
 panneau de droite et deviennent des colonnes de la liste.
+
+À gauche, les catégories et leurs sous-catégories (« Connecteur-Test ▸ Douille-4mm ») : une catégorie montre tout son
+contenu, une sous-catégorie seulement le sien. Clic droit sur un composant : le ranger dans une sous-catégorie.
 """
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QMimeData, QSize, QSortFilterProxyModel, Qt, QTimer, Signal
-from PySide6.QtGui import QDrag, QIcon, QKeySequence, QPixmap, QShortcut, QStandardItem, QStandardItemModel
+from PySide6.QtCore import QMimeData, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QDrag, QIcon, QKeySequence, QPixmap, QShortcut, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -18,6 +21,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -31,6 +35,8 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QTableView,
     QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -50,6 +56,7 @@ from .properties_editor import PropertiesEditor
 
 MIME = "application/x-snapbox-component"
 UID_ROLE = Qt.UserRole + 1
+CAT_ROLE, SUB_ROLE = Qt.UserRole, Qt.UserRole + 1  # arbre des catégories
 
 
 def _drag_component(widget, uid: str | None, pixmap: QPixmap | None) -> None:
@@ -233,6 +240,7 @@ class LibraryWindow(QWidget):
         self.badge = QLabel()
         top.addWidget(self.badge)
         for text, ic, fn, tip in (
+            ("Ouvrir le dossier", "open", self.open_folder, "Afficher dans l'Explorateur le dossier où sont enregistrés les composants (.scmp)"),
             ("Actualiser", "refresh", self.refresh, "Recharger les composants créés ou modifiés par vos collègues (F5)"),
             ("Paramètres…", "settings", self.settingsRequested.emit, "Changer le répertoire (local ou réseau)"),
         ):
@@ -293,15 +301,23 @@ class LibraryWindow(QWidget):
             self.actions[key] = b
         lay.addLayout(bar)
         split = QSplitter()
-        self.categories = QListWidget()
-        self.categories.setMaximumWidth(200)
-        self.categories.currentRowChanged.connect(lambda _r: self.populate())
+        self.categories = QTreeWidget()
+        self.categories.setObjectName("libraryCategories")
+        self.categories.setHeaderHidden(True)
+        self.categories.setIndentation(14)
+        self.categories.setMaximumWidth(240)
+        self.categories.setToolTip("Une catégorie montre tout son contenu, une sous-catégorie seulement le sien.\n"
+                                   "Clic droit sur un composant : « Ranger dans… » une sous-catégorie.")
+        self.categories.currentItemChanged.connect(lambda _c, _p: self.populate())
+        self.categories.itemClicked.connect(lambda it, _c: it.setExpanded(True))  # un clic sur la catégorie montre ses dossiers
         split.addWidget(self.categories)
         # vues : vignettes ou liste
         self.stack = QStackedWidget()
         self.list = _ComponentList()
         self.list.itemDoubleClicked.connect(lambda it: self.insertRequested.emit(it.data(Qt.UserRole)))
         self.list.currentItemChanged.connect(lambda _c, _p: self.show_details())
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self._grid_menu)
         self.stack.addWidget(self.list)
         table_page = QWidget()
         tv = QVBoxLayout(table_page)
@@ -322,6 +338,8 @@ class LibraryWindow(QWidget):
             lambda pos: self.columns_menu().exec(self.table.horizontalHeader().mapToGlobal(pos)))
         self.table.horizontalHeader().sectionResized.connect(lambda *_a: self._remember_layout.start())
         self.table.horizontalHeader().sectionMoved.connect(lambda *_a: self._remember_layout.start())
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
         self.stack.addWidget(table_page)
         split.addWidget(self.stack)
         # détails + propriétés personnalisées
@@ -434,39 +452,68 @@ class LibraryWindow(QWidget):
         self._update_source()
         if not keep_categories:
             self._pixmaps.clear()
-            current = self.categories.currentItem().text() if self.categories.currentItem() else None
-            self.categories.blockSignals(True)
-            self.categories.clear()
-            self.categories.addItem(QListWidgetItem(icon("library"), "Toutes"))
-            for c in self.library.categories():
-                self.categories.addItem(QListWidgetItem(icon("folder"), c))
-            items = self.categories.findItems(current, Qt.MatchExactly) if current else []
-            self.categories.setCurrentItem(items[0] if items else self.categories.item(0))
-            self.categories.blockSignals(False)
-        cat = self.categories.currentItem().text() if self.categories.currentItem() else "Toutes"
-        cat = None if cat == "Toutes" else cat
+            self._fill_categories()
+        cat, sub = self.current_category()
         selected = self.current_uid()
-        self._fill_grid(cat)
-        self._fill_table(cat)
+        self._fill_grid(cat, sub)
+        self._fill_table(cat, sub)
         self._select_uid(selected)
         if self.current_uid() is None:
             self._select_first()
         self.show_details()
         self._update_footer()
 
-    def _fill_grid(self, cat: str | None) -> None:
+    def current_category(self) -> tuple[str | None, str | None]:
+        """(catégorie, sous-catégorie) choisies à gauche ; ``None`` : toutes."""
+        it = self.categories.currentItem()
+        return (it.data(0, CAT_ROLE) or None, it.data(0, SUB_ROLE) or None) if it is not None else (None, None)
+
+    def _fill_categories(self) -> None:
+        """Arbre catégorie ▸ sous-catégorie ; le choix en cours et les catégories dépliées sont repris."""
+        cat, sub = self.current_category()
+        tree = self.categories
+        opened = {tree.topLevelItem(i).data(0, CAT_ROLE) for i in range(tree.topLevelItemCount()) if tree.topLevelItem(i).isExpanded()}
+        tree.blockSignals(True)
+        tree.clear()
+
+        def add(parent, text: str, ic: str, c: str, s: str) -> QTreeWidgetItem:
+            it = QTreeWidgetItem(parent, [text])
+            it.setIcon(0, icon(ic))
+            it.setData(0, CAT_ROLE, c)
+            it.setData(0, SUB_ROLE, s)
+            return it
+
+        current = every = add(tree, "Toutes", "library", "", "")
+        for c in self.library.categories():
+            top = add(tree, c, "folder", c, "")
+            if c == cat:
+                current = top
+            for s in self.library.subcategories(c):
+                child = add(top, s, "folder", c, s)
+                if (c, s) == (cat, sub):
+                    current = child
+            top.setExpanded(c in opened or current.parent() is top)
+        tree.setRootIsDecorated(any(tree.topLevelItem(i).childCount() for i in range(tree.topLevelItemCount())))
+        tree.setCurrentItem(current or every)
+        tree.blockSignals(False)
+
+    def _fill_grid(self, cat: str | None, sub: str | None = None) -> None:
         self.list.blockSignals(True)
         self.list.clear()
-        for e in self.library.search(self.search.text(), cat):
+        for e in self.library.search(self.search.text(), cat, sub):
             d = e.definition
             it = QListWidgetItem(d.name)
             it.setData(Qt.UserRole, e.uuid)
             pm = self._pixmap(e.uuid)
             it.setIcon(QIcon(pm) if pm is not None else icon("part_lib"))
-            it.setToolTip(f"{d.name}\n{d.reference}\n{d.category} — {d.manufacturer}\n{e.path.name}"
+            it.setToolTip(f"{d.name}\n{d.reference}\n{self._place(d)} — {d.manufacturer}\n{e.path.name}"
                           + ("\n(composant d'un Pack & Go)" if e.origin == "pack" else ""))
             self.list.addItem(it)
         self.list.blockSignals(False)
+
+    @staticmethod
+    def _place(d: ComponentDefinition) -> str:
+        return f"{d.category} ▸ {d.subcategory}" if d.subcategory else d.category
 
     # ---------------------------------------------------------------- mode Liste
     def visible_columns(self) -> list[lt.Column]:
@@ -475,8 +522,8 @@ class LibraryWindow(QWidget):
         keys = [k for k in self.view.columns if k in known and k != "name"]
         return [known["name"]] + [known[k] for k in keys]
 
-    def _fill_table(self, cat: str | None) -> None:
-        entries = [e for e in self.library.entries() if cat is None or e.definition.category == cat]
+    def _fill_table(self, cat: str | None, sub: str | None = None) -> None:
+        entries = self.library.search("", cat, sub)
         cols = self.visible_columns()
         h = self.table.horizontalHeader()
         sort_key = self._columns[h.sortIndicatorSection()].key if 0 <= h.sortIndicatorSection() < len(self._columns) else "name"
@@ -622,15 +669,15 @@ class LibraryWindow(QWidget):
         rows = [
             ("Nom", f"<b>{d.name}</b>"),
             ("Référence", d.reference),
-            ("Catégorie", d.category),
+            ("Catégorie", self._place(d)),
             ("Fabricant", d.manufacturer),
             ("Fournisseur", d.supplier),
+            ("Réf. fournisseur", d.supplier_ref),
             ("URL", f"<a href='{d.url}'>{d.url}</a>" if d.url else ""),
-            ("Matériau", f"{d.material} — {d.density:g} g/cm³"),
             ("Encombrement", f"{b[3] - b[0]:.1f} × {b[4] - b[1]:.1f} × {b[5] - b[2]:.1f} mm" if len(b) == 6 else ""),
             ("Modes de pose", ", ".join(MOUNT_RULES[r] for r in d.mount_rules if r in MOUNT_RULES) or "Pose libre (Gizmo et aimants)"),
             ("Points d'ancrage", ", ".join(a.name for a in d.anchors) or "—"),
-            ("Empreinte", f"{len(d.cutout.features)} élément(s)" if d.cutout else "—"),
+            ("Empreinte", self._cutout_text(d)),
             ("Keep-Out", d.keepout.label if d.keepout else "—"),
             ("Révision", f"r{d.revision} — {d.modified[:16].replace('T', ' ')}"),
             ("Fichier", e.path.name),
@@ -656,6 +703,79 @@ class LibraryWindow(QWidget):
                                 "Composant d'un Pack & Go : copiez-le dans la bibliothèque pour le modifier." if e.origin != "main" else
                                 f"En cours de modification par {busy.who()} : consultation seulement." if busy is not None else
                                 "Enregistrées aussitôt dans le composant ; chaque propriété devient une colonne de la Liste.")
+
+    @staticmethod
+    def _cutout_text(d: ComponentDefinition) -> str:
+        """« 1 élément(s) : Ø12,2 +0,2/0 » ; le détail n'est donné que pour les empreintes courtes."""
+        if d.cutout is None:
+            return "—"
+        text = f"{len(d.cutout.features)} élément(s)"
+        if len(d.cutout.features) <= 3:
+            return text + " : " + ", ".join(f.describe().replace(".", ",") for f in d.cutout.features) if d.cutout.features else text
+        tolerances = sorted({f.tolerance for f in d.cutout.features if f.tolerance})
+        return text + (f", tolérance {' ; '.join(tolerances)}" if tolerances else "")
+
+    # ---------------------------------------------------------------- rangement
+    def _grid_menu(self, pos) -> None:
+        it = self.list.itemAt(pos)
+        if it is not None:
+            self.list.setCurrentItem(it)
+            self.component_menu(it.data(Qt.UserRole)).exec(self.list.viewport().mapToGlobal(pos))
+
+    def _table_menu(self, pos) -> None:
+        idx = self.table.indexAt(pos)
+        if idx.isValid():
+            self.table.setCurrentIndex(idx)
+            self.component_menu(self.proxy.index(idx.row(), 0).data(UID_ROLE)).exec(self.table.viewport().mapToGlobal(pos))
+
+    def component_menu(self, uid: str) -> QMenu:
+        """Clic droit sur un composant ; « Ranger dans… » : les sous-catégories de sa catégorie, ou une nouvelle."""
+        menu = QMenu(self)
+        entry = self.library.get(uid)
+        if entry is None:
+            return menu
+        d = entry.definition
+        editable = not self.library.read_only
+        menu.addAction(icon("check"), "Insérer dans l'assemblage", lambda: self.insertRequested.emit(uid))
+        menu.addAction(icon("edit"), "Éditer…", lambda: self.open_editor_for(uid)).setEnabled(editable)
+        menu.addSeparator()
+        move = menu.addMenu(icon("folder"), f"Ranger dans « {d.category} »")
+        move.setEnabled(editable and entry.origin == "main")
+        for name in [""] + self.library.subcategories(d.category):
+            a = move.addAction(name or "(aucune sous-catégorie)", lambda s=name: self.set_subcategory(uid, s))
+            a.setCheckable(True)
+            a.setChecked(name == d.subcategory)
+        move.addSeparator()
+        move.addAction(icon("add"), "Nouvelle sous-catégorie…", lambda: self._new_subcategory(uid))
+        return menu
+
+    def _new_subcategory(self, uid: str) -> None:
+        d = self.library.definition(uid)
+        name, ok = QInputDialog.getText(self, "Nouvelle sous-catégorie", f"Nom de la sous-catégorie de « {d.category} » :")
+        if ok and name.strip():
+            self.set_subcategory(uid, name.strip())
+
+    def set_subcategory(self, uid: str, name: str) -> None:
+        """Range un composant ; seul son manifeste est réécrit (géométrie et miniature inchangées)."""
+        d = self.library.definition(uid).copy()
+        if d.subcategory == name:
+            return
+        d.subcategory = name
+        try:
+            self.library.update_definition(d, keep_thumbnail=True)
+        except LockedError as exc:
+            QMessageBox.information(self, "Composant en cours de modification", str(exc))
+            return
+        except (ReadOnlyLibraryError, LibraryError, OSError) as exc:
+            QMessageBox.warning(self, "Ranger dans…", f"Enregistrement impossible : {exc}")
+            return
+        self.ctl.master_updated({uid})
+        self._select_uid(uid)
+        self.ctl.status(f"« {d.name} » rangé dans {self._place(d)}", 4000)
+
+    def open_folder(self) -> None:
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.library.directory))):
+            QMessageBox.information(self, "Bibliothèque", f"Dossier inaccessible : {self.library.directory}")
 
     def _store_properties(self) -> None:
         """Propriétés modifiées dans le panneau : écrites dans le .scmp (géométrie et miniature inchangées)."""

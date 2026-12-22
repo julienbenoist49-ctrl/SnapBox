@@ -253,6 +253,10 @@ def match_lines(lines: Sequence[BomLine], definitions: Iterable) -> list[tuple[B
     for d in defs:
         if norm_ref(d.reference):
             by_ref.setdefault(norm_ref(d.reference), d.uuid)
+    for d in defs:  # après toutes les références internes, qui priment
+        if norm_ref(d.supplier_ref):
+            by_ref.setdefault(norm_ref(d.supplier_ref), d.uuid)
+    for d in defs:
         by_name.setdefault(norm_ref(d.name), d.uuid)
     out = []
     for line in lines:

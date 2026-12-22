@@ -192,11 +192,11 @@ def test_align_and_distribute(document):
 
 def test_fastener_params_change(assembled):
     doc, screw = assembled["doc"], assembled["screw"]
-    m3 = doc.provider.mass_grams(doc.assembly.part(screw))
+    m3 = doc.provider.volume(doc.assembly.part(screw))[0]
     doc.execute(C.ChangeParams(screw, {"size": "M5", "length": 16}))
     part = doc.assembly.part(screw)
     assert part.source.params["size"] == "M5"
-    assert doc.provider.mass_grams(part) > m3
+    assert doc.provider.volume(part)[0] > m3
     assert "M5" in doc.provider.info(part).name or "M5" in part.name
 
 

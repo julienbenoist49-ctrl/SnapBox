@@ -16,6 +16,16 @@ from src.core import transform as tf
 RED, BLUE = (0.9, 0.1, 0.1), (0.1, 0.2, 0.9)
 
 
+def socket_shape(washer_z: float = -10.0, nut_z: float = -14.0):
+    """Douille 4 mm fournie avec sa rondelle (1 mm) et son écrou (3 mm), « en éclaté » : collerette posée en Z = 0, fût Ø 8
+    vers −Z ; ``washer_z`` et ``nut_z`` sont les cotes du dessus de la rondelle et de l'écrou."""
+    def ring(outer, inner, height, z):
+        return geo.safe_cut(geo.cylinder(outer, height, (0, 0, z - height)), [geo.cylinder(inner, height + 2, (0, 0, z - height - 1))])
+
+    body = geo.safe_fuse([geo.cylinder(6.0, 4.0), geo.cylinder(4.0, 25.0, (0, 0, -25.0))])
+    return geo.make_compound([body, ring(7.0, 4.1, 1.0, washer_z), ring(6.5, 4.1, 3.0, nut_z)])
+
+
 def write_nested_step(path) -> Path:
     """Ensemble « Coffret » : un capot rouge, et un sous-ensemble « Carte » déplacé contenant deux broches bleues décalées."""
     doc = TDocStd_Document(TCollection_ExtendedString("XmlOcaf"))

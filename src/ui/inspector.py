@@ -32,7 +32,6 @@ from ..core import crashlog
 from ..core import geometry as geo
 from ..core import placement
 from ..core import transform as tf
-from ..core.analysis import format_mass
 from ..core.assembly import Group, Part
 from ..core.constraints import MateRelation, SupportRelation
 from ..core.fasteners import SIZES, WIRE_DUCT_SIZES, din_rail_types, fastener_types, lengths_for, type_family
@@ -245,9 +244,6 @@ class Inspector(QWidget):
         f.addRow("Sous-assemblages", QLabel(str(sum(1 for n in asm.nodes.values() if isinstance(n, Group)))))
         f.addRow("Visserie", QLabel(str(sum(1 for p in parts if self.doc.provider.info(p).is_fastener))))
         if parts:
-            mass, cog = self.doc.total_mass()
-            f.addRow("Masse totale", QLabel(format_mass(mass)))
-            f.addRow("Centre de gravité", QLabel(f"X {cog[0]:.1f}  Y {cog[1]:.1f}  Z {cog[2]:.1f} mm"))
             b = self.doc.scene_bounds()
             if b:
                 s = geo.bounds_size(b)
@@ -291,7 +287,8 @@ class Inspector(QWidget):
         g = QGroupBox("Informations")
         f = QFormLayout(g)
         f.addRow("Désignation", _label(info.name))
-        for key, label in (("reference", "Référence"), ("manufacturer", "Fabricant"), ("supplier", "Fournisseur"), ("category", "Catégorie")):
+        for key, label in (("reference", "Référence"), ("manufacturer", "Fabricant"), ("supplier", "Fournisseur"),
+                           ("supplier_ref", "Réf. fournisseur"), ("category", "Catégorie")):
             le = QLineEdit(getattr(info, key))
             le.setPlaceholderText("—")
             if key in part.meta_overrides:
@@ -313,11 +310,17 @@ class Inspector(QWidget):
         lb = prov.local_bounds(part)
         s = geo.bounds_size(lb)
         f.addRow("Dimensions", QLabel(f"{s[0]:.2f} × {s[1]:.2f} × {s[2]:.2f} mm"))
-        f.addRow("Masse", QLabel(f"{format_mass(prov.mass_grams(part))}  (ρ = {info.density:.2f} g/cm³)"))
         if info.standard:
             f.addRow("Norme", QLabel(info.standard))
         if part.source.kind == "library" and not info.missing:
             f.addRow("Révision maître", QLabel(f"r{info.revision}"))
+        rear = prov.rear_bodies(part)
+        if rear:
+            state = QLabel(f"{', '.join(b.name for b in rear)} : " + ("contre la face arrière de la paroi" if part.body_shift else
+                                                                       "à placer (posez la pièce sur une paroi)"))
+            state.setObjectName("rearBodies")
+            state.setWordWrap(True)
+            f.addRow("Derrière", state)
         for name, value in info.properties.items():  # propriétés personnalisées du modèle maître (bibliothèque)
             f.addRow(name, _label(value or "—"))
         v.addWidget(g)
@@ -727,8 +730,6 @@ class Inspector(QWidget):
         f = QFormLayout(g)
         parts = asm.parts_under(group.id)
         f.addRow("Pièces", QLabel(str(len(parts))))
-        mass = sum(self.doc.provider.mass_grams(p) for p in parts)
-        f.addRow("Masse", QLabel(format_mass(mass)))
         b = self.doc.provider.node_world_bounds(asm, group.id)
         if b:
             s = geo.bounds_size(b)
@@ -753,8 +754,6 @@ class Inspector(QWidget):
     def _build_multi(self, sel: list[str]) -> QWidget:
         w, v = self._page()
         v.addWidget(_label(f"{len(sel)} éléments sélectionnés", "title"))
-        mass = sum(self.doc.provider.mass_grams(p) for p in self.ctl.selected_parts())
-        v.addWidget(QLabel(f"Masse cumulée : {format_mass(mass)}"))
         g = QGroupBox("Aligner sur le premier élément sélectionné")
         grid = QGridLayout(g)
         for r, axis in enumerate("xyz"):

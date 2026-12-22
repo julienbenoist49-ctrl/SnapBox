@@ -14,7 +14,7 @@ import sys
 import uuid
 import zipfile
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import groupby
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
@@ -142,6 +142,26 @@ class MeshData:
             self.edge_offsets.append(len(self.edge_points) // 3)
             self.edge_ids.append(index)
             self.edge_faces.extend((face_of(src.edge_faces[2 * k]), face_of(src.edge_faces[2 * k + 1])))
+
+    def shifted(self, moves: dict[int, Vec]) -> "MeshData":
+        """Copie dont certaines faces (avec leurs arêtes) sont translatées : aucune retriangulation."""
+        positions, edge_points = array(self.positions.typecode, self.positions), array("f", self.edge_points)
+        for f, start, n in self.face_runs():
+            v = moves.get(f)
+            if v is None:
+                continue
+            for i in set(self.indices[3 * start:3 * (start + n)]):  # sommets propres à la face
+                for k in range(3):
+                    positions[3 * i + k] += v[k]
+        o = self.edge_offsets
+        for e in range(self.n_edges):
+            v = next((moves[f] for f in self.edge_faces[2 * e:2 * e + 2] if f in moves), None)
+            if v is None:
+                continue
+            for i in range(o[e], o[e + 1]):
+                for k in range(3):
+                    edge_points[3 * i + k] += v[k]
+        return replace(self, positions=positions, edge_points=edge_points, _runs=self._runs)
 
     def without_faces(self, hidden: Iterable[int]) -> "MeshData":
         """Vue partielle sans les faces ``hidden`` ni les arêtes qui n'appartiennent qu'à elles ; sommets partagés."""

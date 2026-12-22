@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 COLUMNS = [
-    "Repère", "Quantité", "Désignation", "Référence", "Catégorie", "Fabricant", "Fournisseur", "URL",
-    "Matière", "Masse unitaire (g)", "Masse totale (g)", "Source",
+    "Repère", "Quantité", "Désignation", "Référence", "Catégorie", "Fabricant", "Fournisseur", "Réf. fournisseur", "URL",
+    "Matière", "Source",
 ]
 
 
@@ -19,14 +19,10 @@ class BomRow:
     category: str
     manufacturer: str
     supplier: str
+    supplier_ref: str
     url: str
-    material: str
-    unit_mass: float
+    material: str  # pièces générées et visserie (inox, laiton…) : la matière d'un composant de bibliothèque n'est plus saisie
     source: str
-
-    @property
-    def total_mass(self) -> float:
-        return self.unit_mass * self.quantity
 
 
 def bom_rows(document, visible_only: bool = True) -> list[BomRow]:
@@ -38,15 +34,13 @@ def bom_rows(document, visible_only: bool = True) -> list[BomRow]:
             continue
         info = prov.info(p)
         designation = info.name or p.name
-        key = (designation, info.reference, info.manufacturer, info.supplier, info.material, info.source_label)
-        mass = prov.mass_grams(p)
+        material = info.material if p.source.kind != "library" or p.material_override else ""
+        key = (designation, info.reference, info.manufacturer, info.supplier, info.supplier_ref, material, info.source_label)
         row = rows.get(key)
         if row is None:
             rows[key] = BomRow(1, designation, info.reference, info.category, info.manufacturer, info.supplier,
-                               info.url, info.material, mass, info.source_label)
+                               info.supplier_ref, info.url, material, info.source_label)
         else:
-            # masse unitaire moyenne (pièces usinées différemment)
-            row.unit_mass = (row.unit_mass * row.quantity + mass) / (row.quantity + 1)
             row.quantity += 1
     order = {"Bibliothèque": 0, "Importée": 1, "Générée": 2, "Visserie": 3}
     return sorted(rows.values(), key=lambda r: (order.get(r.source, 9), r.category.lower(), r.designation.lower()))
@@ -60,9 +54,7 @@ def export_bom_csv(document, path: Path | str, delimiter: str = ";") -> Path:
         w.writerow(COLUMNS)
         for i, r in enumerate(rows, start=1):
             w.writerow([
-                i, r.quantity, r.designation, r.reference, r.category, r.manufacturer, r.supplier, r.url, r.material,
-                f"{r.unit_mass:.2f}".replace(".", ",") if delimiter == ";" else f"{r.unit_mass:.2f}",
-                f"{r.total_mass:.2f}".replace(".", ",") if delimiter == ";" else f"{r.total_mass:.2f}",
-                r.source,
+                i, r.quantity, r.designation, r.reference, r.category, r.manufacturer, r.supplier, r.supplier_ref, r.url,
+                r.material, r.source,
             ])
     return path

@@ -238,13 +238,13 @@ class ExportDialog(QDialog):
 
     def _preview_bom(self) -> None:
         rows = X.bom_rows(self.ctl.document)
-        cols = ["Qté", "Désignation", "Référence", "Fabricant", "Matière", "Masse u. (g)", "Source"]
+        cols = ["Qté", "Désignation", "Référence", "Fabricant", "Fournisseur", "Réf. fournisseur", "Matière", "Source"]
         self.table.clear()
         self.table.setColumnCount(len(cols))
         self.table.setHorizontalHeaderLabels(cols)
         self.table.setRowCount(len(rows))
         for i, r in enumerate(rows):
-            for j, v in enumerate([r.quantity, r.designation, r.reference, r.manufacturer, r.material, f"{r.unit_mass:.2f}", r.source]):
+            for j, v in enumerate([r.quantity, r.designation, r.reference, r.manufacturer, r.supplier, r.supplier_ref, r.material, r.source]):
                 self.table.setItem(i, j, QTableWidgetItem(str(v)))
         self.table.resizeColumnsToContents()
         self.preview_stack.setCurrentWidget(self.table)

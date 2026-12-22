@@ -77,15 +77,22 @@ def run(argv: list[str] | None = None) -> int:
         if splash is not None:
             splash.advance(key, fraction)
 
-    from ..core import geometry  # noqa: F401  OpenCascade (OCP)
+    from . import startup
 
+    def alive(fn, limit: float):
+        """``fn`` dans un fil séparé : l'écran de chargement s'anime, Windows voit une fenêtre qui répond."""
+        return startup.run_alive(fn, None if splash is None else lambda: splash.creep(limit))
+
+    alive(lambda: startup.load(startup.ENGINE[:1]), 0.30)  # OpenCascade (OCP)
     stage("engine", 0.30)
-    from ..render import scene  # noqa: F401  VTK
-
+    alive(lambda: startup.load(startup.ENGINE[1:]), 0.45)  # VTK
     stage("engine", 0.45)
+    alive(lambda: startup.load(startup.SUPPORT), 0.55)
     from ..core.library import Library
     from ..core.samples import ensure_samples
     from .controller import Controller
+
+    stage("engine", 0.50)
     from .main_window import MainWindow
 
     stage("assoc")
@@ -95,10 +102,10 @@ def run(argv: list[str] | None = None) -> int:
 
         assoc_message = check_at_startup(settings, APP_VERSION)
     stage("library")
-    library = Library.from_settings(settings)
+    library = alive(lambda: Library.from_settings(settings), 0.78)  # dossier réseau lent : la fenêtre répond quand même
     if len(library) == 0 and not library.read_only:
         try:
-            ensure_samples(library)
+            ensure_samples(library, progress=lambda f: stage("library", 0.62 + 0.14 * f))
             library.refresh()
         except Exception:
             traceback.print_exc()
@@ -379,8 +386,6 @@ def _selftest(app, win, ctl, out: Path) -> int:
         step("formes partagées .sshp", lambda: _shared_shapes(out))
         if rj:
             step("Aimant auto rail DIN", lambda: _snap_slide(win, ctl, rj))
-        mass, _cog = doc.total_mass()
-        lines.append(f"    masse totale : {mass:.1f} g")
         if rj:
             ctl.select([rid])
         win.viewport.refresh(fit=True)

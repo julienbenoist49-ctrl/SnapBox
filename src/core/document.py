@@ -50,6 +50,8 @@ class PartInfo:
     guide: tuple | None = None  # rail DIN généré : face d'accrochage connue exactement
     mount_rules: tuple = ("face", "holes")  # Snap & Slide : règles cumulables (face, trous, arêtes, rail, baie)
     properties: dict = field(default_factory=dict)  # propriétés personnalisées du modèle maître
+    subcategory: str = ""
+    supplier_ref: str = ""  # référence chez le fournisseur
 
     def face_color(self, index: int) -> RGBA:
         return self.face_colors.get(index, self.body_color)
@@ -100,17 +102,19 @@ class GeometryProvider:
         self._infos: dict[tuple, PartInfo] = _Recent(2000)
         self._extents: dict[tuple, Extents] = {}
         self._bodies: dict[str, list[bd.SubBody]] = {}  # arborescences déduites du B-Rep (composants sans hiérarchie)
+        self._rear: dict[str, dict] = {}  # sous-pièces arrière : faces d'appui par direction, contacts entre elles
+        self._walls: dict[str, dict] = {}  # parois : lanceur de rayons et épaisseurs déjà mesurées
 
     # ---------------------------------------------------------------- caches
     def invalidate(self, prefix: str | None = None) -> None:
         if prefix is None:
             for c in (self._base, self._machined, self._topology, self._volume, self._bounds, self._extents, self._bodies,
-                      self._meshes, self._looks, self._infos):
+                      self._meshes, self._looks, self._infos, self._rear, self._walls):
                 c.clear()
             return
         self._looks.clear()
         self._infos.clear()
-        for cache in (self._base, self._machined, self._topology, self._volume, self._bounds, self._bodies):
+        for cache in (self._base, self._machined, self._topology, self._volume, self._bounds, self._bodies, self._rear, self._walls):
             for k in [k for k in cache if k.startswith(prefix)]:
                 del cache[k]
         for k in [k for k in self._meshes if k[0].startswith(prefix)]:
@@ -123,10 +127,23 @@ class GeometryProvider:
             self.invalidate(f"lib:{uid}")
 
     # ---------------------------------------------------------------- géométrie
+    @staticmethod
+    def _as_modelled(part: Part) -> Part:
+        """La même source, ni usinée, ni sous-pièces déplacées."""
+        return Part("", "", source=part.source)
+
+    def _face_moves(self, part: Part) -> dict[int, tf.Vec]:
+        """Face du B-Rep de base -> translation de la sous-pièce arrière qui la porte."""
+        return {f: v for b in bd.leaves(self.bodies(part)) if (v := part.body_shift.get(b.id)) is not None for f in b.faces}
+
     def base_shape(self, part: Part) -> TopoDS_Shape:
-        key = part.source.base_key()
+        key = part.base_key()
         shape = self._base.get(key)
         if shape is not None:
+            return shape
+        if part.body_shift:
+            plain = self.base_shape(self._as_modelled(part))
+            shape = self._base[key] = geo.shift_bodies(plain, self._face_moves(part)) or plain
             return shape
         src = part.source
         if src.kind == "library":
@@ -213,7 +230,7 @@ class GeometryProvider:
         if not known and not complete:
             key = src.base_key()
             if key not in self._bodies:
-                shape = self.base_shape(part)
+                shape = self.base_shape(self._as_modelled(part))
                 self._bodies[key] = bd.from_shape(shape) if geo.count(shape, "solid") > 1 else []
             known = self._bodies[key]
         return known if bd.is_composed(known) else []
@@ -248,7 +265,7 @@ class GeometryProvider:
         return topo
 
     def base_topology(self, part: Part) -> geo.ShapeTopology:
-        key = part.source.base_key() + "|base"
+        key = part.base_key() + "|base"
         topo = self._topology.get(key)
         if topo is None:
             topo = geo.ShapeTopology(self.base_shape(part))
@@ -273,7 +290,7 @@ class GeometryProvider:
         """Volume de la pièce brute, corrigé des seuls corps recalculés par l'usinage."""
         self.shape(part)
         result = self._machined[part.geom_key()][0]
-        total, c = self.volume(Part("", "", source=part.source))
+        total, c = self.volume(Part("", "", source=part.source, body_shift=part.body_shift))
         moment = tf.scale(c, total)
         for sign, pieces in ((-1.0, result.replaced), (1.0, result.fresh)):
             for piece in pieces:
@@ -286,7 +303,7 @@ class GeometryProvider:
 
     def _master(self, part: Part):
         """Définition de bibliothèque d'une pièce non usinée : son manifeste décrit exactement la géométrie affichée."""
-        if part.source.kind != "library" or self.library is None or self.is_machined(part):
+        if part.source.kind != "library" or self.library is None or self.is_machined(part) or part.body_shift:
             return None
         return self.library.definition(part.source.component_uuid)
 
@@ -303,7 +320,7 @@ class GeometryProvider:
     def display_mesh(self, part: Part, linear: float = meshing.DISPLAY_LINEAR, angular: float = meshing.DISPLAY_ANGULAR) -> geo.MeshData:
         """Maillage de la vue 3D : lu dans le ``.scmp`` ou le cache local, calculé en dernier recours."""
         machined = self.is_machined(part)
-        key = part.geom_key() if machined else part.source.base_key()
+        key = part.geom_key() if machined else part.base_key()
         k = (key, "display", round(linear, 4), round(angular, 4))
         m = self._meshes.get(k)
         if m is not None:
@@ -312,11 +329,13 @@ class GeometryProvider:
             shape = self.shape(part)
             result = self._machined[key][0]
             base = self.base_shape(part)
-            blank = Part("", "", source=part.source)
+            blank = Part("", "", source=part.source, body_shift=part.body_shift)
             m = self.display_mesh(blank, linear, angular)
             if result.fresh:
                 flech = meshing.adaptive_deflection(geo.diagonal(self.local_bounds(blank)), linear)
                 m = meshing.patch_mesh(shape, base, m, result.kept, result.fresh, flech, angular)
+        elif part.body_shift:
+            m = self.display_mesh(self._as_modelled(part), linear, angular).shifted(self._face_moves(part))
         else:
             m = self._stored_mesh(part, linear, angular)
         self._meshes[k] = m
@@ -350,6 +369,51 @@ class GeometryProvider:
             self._meshes[k] = m
         return m
 
+    # ---------------------------------------------------------------- montage derrière la paroi
+    def rear_bodies(self, part: Part) -> list[bd.SubBody]:
+        """Sous-pièces du modèle maître à plaquer derrière la paroi (corps entiers seulement)."""
+        if part.source.kind != "library":
+            return []
+        entry = self._rear.setdefault(part.source.base_key(), {})
+        if "bodies" not in entry:
+            found = [b for b in bd.leaves(self.bodies(part)) if b.rear and b.faces]
+            if found and geo.shift_bodies(self.base_shape(self._as_modelled(part)), {f: (0.0, 0.0, 0.0) for b in found for f in b.faces}) is None:
+                found = []
+            entry["bodies"] = found
+        return entry["bodies"]
+
+    def rear_seats(self, part: Part, ids: tuple[str, ...], direction: tf.Vec) -> list:
+        from .rear_mount import seats
+
+        entry = self._rear.setdefault(part.source.base_key(), {})
+        key = ("seats", ids, direction)
+        if key not in entry:
+            entry[key] = seats(self.base_shape(self._as_modelled(part)), self.bodies(part), ids, direction)
+        return entry[key]
+
+    def bodies_overlap(self, part: Part, a: str, b: str) -> bool:
+        """Deux sous-pièces modélisées au même endroit (fichier fournisseur non assemblé)."""
+        entry = self._rear.setdefault(part.source.base_key(), {})
+        key = ("overlap", a, b)
+        if key not in entry:
+            plain = self._as_modelled(part)
+            entry[key] = geo.common_volume(self.body_shape(plain, a), self.body_shape(plain, b)) > 1e-3
+        return entry[key]
+
+    def wall_thickness(self, wall: Part, points: list[tf.Vec], origin: tf.Vec, normal: tf.Vec) -> float | None:
+        """Épaisseur de la paroi brute (avant perçage) sous ``points``, exprimés dans son repère."""
+        from .rear_mount import ray_caster, thickness
+
+        entry = self._walls.setdefault(wall.base_key(), {})
+        key = tuple(round(v, 4) for p in (*points, origin, normal) for v in p)
+        if key not in entry:
+            if "caster" not in entry:
+                entry["caster"] = ray_caster(self.base_shape(wall))
+            if len(entry) > 2000:  # une pièce déplacée des centaines de fois : les anciennes positions sont oubliées
+                self._walls[wall.base_key()] = entry = {"caster": entry["caster"]}
+            entry[key] = thickness(entry["caster"], points, origin, normal)
+        return entry[key]
+
     # ---------------------------------------------------------------- informations métier
     def info(self, part: Part) -> PartInfo:
         """Informations affichées d'une pièce. L'objet est partagé entre instances : à lire, jamais à modifier."""
@@ -372,6 +436,7 @@ class GeometryProvider:
                     d.density, d.body_color, dict(d.face_colors), list(d.anchors), d.cutout, d.keepout,
                     source_label="Bibliothèque", revision=d.revision, mount_behavior=d.mount_behavior,
                     mount_rules=tuple(d.mount_rules), properties=dict(d.properties),
+                    subcategory=d.subcategory, supplier_ref=d.supplier_ref,
                 )
         elif src.kind == "generated":
             g = generate(src.generator, src.params)
@@ -396,10 +461,6 @@ class GeometryProvider:
             if hasattr(info, key) and isinstance(getattr(info, key), str):
                 setattr(info, key, value)
         return info
-
-    def mass_grams(self, part: Part) -> float:
-        vol, _c = self.volume(part)
-        return geo.mass_grams(vol, self.info(part).density)
 
     # ---------------------------------------------------------------- placement
     def world_shape(self, assembly: Assembly, part: Part) -> TopoDS_Shape:
@@ -565,6 +626,7 @@ class Document:
                 asm.set_world(nid, world)
         self.sync_auto_drills()
         self.refresh_linked_ops()
+        self.sync_rear_bodies()
         return broken
 
     def lift_group_constraints(self) -> None:
@@ -649,6 +711,22 @@ class Document:
             op.auto = True
             support.ops.append(op)
 
+    def sync_rear_bodies(self) -> None:
+        """Sous-pièces cochées « Derrière la paroi » (rondelle, écrou…) : contre la face arrière de la paroi support actuelle,
+        dans leur ordre ; à leur place d'origine si la pièce n'est posée sur rien."""
+        from .rear_mount import shifts
+
+        for part in self.assembly.parts():
+            new: dict[str, tf.Vec] = {}
+            try:
+                ids = [b.id for b in self.provider.rear_bodies(part)]
+                if ids:
+                    new = shifts(self, part, ids)
+            except Exception as exc:  # une géométrie retorse ne bloque pas la commande : tout reste comme modélisé
+                crashlog.log_exception("Placement derrière la paroi", exc)
+            if new != part.body_shift:
+                part.body_shift = new
+
     def refresh_linked_ops(self) -> None:
         """Empreintes associatives : suivent la position et le profil du composant source."""
         asm = self.assembly
@@ -671,22 +749,6 @@ class Document:
                 op.features = [f for f in cutout.features]
 
     # ---------------------------------------------------------------- statistiques
-    def total_mass(self) -> tuple[float, tf.Vec]:
-        total, cx, cy, cz = 0.0, 0.0, 0.0, 0.0
-        for part in self.assembly.parts():
-            if not self.assembly.is_visible(part.id):
-                continue
-            vol, c = self.provider.volume(part)
-            m = geo.mass_grams(vol, self.provider.info(part).density)
-            wc = tf.apply_point(self.assembly.world(part.id), c)
-            total += m
-            cx += m * wc[0]
-            cy += m * wc[1]
-            cz += m * wc[2]
-        if total <= 0:
-            return 0.0, (0.0, 0.0, 0.0)
-        return total, (cx / total, cy / total, cz / total)
-
     def scene_bounds(self, visible_only: bool = True) -> geo.Bounds | None:
         return geo.bounds_union(
             self.provider.world_bounds(self.assembly, p)

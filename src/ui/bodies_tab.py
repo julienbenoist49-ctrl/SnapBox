@@ -5,7 +5,7 @@ instances déjà posées désignent les faces par leur rang), recolorer, renomme
 """
 from __future__ import annotations
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -25,7 +25,10 @@ from ..core import crashlog
 from ..core import geometry as geo
 from .icons import icon
 
-NAME, COLOR, CUTOUT = 0, 1, 2
+NAME, COLOR, CUTOUT, REAR = 0, 1, 2, 3
+REAR_TIP = ("Rondelle, écrou, contre-écrou… : dès que le composant est posé sur une paroi, SnapBox mesure l'épaisseur de celle-ci,\n"
+            "plaque ces pièces contre sa face arrière et les empile dans leur ordre d'origine.\n"
+            "Le point d'ancrage de plaquage doit être sous la collerette, là où elle touche la paroi (onglet Aimantation).")
 KIND_ICONS = {"assembly": "body_assembly", "part": "body_part", "solid": "body_solid", "surface": "body_surface"}
 
 
@@ -52,20 +55,22 @@ class BodiesTab(QWidget):
         self._syncing = False
         v = QVBoxLayout(self)
         hint = QLabel("Choisissez une sous-pièce dans la liste ou en cliquant une de ses faces. Case du nom : visible dans les "
-                      "assemblages. Case « Empreinte » : ce corps perce la paroi.")
+                      "assemblages. « Empreinte » : ce corps perce la paroi. « Derrière » : rondelle ou écrou, plaqué tout seul "
+                      "contre l'arrière de la paroi une fois le composant posé.")
         hint.setWordWrap(True)
         hint.setObjectName("hint")
         v.addWidget(hint)
         self.tree = QTreeWidget()
-        self.tree.setColumnCount(3)
-        self.tree.setHeaderLabels(["Sous-pièce", "Couleur", "Empreinte"])
+        self.tree.setColumnCount(4)
+        self.tree.setHeaderLabels(["Sous-pièce", "Couleur", "Empreinte", "Derrière"])
+        self.tree.headerItem().setToolTip(REAR, REAR_TIP)
         self.tree.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.tree.setEditTriggers(QAbstractItemView.EditKeyPressed)
         self.tree.setIconSize(QSize(34, 18))
         head = self.tree.header()
         head.setStretchLastSection(False)
         head.setSectionResizeMode(NAME, QHeaderView.Stretch)
-        for c in (COLOR, CUTOUT):
+        for c in (COLOR, CUTOUT, REAR):
             head.setSectionResizeMode(c, QHeaderView.ResizeToContents)
         self.tree.itemSelectionChanged.connect(self._on_selection)
         self.tree.itemChanged.connect(self._on_changed)
@@ -110,7 +115,8 @@ class BodiesTab(QWidget):
 
             def add(parent_item, parent_id, depth=0):
                 for b in bd.children(self.bodies, parent_id) if depth < 64 else ():
-                    it = QTreeWidgetItem([b.name, "", ""])
+                    it = QTreeWidgetItem([b.name, "", "", ""])
+                    it.setToolTip(REAR, REAR_TIP)
                     it.setData(NAME, Qt.UserRole, b.id)
                     it.setIcon(NAME, icon(KIND_ICONS.get(b.kind, "body_solid")))
                     it.setToolTip(NAME, f"{b.name}\n{bd.KINDS.get(b.kind, '')} — {len(bd.faces_of(self.bodies, b.id))} face(s)\nF2 : renommer")
@@ -134,6 +140,7 @@ class BodiesTab(QWidget):
                 under = bd.leaves(self.bodies, uid)
                 it.setCheckState(NAME, _merged(b.visible for b in under))
                 it.setCheckState(CUTOUT, _merged(b.cutout for b in under))
+                it.setCheckState(REAR, _merged(b.rear for b in under))
                 used = {tuple(colors.get(f, body)) for b in under for f in b.faces}
                 one = next(iter(used)) if len(used) == 1 else None
                 it.setText(COLOR, "" if one else "plusieurs")
@@ -151,8 +158,15 @@ class BodiesTab(QWidget):
             self.buttons["delete"].setToolTip("La géométrie d'un modèle maître est immuable (instances existantes) : masquez le corps")
         shown = sum(b.visible for b in bd.leaves(self.bodies))
         marked = sum(b.cutout for b in bd.leaves(self.bodies))
+        behind = sum(b.rear for b in bd.leaves(self.bodies))
         self.info.setText(f"{len(bd.leaves(self.bodies))} corps, {shown} visible(s), "
-                          + (f"{marked} pour l'empreinte" if marked else "empreinte calculée sur tous les corps visibles"))
+                          + (f"{marked} pour l'empreinte" if marked else "empreinte calculée sur tous les corps visibles")
+                          + (f", {behind} derrière la paroi" if behind else ""))
+
+    def _refresh_checks(self) -> None:
+        text = self.info.text()
+        self.sync()
+        self.info.setText(text)
 
     def selected(self) -> list[str]:
         return [it.data(NAME, Qt.UserRole) for it in self.tree.selectedItems()]
@@ -194,6 +208,14 @@ class BodiesTab(QWidget):
             on = item.checkState(CUTOUT) == Qt.Checked
             for b in under:
                 b.cutout = on
+        elif column == REAR:
+            on = item.checkState(REAR) == Qt.Checked
+            if on and all(b.rear or b in under for b in bd.leaves(self.bodies)):  # il faut au moins un corps qui reste devant
+                self.info.setText("⚠ Cochez seulement la rondelle, l'écrou… : le corps du composant reste devant la paroi")
+                QTimer.singleShot(0, self._refresh_checks)
+                return
+            for b in under:
+                b.rear = on
         elif column == NAME:
             body = next(b for b in self.bodies if b.id == uid)
             body.name = item.text(NAME).strip() or body.name
@@ -290,7 +312,7 @@ class BodiesTab(QWidget):
         for b in bodies:  # les noms, cases et couleurs changés depuis sont conservés
             now = current.get(b.id)
             if now is not None:
-                b.name, b.visible, b.cutout = now.name, now.visible, now.cutout
+                b.name, b.visible, b.cutout, b.rear = now.name, now.visible, now.cutout, now.rear
         for old, new in fmap.items():
             colors.pop(old, None)
             if new in ed.d.face_colors:

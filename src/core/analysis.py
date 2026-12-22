@@ -1,4 +1,4 @@
-"""Analyses : masse et centre de gravité, collisions en deux passes, zones Keep-Out, pied à coulisse."""
+"""Analyses : collisions en deux passes, zones Keep-Out, pied à coulisse."""
 from __future__ import annotations
 
 import math
@@ -157,12 +157,6 @@ def measure(shape_a: TopoDS_Shape, shape_b: TopoDS_Shape) -> Measurement:
         m.center_distance = tf.distance(ca[0], cb[0])
         m.delta = tf.sub(cb[0], ca[0])
     return m
-
-
-def format_mass(grams: float) -> str:
-    if grams >= 1000:
-        return f"{grams / 1000.0:.3f} kg"
-    return f"{grams:.2f} g"
 
 
 def angle_between(a: tf.Vec, b: tf.Vec) -> float:

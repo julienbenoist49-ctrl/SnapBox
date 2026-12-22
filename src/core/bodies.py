@@ -25,6 +25,7 @@ class SubBody:
     color: RGBA | None = None  # couleur d'origine du STEP
     visible: bool = True
     cutout: bool = False  # ce corps définit l'empreinte de découpe
+    rear: bool = False  # rondelle, écrou… : se place contre la face arrière de la paroi (voir ``rear_mount``)
 
     @property
     def is_leaf(self) -> bool:
@@ -42,6 +43,8 @@ class SubBody:
             d["visible"] = False
         if self.cutout:
             d["cutout"] = True
+        if self.rear:
+            d["rear"] = True  # clé ignorée par les versions antérieures
         return d
 
     @classmethod
@@ -49,7 +52,7 @@ class SubBody:
         color = d.get("color")
         return cls(str(d["id"]), str(d.get("name") or "Corps"), d.get("parent"), d.get("kind", "solid"),
                    unpack_indices(d.get("faces")), normalize_rgba(color) if color is not None else None,
-                   bool(d.get("visible", True)), bool(d.get("cutout", False)))
+                   bool(d.get("visible", True)), bool(d.get("cutout", False)), bool(d.get("rear", False)))
 
 
 def pack_indices(values: Iterable[int]) -> str:
@@ -161,7 +164,7 @@ def remove(shape, bodies: list[SubBody], ids: Iterable[str]):
         j = new.FindIndex(old.FindKey(i + 1))
         if j > 0:
             fmap[i] = j - 1
-    out = [SubBody(b.id, b.name, b.parent, b.kind, sorted(fmap[f] for f in b.faces if f in fmap), b.color, b.visible, b.cutout)
+    out = [SubBody(b.id, b.name, b.parent, b.kind, sorted(fmap[f] for f in b.faces if f in fmap), b.color, b.visible, b.cutout, b.rear)
            for b in kept]
     while True:  # un regroupement vidé de ses corps disparaît aussi
         parents = {b.parent for b in out}

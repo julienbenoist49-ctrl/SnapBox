@@ -115,7 +115,6 @@ _DRAWINGS: dict[str, tuple[str, str]] = {
     # ------------------------------------------------------------ cotes et mesures
     "ruler": ("measure", f'<path {_M} d="M2.5 16.5L16.5 2.5l5 5-14 14z"/><path fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" d="M7 13l2.2 2.2M10 10l2.2 2.2M13 7l2.2 2.2"/>'),
     "measure": ("measure", f'<path {_M} d="M3 4h18v4H10v9l-3 3v-12H3z"/><path {_L} d="M13 8h4v6l-4 3.4z"/><path {_T} d="M13 4v2M16 4v2M19 4v2M10 4v2"/>'),
-    "mass": ("measure", f'<path {_M} d="M6 9h12l2.4 12H3.6z"/><circle {_L} cx="12" cy="5.6" r="2.6"/>'),
     "collision": ("machining", f'<rect fill="#cfe1f1" stroke="#1f4e79" stroke-width="1.5" x="2.5" y="8" width="11" height="11"/><rect fill="#cfe1f1" stroke="#1f4e79" stroke-width="1.5" x="10" y="4" width="11" height="11"/><path {_M} d="M10 8h3.5v7H10z"/>'),
     # ------------------------------------------------------------ affichage et coupe
     "section": ("measure", f'<path fill="#cfe1f1" stroke="#1f4e79" stroke-width="1.5" stroke-linejoin="round" d="M4 8l8-4 8 4v8l-8 4-8-4z"/><path {_M} opacity=".85" d="M2 14.5l12-9 8 4-12 9z"/>'),

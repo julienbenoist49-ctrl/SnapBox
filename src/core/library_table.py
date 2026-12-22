@@ -25,11 +25,11 @@ BASE_COLUMNS: tuple[Column, ...] = (
     Column("name", "Nom"),
     Column("reference", "Référence"),
     Column("category", "Catégorie"),
+    Column("subcategory", "Sous-catégorie"),
     Column("manufacturer", "Fabricant"),
     Column("supplier", "Fournisseur"),
+    Column("supplier_ref", "Réf. fournisseur"),
     Column("dimensions", "Dimensions (mm)", True),
-    Column("mass", "Masse (g)", True),
-    Column("material", "Matériau"),
     Column("mount", "Modes de pose"),
     Column("description", "Description"),
     Column("url", "URL"),
@@ -37,7 +37,7 @@ BASE_COLUMNS: tuple[Column, ...] = (
     Column("modified", "Modifié le"),
     Column("file", "Fichier"),
 )
-DEFAULT_COLUMNS = ("name", "reference", "category", "manufacturer", "supplier", "dimensions")
+DEFAULT_COLUMNS = ("name", "reference", "category", "subcategory", "manufacturer", "supplier", "supplier_ref", "dimensions")
 _NUMBER = re.compile(r"[-+]?\d+(?:[.,]\d+)?")
 _COMPARE = re.compile(r"^\s*(<=|>=|<|>|=)\s*([-+]?\d+(?:[.,]\d+)?)")
 
@@ -81,8 +81,6 @@ def cell_text(entry, key: str) -> str:
     if key == "dimensions":
         x, y, z = _dims(d)
         return f"{x:.1f} × {y:.1f} × {z:.1f}" if x or y or z else ""
-    if key == "mass":
-        return f"{d.volume * d.density / 1000.0:.1f}" if d.volume else ""
     if key == "mount":
         return ", ".join(MOUNT_RULES[r] for r in d.mount_rules if r in MOUNT_RULES) or "Libre"
     if key == "revision":
@@ -99,8 +97,6 @@ def numeric_value(entry, key: str) -> float | None:
     if key == "dimensions":
         x, y, z = _dims(d)
         return x * y * z  # encombrement : du plus petit au plus gros
-    if key == "mass":
-        return d.volume * d.density / 1000.0 if d.volume else None
     if key == "revision":
         return float(d.revision)
     return leading_number(cell_text(entry, key))
@@ -135,7 +131,8 @@ def matches_filter(entry, key: str, text: str) -> bool:
 def matches(entry, words: str, filters: dict[str, str]) -> bool:
     """Recherche globale (tous les mots, dans toutes les métadonnées et propriétés) et filtres de colonnes."""
     d: ComponentDefinition = entry.definition
-    hay = fold(" ".join([d.name, d.reference, d.category, d.manufacturer, d.supplier, d.description, " ".join(d.tags),
+    hay = fold(" ".join([d.name, d.reference, d.category, d.subcategory, d.manufacturer, d.supplier, d.supplier_ref,
+                         d.description, " ".join(d.tags),
                          " ".join(f"{k} {v}" for k, v in d.properties.items())]))
     if not all(w in hay for w in fold(words).split()):
         return False

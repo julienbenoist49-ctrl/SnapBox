@@ -188,10 +188,6 @@ def surface_area(shape: TopoDS_Shape) -> float:
     return props.Mass()
 
 
-def mass_grams(volume_mm3: float, density_g_cm3: float) -> float:
-    return volume_mm3 * density_g_cm3 / 1000.0
-
-
 def is_valid(shape: TopoDS_Shape) -> bool:
     try:
         return BRepCheck_Analyzer(shape).IsValid()
@@ -354,6 +350,22 @@ def _rebuilt(shape: TopoDS_Shape, replacements: list) -> TopoDS_Shape:
         builder.Add(comp, _rebuilt(it.Value(), replacements))
         it.Next()
     return comp
+
+
+def shift_bodies(shape: TopoDS_Shape, moves: dict[int, Vec]) -> TopoDS_Shape | None:
+    """Même composant, certains corps translatés. ``moves`` : face -> translation, corps entiers seulement. L'ordre des faces
+    et des arêtes ne change pas ; ``None`` si un corps n'est désigné qu'en partie ou si deux corps deviennent confondus."""
+    fmap = indexed_map(shape, "face")
+    replacements = []
+    for body in _bodies_of(shape):
+        found = {moves.get(fmap.FindIndex(f) - 1) for f in iter_shapes(body, "face")}
+        if len(found) > 1:
+            return None
+        move = found.pop() if found else None
+        replacements.append(moved(body, tf.translation(*move)) if move is not None else None)
+    result = _rebuilt(shape, replacements)
+    same = all(count(result, kind) == count(shape, kind) for kind in ("face", "edge"))
+    return result if same else None
 
 
 def cut_bodies(base: TopoDS_Shape, tools: Sequence[TopoDS_Shape]) -> CutResult:

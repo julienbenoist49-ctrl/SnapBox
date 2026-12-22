@@ -111,14 +111,24 @@ class Part(Node):
     body_visibility: dict[str, bool] = field(default_factory=dict)  # sous-corps affichés ou masqués dans cette instance
     block: bool = False  # figée en bloc : l'arborescence ne montre pas ses sous-corps
     no_auto_drill: bool = False  # l'utilisateur a supprimé sa découpe de pose : elle n'est plus refaite d'office
+    #: sous-pièces plaquées derrière la paroi : translation de chacune dans le repère de la pièce. État dérivé, recalculé par
+    #: ``Document.sync_rear_bodies`` ; enregistré pour que le processus d'export voie la même géométrie
+    body_shift: dict[str, tf.Vec] = field(default_factory=dict)
 
     @property
     def is_part(self) -> bool:
         return True
 
+    def base_key(self) -> str:
+        """Géométrie avant usinage : la source, et la place de ses sous-pièces arrière s'il y en a."""
+        base = self.source.base_key()
+        if not self.body_shift:
+            return base
+        return base + "|shift:" + ";".join(f"{k}={v[0]:g},{v[1]:g},{v[2]:g}" for k, v in sorted(self.body_shift.items()))
+
     def geom_key(self) -> str:
         sig = ops_signature(self.ops)
-        base = self.source.base_key()
+        base = self.base_key()
         return f"{base}|ops:{sig}" if sig else base
 
 
@@ -371,6 +381,8 @@ class Assembly:
                 d["block"] = True
             if n.no_auto_drill:
                 d["no_auto_drill"] = True  # ignorée par les versions antérieures
+            if n.body_shift:
+                d["body_shift"] = {k: list(v) for k, v in n.body_shift.items()}  # idem
             d["machining"] = [op.to_dict() for op in n.ops]
         return d
 
@@ -406,6 +418,7 @@ class Assembly:
                 body_visibility={str(k): bool(v) for k, v in (d.get("body_visibility") or {}).items()},
                 block=bool(d.get("block", False)),
                 no_auto_drill=bool(d.get("no_auto_drill", False)),
+                body_shift={str(k): tf.vec(v) for k, v in (d.get("body_shift") or {}).items()},
                 constraint=relation_from_dict(d.get("constraint")),
                 locked=bool(d.get("locked", False)),
                 dim_refs=_dim_refs(d.get("dim_refs")),

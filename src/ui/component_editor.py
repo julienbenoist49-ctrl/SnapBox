@@ -50,11 +50,21 @@ from ..core import crashlog  # noqa: E402
 from ..core import geometry as geo  # noqa: E402
 from ..core import profile2d as p2  # noqa: E402
 from ..core import transform as tf  # noqa: E402
-from ..core.component import ANCHOR_KINDS, MOUNT_RULES, Anchor, ComponentDefinition, CutoutFeature, CutoutProfile, KeepOutZone  # noqa: E402
+from ..core.component import (  # noqa: E402
+    ANCHOR_KINDS,
+    MOUNT_RULES,
+    Anchor,
+    ComponentDefinition,
+    CutoutFeature,
+    CutoutProfile,
+    KeepOutZone,
+    clean_tolerance,
+    valid_tolerance,
+)
 from ..core.connectors import face_connectors, nearest  # noqa: E402
 from ..core.footprint import footprint  # noqa: E402
 from ..core.library import ReadOnlyLibraryError  # noqa: E402
-from ..core.materials import all_materials, material_or_default, rgba_to_hex  # noqa: E402
+from ..core.materials import all_materials, rgba_to_hex  # noqa: E402
 from ..render.camera import STANDARD_VIEWS, frame_depth, set_view  # noqa: E402
 from ..render import gl_support  # noqa: E402
 from ..render.scene import apply_background  # noqa: E402
@@ -66,6 +76,10 @@ from .navigation import CameraNavigator  # noqa: E402
 from .numeric import NumberSpin  # noqa: E402
 from .properties_editor import PropertiesEditor  # noqa: E402
 
+TOL_COLUMN = 6  # tableau de l'empreinte
+TOLERANCE_TIP = ("Tolérance de perçage donnée par le constructeur, élément par élément :\n"
+                 "« +0,2/0 », « ±0,1 », « 0/-0,1 » ou une classe ISO comme « H11 ».\n"
+                 "Information conservée avec le composant ; la découpe garde sa cote nominale.")
 NORMALS = [("−Z", (0.0, 0.0, -1.0)), ("+Z", (0.0, 0.0, 1.0)), ("−X", (-1.0, 0.0, 0.0)), ("+X", (1.0, 0.0, 0.0)),
            ("−Y", (0.0, -1.0, 0.0)), ("+Y", (0.0, 1.0, 0.0))]
 
@@ -351,28 +365,29 @@ class ComponentEditor(QDialog):
         cats = sorted(set(self.library.categories()) | {"Connectique", "Électronique", "Mécanique", "Interface", "Alimentation",
                                                           "Boîtier", "Visserie", "Divers"}, key=str.lower)
         self.f_cat.addItems(cats)
+        self.f_sub = QComboBox()
+        self.f_sub.setEditable(True)
+        self.f_sub.lineEdit().setPlaceholderText("facultatif, ex. Douille-4mm")
+        self.f_sub.setToolTip("Dossier à l'intérieur de la catégorie : choisissez-en un, ou tapez un nouveau nom")
+        self.f_cat.currentTextChanged.connect(lambda _t: self._list_subcategories())
         self.f_man = QLineEdit()
         self.f_sup = QLineEdit()
+        self.f_supref = QLineEdit()
+        self.f_supref.setPlaceholderText("référence de commande chez ce fournisseur")
         self.f_url = QLineEdit()
         self.f_desc = QPlainTextEdit()
         self.f_desc.setMaximumHeight(70)
-        self.f_mat = QComboBox()
-        self.f_mat.addItem("(aucune)", "")
-        for m in all_materials():
-            self.f_mat.addItem(m.name, m.name)
-        self.f_mat.currentIndexChanged.connect(self._on_material)
-        self.f_density = _spin(1.0, 0.01, 30.0, 3, " g/cm³")
         self.f_tags = QLineEdit()
         self.f_tags.setPlaceholderText("mots-clés séparés par des virgules")
         f.addRow("Nom", self.f_name)
         f.addRow("Référence interne", self.f_ref)
         f.addRow("Catégorie", self.f_cat)
+        f.addRow("Sous-catégorie", self.f_sub)
         f.addRow("Fabricant / vendeur", self.f_man)
         f.addRow("Fournisseur", self.f_sup)
+        f.addRow("Réf. fournisseur", self.f_supref)
         f.addRow("URL produit", self.f_url)
         f.addRow("Description", self.f_desc)
-        f.addRow("Matériau", self.f_mat)
-        f.addRow("Densité", self.f_density)
         f.addRow("Mots-clés", self.f_tags)
         self.f_props = PropertiesEditor(lambda: self.library.property_names(),
                                         lambda _cat: self.library.property_names(self.f_cat.currentText().strip() or None))
@@ -381,6 +396,15 @@ class ComponentEditor(QDialog):
         self.bbox_label = QLabel()
         f.addRow("Encombrement", self.bbox_label)
         return w
+
+    def _list_subcategories(self) -> None:
+        """Sous-catégories déjà employées dans la catégorie choisie ; le texte saisi est gardé."""
+        text = self.f_sub.currentText()
+        self.f_sub.blockSignals(True)
+        self.f_sub.clear()
+        self.f_sub.addItems(["", *self.library.subcategories(self.f_cat.currentText().strip())])
+        self.f_sub.setCurrentText(text)
+        self.f_sub.blockSignals(False)
 
     def _align_tab(self) -> QWidget:
         w = QWidget()
@@ -478,9 +502,9 @@ class ComponentEditor(QDialog):
         for i, m in enumerate(all_materials()):
             b = QPushButton()
             b.setFixedSize(34, 26)
-            b.setToolTip(f"{m.name} — ρ {m.density:g} g/cm³")
+            b.setToolTip(m.name)
             b.setStyleSheet(f"background:{rgba_to_hex(m.rgba)};border:1px solid #8a94a6;border-radius:3px;")
-            b.clicked.connect(lambda _c=False, mm=m: self._apply_color(mm.rgba, mm))
+            b.clicked.connect(lambda _c=False, mm=m: self._apply_color(mm.rgba))
             grid.addWidget(b, i // 8, i % 8)
         v.addLayout(grid)
         row = QHBoxLayout()
@@ -650,11 +674,17 @@ class ComponentEditor(QDialog):
         plane = QLabel("Plan de découpe = point d'ancrage de plaquage (origine, normale = sens de pénétration dans la paroi).")
         plane.setWordWrap(True)
         v.addWidget(plane)
-        self.c_table = QTableWidget(0, 6)
-        self.c_table.setHorizontalHeaderLabels(["Forme", "X", "Y", "Largeur / Ø", "Hauteur", "Rayon"])
+        self.c_table = QTableWidget(0, 7)
+        self.c_table.setHorizontalHeaderLabels(["Forme", "X", "Y", "Largeur / Ø", "Hauteur", "Rayon", "Tolérance"])
+        self.c_table.horizontalHeaderItem(TOL_COLUMN).setToolTip(TOLERANCE_TIP)
         self.c_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.c_table.itemChanged.connect(lambda _i: self._cutout_changed())
+        self.c_table.itemChanged.connect(self._cutout_item_changed)
         v.addWidget(self.c_table)
+        tol = QLabel("Tolérance : celle du constructeur, si vous la connaissez (« +0,2/0 », « ±0,1 », « H11 »). Elle est conservée "
+                     "avec l'empreinte et ne change pas la découpe.")
+        tol.setObjectName("hint")
+        tol.setWordWrap(True)
+        v.addWidget(tol)
         row = QHBoxLayout()
         for text, shape in (("+ Rectangle", "rect"), ("+ Cercle", "circle"), ("+ Oblong", "obround")):
             b = QPushButton(text)
@@ -721,14 +751,13 @@ class ComponentEditor(QDialog):
         self.f_name.setText(d.name)
         self.f_ref.setText(d.reference)
         self.f_cat.setCurrentText(d.category)
+        self._list_subcategories()
+        self.f_sub.setCurrentText(d.subcategory)
         self.f_man.setText(d.manufacturer)
         self.f_sup.setText(d.supplier)
+        self.f_supref.setText(d.supplier_ref)
         self.f_url.setText(d.url)
         self.f_desc.setPlainText(d.description)
-        self.f_mat.blockSignals(True)
-        self.f_mat.setCurrentIndex(max(0, self.f_mat.findData(d.material)))
-        self.f_mat.blockSignals(False)
-        self.f_density.setValue(d.density)
         self.f_tags.setText(", ".join(d.tags))
         self.f_props.set_properties(d.properties, d.category)
         for key, cb in self.f_rules.items():
@@ -762,28 +791,18 @@ class ComponentEditor(QDialog):
         d.name = self.f_name.text().strip() or "Composant"
         d.reference = self.f_ref.text().strip()
         d.category = self.f_cat.currentText().strip() or "Divers"
+        d.subcategory = self.f_sub.currentText().strip()
         d.mount_rules = [k for k, cb in self.f_rules.items() if cb.isChecked()]
         d.manufacturer = self.f_man.text().strip()
         d.supplier = self.f_sup.text().strip()
+        d.supplier_ref = self.f_supref.text().strip()
         d.url = self.f_url.text().strip()
         d.description = self.f_desc.toPlainText().strip()
-        d.material = self.f_mat.currentData() or ""
-        d.density = self.f_density.value()
         d.tags = [t.strip() for t in self.f_tags.text().split(",") if t.strip()]
         d.properties = self.f_props.properties()
         d.cutout = self._cutout_from_table() if self.c_enable.isChecked() else None
         d.keepout = self._keepout_from_fields() if self.k_enable.isChecked() else None
         return d
-
-    def _on_material(self, _i) -> None:
-        name = self.f_mat.currentData()
-        if not name:
-            return
-        m = material_or_default(name)
-        self.f_density.setValue(m.density)
-        if not self.d.face_colors or QMessageBox.question(self, "Matériau", "Appliquer aussi la couleur du matériau au corps ?") == QMessageBox.Yes:
-            self.d.body_color = m.rgba
-            self._refresh_colors()
 
     # ================================================================ maillage et rendu
     def _rebuild_mesh(self) -> None:
@@ -971,18 +990,13 @@ class ComponentEditor(QDialog):
         self._move_definition(back)
 
     # ================================================================ couleurs
-    def _apply_color(self, rgba, material=None) -> None:
+    def _apply_color(self, rgba) -> None:
         if self.selected_faces:
             for f in self.selected_faces:
                 self.d.face_colors[f] = tuple(rgba)
             self.selected_faces.clear()
         else:
             self.d.body_color = tuple(rgba)
-            if material is not None:
-                self.f_mat.blockSignals(True)
-                self.f_mat.setCurrentIndex(max(0, self.f_mat.findData(material.name)))
-                self.f_mat.blockSignals(False)
-                self.f_density.setValue(material.density)
         self._refresh_colors()
         self.bodies_tab.sync()
 
@@ -1169,10 +1183,31 @@ class ComponentEditor(QDialog):
             self.c_table.setItem(r, c, it)
         if free:
             self.c_table.item(r, 1).setData(Qt.UserRole, [list(p) for p in feat.points])
+        it = QTableWidgetItem(feat.tolerance)
+        self.c_table.setItem(r, TOL_COLUMN, it)
+        self._check_tolerance(it)
         self.c_table.blockSignals(False)
         if refresh:
             self.c_enable.setChecked(True)
             self._cutout_changed()
+
+    def _check_tolerance(self, it: QTableWidgetItem) -> None:
+        """Écriture uniformisée (« +0.2 / 0 » → « +0,2/0 ») ; en rouge si elle n'est pas reconnue, sans bloquer la saisie."""
+        it.setText(clean_tolerance(it.text()))
+        good = valid_tolerance(it.text())
+        it.setForeground(self.c_table.palette().text() if good else QColor("#c0392b"))
+        it.setToolTip(TOLERANCE_TIP if good else "Tolérance non reconnue : écrivez « +0,2/0 », « ±0,1 » ou « H11 ».")
+
+    @crashlog.guarded("Tableau de l'empreinte")
+    def _cutout_item_changed(self, it) -> None:
+        if it.column() == TOL_COLUMN:
+            self.c_table.blockSignals(True)
+            try:
+                self._check_tolerance(it)
+            finally:
+                self.c_table.blockSignals(False)
+            return
+        self._cutout_changed()
 
     def _cutout_from_table(self) -> CutoutProfile | None:
         feats = []
@@ -1193,6 +1228,8 @@ class ComponentEditor(QDialog):
                 feats.append(CutoutFeature("circle", vals[0], vals[1], diameter=max(0.01, vals[2])))
             else:
                 feats.append(CutoutFeature(shape, vals[0], vals[1], max(0.01, vals[2]), max(0.01, vals[3]), corner_radius=max(0.0, vals[4])))
+            it = self.c_table.item(r, TOL_COLUMN)
+            feats[-1].tolerance = clean_tolerance(it.text()) if it is not None else ""
         a = self._mount_anchor()
         base = self.d.cutout
         auto = self.c_auto.isChecked()
@@ -1209,7 +1246,7 @@ class ComponentEditor(QDialog):
         inv = tf.inverse(F)
         leaves = bd.leaves(self.d.bodies)
         marked = [b.id for b in leaves if b.cutout]
-        visible = [b.id for b in leaves if b.visible]
+        visible = [b.id for b in leaves if b.visible and not b.rear]  # l'écrou, plus large que le trou, est derrière la paroi
         shapes = [bd.shape_of(self.shape, self.d.bodies, [i]) for i in marked] or [
             bd.shape_of(self.shape, self.d.bodies, visible) if visible else self.shape]
         QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1218,12 +1255,18 @@ class ComponentEditor(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
         if not features:
-            QMessageBox.information(self, "Empreinte", "Aucun des corps retenus ne traverse le plan d'appui (ancre de plaquage).")
+            QMessageBox.information(self, "Empreinte", "Aucun des corps retenus ne traverse le plan d'appui (point d'ancrage de plaquage).")
             return
         self._set_features(features)
 
     def _set_features(self, features: list[CutoutFeature]) -> None:
         a = self._mount_anchor()
+        # contour refait ou retouché : les tolérances saisies restent (élément par élément, ou la seule employée)
+        old = [self.c_table.item(r, TOL_COLUMN).text() for r in range(self.c_table.rowCount())]
+        if len(old) != len(features):
+            old = old[:1] * len(features) if len(set(old)) == 1 else [""] * len(features)
+        for f, tolerance in zip(features, old):
+            f.tolerance = f.tolerance or tolerance
         self.d.cutout = CutoutProfile(a.origin, tf.normalize(a.normal), a.xdir, [])
         self.c_table.setRowCount(0)
         for f in features:

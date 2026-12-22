@@ -130,7 +130,8 @@ class Library:
         return changed
 
     def entries(self) -> list[LibraryEntry]:
-        return sorted(self._entries.values(), key=lambda e: (e.definition.category.lower(), e.definition.name.lower()))
+        return sorted(self._entries.values(), key=lambda e: (e.definition.category.lower(), e.definition.subcategory.lower(),
+                                                             e.definition.name.lower()))
 
     def __len__(self) -> int:
         return len(self._entries)
@@ -182,15 +183,21 @@ class Library:
     def categories(self) -> list[str]:
         return sorted({e.definition.category for e in self._entries.values() if e.definition.category}, key=str.lower)
 
-    def search(self, text: str = "", category: str | None = None) -> list[LibraryEntry]:
+    def subcategories(self, category: str) -> list[str]:
+        """Sous-catégories en usage dans une catégorie."""
+        return sorted({e.definition.subcategory for e in self._entries.values()
+                       if e.definition.category == category and e.definition.subcategory}, key=str.lower)
+
+    def search(self, text: str = "", category: str | None = None, subcategory: str | None = None) -> list[LibraryEntry]:
         words = [w for w in _fold(text).split() if w]
         out = []
         for e in self.entries():
             d = e.definition
-            if category and d.category != category:
+            if category and d.category != category or subcategory and d.subcategory != subcategory:
                 continue
             props = " ".join(f"{k} {v}" for k, v in d.properties.items())
-            hay = _fold(" ".join([d.name, d.reference, d.category, d.manufacturer, d.supplier, d.description, " ".join(d.tags), props]))
+            hay = _fold(" ".join([d.name, d.reference, d.category, d.subcategory, d.manufacturer, d.supplier, d.supplier_ref,
+                                  d.description, " ".join(d.tags), props]))
             if all(w in hay for w in words):
                 out.append(e)
         return out

@@ -437,6 +437,8 @@ class ShapeCreator(QDialog):
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
         self.resize(1100, 720)
         self._syncing = False
+        self._count = 0  # contours au dernier rafraîchissement : un contour qui vient d'être tracé devient le contour choisi
+        self._circle_edit: tuple[int, str, int] | None = None  # saisie en cours d'un cercle : une étape d'annulation par champ
         self._imported: list[p2.Contour] = []
         self.canvas = Canvas()
         self.canvas.edited.connect(self._refresh)
@@ -562,6 +564,23 @@ class ShapeCreator(QDialog):
         self.which = QComboBox()
         self.which.currentIndexChanged.connect(lambda _i: None if self._syncing else self._fill_table())
         gv.addWidget(self.which)
+        # cercle : son diamètre et son centre, modifiables tout de suite (un cercle n'a pas de sommets utiles à saisir)
+        self.circle_box = QWidget()
+        cf = QFormLayout(self.circle_box)
+        cf.setContentsMargins(0, 2, 0, 2)
+        self.circle_fields: dict[str, NumberSpin] = {}
+        for key, label, lo, tip in (("d", "Diamètre Ø", 0.01, "Diamètre du cercle choisi ; le dessin suit la frappe"),
+                                    ("x", "Centre X", -5000.0, "Position du centre dans le tracé"),
+                                    ("y", "Centre Y", -5000.0, "Position du centre dans le tracé")):
+            field = _spin(1.0, lo, 5000.0, 0.5, 3)
+            field.setObjectName(f"circle_{key}")
+            field.setToolTip(tip)
+            field.valueChanged.connect(lambda val, k=key: self._circle_edited(k, val))
+            field.editingFinished.connect(lambda: setattr(self, "_circle_edit", None))
+            cf.addRow(label, field)
+            self.circle_fields[key] = field
+        self.circle_box.hide()
+        gv.addWidget(self.circle_box)
         self.table = QTableWidget(0, 3)
         self.table.setHorizontalHeaderLabels(["X", "Y", "Rayon arc"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -578,6 +597,7 @@ class ShapeCreator(QDialog):
             b.setToolTip(tip)
             b.clicked.connect(slot)
             row.addWidget(b)
+        gv.addStretch(0)  # prend la place de la liste des sommets quand elle est masquée (cercle)
         gv.addLayout(row)
         v.addWidget(g, 1)
         row = QHBoxLayout()
@@ -658,6 +678,22 @@ class ShapeCreator(QDialog):
             self._warn(problem)
         self.canvas.update()
 
+    @crashlog.guarded("Diamètre du cercle")
+    def _circle_edited(self, key: str, value: float) -> None:
+        """Diamètre ou centre saisi : le cercle est refait aussitôt ; la saisie d'un champ s'annule en une fois."""
+        k, s = self.which.currentData(), self.canvas.sketch
+        circle = p2.as_circle(s.contours[k]) if k is not None and k < len(s.contours) else None
+        if self._syncing or circle is None:
+            return
+        if self._circle_edit != (k, key, len(s._undo)):
+            s.save()
+            self._circle_edit = (k, key, len(s._undo))
+        values = dict(zip("xyd", circle))
+        values[key] = float(value)
+        s.contours[k] = p2.circle(values["x"], values["y"], values["d"])
+        self._refresh()
+        self.canvas.update()
+
     def _table_selected(self) -> None:
         if not self._syncing and self.table.currentRow() >= 0 and self.which.currentData() is not None:
             self.canvas.selected = (self.which.currentData(), self.table.currentRow())
@@ -667,8 +703,14 @@ class ShapeCreator(QDialog):
         k = self.which.currentData()
         s = self.canvas.sketch
         pts = s.vertices(k) if k is not None and k <= len(s.contours) else []
+        circle = p2.as_circle(pts) if k is not None and k < len(s.contours) else None
+        self.circle_box.setVisible(circle is not None)
+        self.table.setVisible(circle is None)
         self._syncing = True
         try:
+            for key, value in zip("xyd", circle or ()):
+                if abs(self.circle_fields[key].value() - value) > 6e-4:  # le champ en cours de frappe n'est pas réécrit
+                    self.circle_fields[key].setValue(value)
             shown = pts[:500]  # au-delà, un contour importé se retouche dans son logiciel d'origine
             self.table.setRowCount(len(shown))
             for r, v in enumerate(shown):
@@ -1048,7 +1090,9 @@ class ShapeCreator(QDialog):
                       for i, c in enumerate(s.contours)]
             if s.path:
                 wanted.append((f"Tracé en cours — {len(s.path)} point(s)", len(s.contours)))
-            current = self.canvas.selected[0] if self.canvas.selected else len(s.contours) if s.path else self.which.currentData()
+            current = self.canvas.selected[0] if self.canvas.selected else len(s.contours) if s.path else \
+                len(s.contours) - 1 if len(s.contours) == self._count + 1 else self.which.currentData()
+            self._count = len(s.contours)
             self.which.clear()
             for label, i in wanted:
                 self.which.addItem(label, i)

@@ -1,4 +1,4 @@
-"""Contrôle de collisions (2 passes), zones Keep-Out, pied à coulisse, masse et centre de gravité."""
+"""Contrôle de collisions (2 passes), zones Keep-Out, pied à coulisse."""
 from __future__ import annotations
 
 import math
@@ -8,7 +8,7 @@ import pytest
 from src.core import commands as C
 from src.core import geometry as geo
 from src.core import transform as tf
-from src.core.analysis import find_collisions, format_mass, measure
+from src.core.analysis import find_collisions, measure
 
 
 def _plate(doc, x=0.0, y=0.0, z=0.0, w=20, h=20, t=5):
@@ -67,16 +67,6 @@ def test_measure_caliper():
     m2 = measure(a, b)
     assert m2.distance == pytest.approx(20.0)
     assert m2.delta[0] == pytest.approx(20.0)
-
-
-def test_mass_and_center_of_gravity(document):
-    doc = document
-    _plate(doc, 0, 0, 0, 100, 100, 2)  # aluminium 2,7 g/cm³ -> 20 cm³ -> 54 g
-    mass, cog = doc.total_mass()
-    assert mass == pytest.approx(54.0, rel=1e-3)
-    assert cog == pytest.approx((0, 0, 1), abs=1e-6)
-    assert format_mass(54.0) == "54.00 g"
-    assert format_mass(1540.0) == "1.540 kg"
 
 
 def test_thread_engagement_is_not_a_collision(document):

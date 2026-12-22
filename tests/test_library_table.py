@@ -44,7 +44,7 @@ def test_list_columns_sorting_and_column_filters(library: Library):
         d.properties = {"Tension": f"{(i + 1) * 12} V"} if i < 3 else {}
         library.update_definition(d, keep_thumbnail=True)
     cols = {c.key: c for c in lt.available_columns(library)}
-    assert [c.key for c in lt.BASE_COLUMNS][:6] == list(lt.DEFAULT_COLUMNS)
+    assert [c.key for c in lt.BASE_COLUMNS][:8] == list(lt.DEFAULT_COLUMNS)
     tension = cols["prop:Tension"]
     assert tension.numeric and tension.title == "Tension", "toutes les valeurs sont des nombres"
     entries = library.entries()

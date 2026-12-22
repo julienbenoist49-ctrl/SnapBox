@@ -72,8 +72,8 @@ def test_pack_and_go_roundtrip(assembled, tmp_path):
         assert uid in empty
     doc2 = Document(empty, Settings())
     doc2.set_assembly(asm, None)
-    mass, _ = doc2.total_mass()
-    assert mass == pytest.approx(doc.total_mass()[0], rel=1e-6)
+    volumes = [sum(d.provider.volume(p)[0] for p in d.assembly.parts()) for d in (doc, doc2)]
+    assert volumes[1] == pytest.approx(volumes[0], rel=1e-6)
 
 
 def test_missing_component_is_reported(assembled, tmp_path):

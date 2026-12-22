@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Callable
 
 from OCP.TopoDS import TopoDS_Shape
 
@@ -170,8 +171,8 @@ def make_led_indicator() -> tuple[ComponentDefinition, TopoDS_Shape]:
 SAMPLE_BUILDERS = [make_rj45, make_standoff, make_controller_board, make_led_indicator]
 
 
-def ensure_samples(library: Library, force: bool = False) -> list[Path]:
-    """Crée les composants d'exemple si la bibliothèque (écrivable) est vide."""
+def ensure_samples(library: Library, force: bool = False, progress: Callable[[float], None] | None = None) -> list[Path]:
+    """Crée les composants d'exemple si la bibliothèque (écrivable) est vide. ``progress`` : fraction faite, après chacun."""
     if library.read_only:
         return []
     if len(library) and not force:
@@ -180,4 +181,6 @@ def ensure_samples(library: Library, force: bool = False) -> list[Path]:
     for builder in SAMPLE_BUILDERS:
         definition, shape = builder()
         created.append(library.save(definition, shape, bump=False))
+        if progress is not None:
+            progress(len(created) / len(SAMPLE_BUILDERS))
     return created

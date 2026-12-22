@@ -80,6 +80,7 @@ class CommandStack:
         label, before, after = self._undo.pop()
         self.doc.assembly.restore(before)
         self.doc.sync_auto_drills()  # un modèle maître recompilé entre-temps : découpes de pose à jour
+        self.doc.sync_rear_bodies()  # idem pour les sous-pièces derrière la paroi
         self._redo.append((label, before, after))
         self.doc.modified = True
         self.doc.notify("changed", None)
@@ -92,6 +93,7 @@ class CommandStack:
         label, before, after = self._redo.pop()
         self.doc.assembly.restore(after)
         self.doc.sync_auto_drills()
+        self.doc.sync_rear_bodies()
         self._undo.append((label, before, after))
         self.doc.modified = True
         self.doc.notify("changed", None)

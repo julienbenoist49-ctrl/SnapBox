@@ -19,11 +19,10 @@ def test_box_volume_bounds():
     assert geo.is_valid(b)
 
 
-def test_cylinder_and_mass():
+def test_cylinder():
     c = geo.cylinder(5, 10)
     vol, _ = geo.volume_and_centroid(c)
     assert vol == pytest.approx(math.pi * 25 * 10, rel=1e-6)
-    assert geo.mass_grams(1000.0, 2.7) == pytest.approx(2.7)
 
 
 def test_boolean_cut_hole():

@@ -6,7 +6,7 @@ description: Règles strictes d'ingénierie CAO B-Rep sous Python avec OpenCASCA
 # Directives Géométrie CAO (OpenCASCADE / OCP)
 
 1. **Précision B-Rep uniquement et Instanciation** :
-   - Travaille exclusivement sur la topologie B-Rep exacte (`TopoDS_Shape`, `TopoDS_Solid`, `TopoDS_Face`, `BRepTools`) pour le stockage en bibliothèque (`.scmp`), les mesures (`BRepExtrema_DistShapeShape`), le calcul de masse/centre de gravité (`BRepGProp.VolumeProperties_s`), les perçages/découpes booléennes et les exports SVG/DXF/STEP.
+   - Travaille exclusivement sur la topologie B-Rep exacte (`TopoDS_Shape`, `TopoDS_Solid`, `TopoDS_Face`, `BRepTools`) pour le stockage en bibliothèque (`.scmp`), les mesures (`BRepExtrema_DistShapeShape`), les volumes (`BRepGProp.VolumeProperties_s`), les perçages/découpes booléennes et les exports SVG/DXF/STEP.
    - Partage la géométrie B-Rep de base via `TopLoc_Location` entre les instances identiques non usinées afin d'économiser la mémoire.
 
 2. **Normalisation forcée en millimètres à l'import STEP** :

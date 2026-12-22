@@ -19,9 +19,13 @@ SnapBox n'est pas un modeleur généraliste. Il couvre trois métiers :
 Les fichiers de l'application restent dans son dossier :
 
 - `settings.json` : paramètres ;
-- `lib\` : bibliothèque locale par défaut ;
+- `lib\` : bibliothèque locale par défaut (un fichier `.scmp` par composant). La fenêtre *Bibliothèque* affiche son chemin et l'ouvre avec *Ouvrir le dossier* ;
 - `assets\` : palettes MatLib et normes de visserie ;
 - `crash.log` : diagnostic, créé seulement en cas d'erreur. Une erreur imprévue est aussi signalée dans la barre d'état, sans fermer l'application.
+
+**Conseil** : une nouvelle version téléchargée arrive avec une bibliothèque vide. Placez la vôtre une fois pour toutes dans un dossier fixe, hors du dossier de SnapBox (par exemple `D:\SnapBox_Lib`), et indiquez-le dans *Paramètres ▸ Bibliothèque & réseau* de chaque version.
+
+**Premier lancement plus long** : Windows lit et fait analyser par l'antivirus environ 500 Mo de fichiers. L'écran de chargement continue de s'animer pendant ce temps ; les lancements suivants sont bien plus rapides.
 
 Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` : connecteur RJ45 panneau, entretoise M3x10, carte contrôleur 60x40 et voyant LED.
 
@@ -69,11 +73,12 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 7. **Usinage** :
    - *Percer l'empreinte* découpe le profil du composant dans sa paroi, avec le jeu réglable.
    - **Perçage à la pose** (v0.8) : dans l'éditeur du composant, onglet *Empreinte*, cochez *Percer automatiquement la paroi à la pose*. Ensuite, chaque fois que ce composant est posé sur une paroi, celle-ci est percée de son empreinte, sans clic de plus. La découpe suit le composant quand il bouge, change de paroi avec lui et disparaît quand il est supprimé. Une découpe supprimée à la main n'est pas refaite pour cette pièce (*Percer l'empreinte* la remet).
+   - **Rondelle et écrou derrière la paroi** (v0.9) : quand le fichier STEP d'une douille, d'un voyant ou d'un presse-étoupe contient aussi sa rondelle et son écrou, cochez-les dans la colonne *Derrière* de l'onglet *Sous-pièces* de l'éditeur. Dès que le composant est posé, SnapBox mesure l'épaisseur de la paroi à cet endroit, plaque la rondelle contre la face arrière puis l'écrou contre la rondelle. Tout suit si l'épaisseur change ou si la pièce change de paroi ; une pièce libre les montre là où le fichier les a placés. Le point d'ancrage de plaquage doit être sous la collerette, là où elle touche la paroi.
    - *Usinage* (`P`) puis clic sur une face plane : la vue se place face à la paroi et l'empreinte suit le pointeur avec ses cotes. Formes disponibles : trou, rectangle, oblong, polygone, encoche.
    - Un clic pose l'empreinte, les champs du panneau droit l'ajustent (distances aux bords, point coté, répétition), `Entrée` valide.
    - Cliquer une arête (*Gauche*, *Droite*, *Haut*, *Bas*) pour mesurer depuis elle, et choisir *Centre de la découpe* ou *Bord extérieur de la découpe*.
    - Cliquer une cote dans la vue pour saisir sa valeur. C'est aussi possible plus tard : sélectionner l'usinage dans l'arborescence suffit à réafficher ses cotes.
-   - *Formes* ouvre le **créateur d'empreinte** : tracé sur grille millimétrée, import d'un contour DXF ou SVG à l'échelle 1:1, ou forme normalisée : Sub-D (DE-9, DA-15, DB-25, DC-37, DD-50, haute densité HD-15 VGA à HD-78 et connecteurs mixtes 3W3 à 24W7, montage par l'avant ou par l'arrière), RJ45, USB-B, USB-C, embases IEC C14 et C20 à visser, porte-fusible 5 × 20, presse-étoupes PG 7 à PG 21 et M12 à M32, boutons, voyants et arrêts d'urgence Ø 16, 22,5 et 30 (ergot anti-rotation), afficheurs LCD 16 × 2 et 20 × 4, OLED 0,96" et 1,3", XLR, SpeakON, BNC, SMA, trou en D, ventilateurs 40, 60 et 80 mm. Ces cotes sont usuelles : vérifiez-les sur la fiche technique de votre composant avant d'usiner.
+   - *Formes* ouvre le **créateur d'empreinte** (un cercle tracé montre aussitôt son diamètre et son centre, modifiables sur place) : tracé sur grille millimétrée, import d'un contour DXF ou SVG à l'échelle 1:1, ou forme normalisée : Sub-D (DE-9, DA-15, DB-25, DC-37, DD-50, haute densité HD-15 VGA à HD-78 et connecteurs mixtes 3W3 à 24W7, montage par l'avant ou par l'arrière), RJ45, USB-B, USB-C, embases IEC C14 et C20 à visser, porte-fusible 5 × 20, presse-étoupes PG 7 à PG 21 et M12 à M32, boutons, voyants et arrêts d'urgence Ø 16, 22,5 et 30 (ergot anti-rotation), afficheurs LCD 16 × 2 et 20 × 4, OLED 0,96" et 1,3", XLR, SpeakON, BNC, SMA, trou en D, ventilateurs 40, 60 et 80 mm. Ces cotes sont usuelles : vérifiez-les sur la fiche technique de votre composant avant d'usiner.
    - Le **point d'accroche** (repère doré) est le point de la forme posé sur la paroi : centre, origine du tracé, coin, milieu d'un bord ou sommet choisi.
    - *Enregistrer la forme…* la range dans les **formes partagées** (fichier `.sshp` du dossier `shapes\` de la bibliothèque, donc partagé avec les collègues si la bibliothèque est sur le réseau). Elle se réutilise ensuite en un clic dans le panneau d'usinage ; *Actualiser* montre celles des collègues. Dans l'éditeur de composant, *Formes partagées…* l'associe comme empreinte de découpe.
    - Chaque opération reste éditable dans l'arborescence, sous la pièce.
@@ -86,8 +91,9 @@ Au premier lancement, quatre composants d'exemple sont disponibles dans `lib\` :
 
 ### Fenêtre Bibliothèque : vignettes ou liste
 
+- **Catégories et sous-catégories** (v0.9), à gauche : une catégorie (« Connecteur-Test ») montre tout son contenu, une sous-catégorie (« Douille-4mm ») seulement le sien. Clic droit sur un composant ▸ *Ranger dans…* pour l'y mettre ou en créer une, ou champ *Sous-catégorie* de l'éditeur. Facultatif : sans sous-catégorie, rien ne change.
 - **Vignettes** (miniatures) ou **Liste** (tableau dense) : bascule en haut de la fenêtre, mémorisée.
-- En **Liste** : clic sur un en-tête pour trier (dimensions et nombres dans l'ordre numérique), en-têtes déplaçables et largeurs mémorisées. **Colonnes** (ou clic droit sur l'en-tête) choisit les colonnes : nom, référence, catégorie, fabricant, fournisseur, dimensions, masse, matériau, modes de pose, description, URL, révision, date, fichier, et chaque propriété personnalisée.
+- En **Liste** : clic sur un en-tête pour trier (dimensions et nombres dans l'ordre numérique), en-têtes déplaçables et largeurs mémorisées. **Colonnes** (ou clic droit sur l'en-tête) choisit les colonnes : nom, référence, catégorie, sous-catégorie, fabricant, fournisseur, réf. fournisseur, dimensions, modes de pose, description, URL, révision, date, fichier, et chaque propriété personnalisée.
 - **Filtres** : la recherche du haut porte sur tout (métadonnées et propriétés) ; un champ au-dessus de chaque colonne la filtre, par texte ou par nombre (`>10`, `<=24`, `=5`).
 - **Propriétés personnalisées** (panneau de droite, ou onglet *Infos* de l'éditeur) : *Ajouter* une ligne nom / valeur, par exemple « Tension bobine » = « 24 V DC » sur un relais. Les noms déjà employés sont proposés pendant la frappe, et *De la catégorie* ajoute d'un clic ceux des autres composants de la même catégorie. Enregistrées aussitôt dans le `.scmp` (géométrie et miniature inchangées), elles deviennent des colonnes de la liste et s'affichent dans l'inspecteur des pièces posées.
 - Les couleurs d'un composant se règlent uniquement ici, dans l'éditeur du modèle maître : la fenêtre principale n'a plus de sélecteur de couleur (la *Matière* reste dans l'inspecteur, avec *Revenir au modèle maître*).
@@ -109,14 +115,14 @@ Les écritures sont atomiques (fichier temporaire puis remplacement). Si le part
 *Bibliothèque ▸ Nouveau depuis STEP…* convertit le modèle en millimètres, qu'il soit en mètres ou en pouces. L'éditeur isolé permet ensuite de :
 
 - **Recaler** l'origine et l'orientation (onglet *Recalage* : réorienter les axes et replacer l'origine X/Y/Z du composant) : base, centre, face d'appui ou rotations de 90°.
-- Trier les **sous-pièces** d'un STEP composé : masquer ou supprimer celles qui ne servent pas, les recolorer, cocher celles qui percent la paroi.
+- Trier les **sous-pièces** d'un STEP composé : masquer ou supprimer celles qui ne servent pas, les recolorer, cocher celles qui percent la paroi (*Empreinte*) et celles qui se montent derrière elle (*Derrière*).
 - **Colorer** les faces avec la palette MatLib, ou une couleur RVB avec opacité. `Ctrl`+clic (ou `Maj`+clic) ajoute ou retire une face ; *Tout sélectionner*, *Même couleur* et *Étendre par continuité* (faces voisines dont le pli ne dépasse pas l'angle choisi : 0° suit congés et perçages) préparent une sélection, colorée ou rendue transparente en une fois.
 - Régler l'**aimantation** (onglet *Aimantation*), qui réunit deux notions complémentaires :
   - les **modes de pose** : *comment* la pièce se pose et glisse avec l'Aimant auto (cumulables, voir plus haut) ;
   - les **points d'ancrage** : *où* elle s'accroche, des repères précis (origine, normale, axe) proposés par l'Aimant 2 clics et utilisés par les modes de pose (trou sur trou, encoche sur le rail). Verts pour l'appui et le clip DIN, bleus pour les trous (avec leur diamètre).
 
   À l'import, **la détection est automatique** : trous de fixation Ø 2 à 9 mm (M2,5 à M8) à leur débouché, plan d'appui vers −Z, encoche de clipsage DIN 35 mm (deux parois en vis-à-vis à 35 mm sous la base) qui coche *rail DIN* et place le point d'ancrage au fond de l'encoche. *Détecter points et modes de pose* la relance après un recalage ; les points trouvés s'ajustent ou se suppriment comme les autres, ceux que vous avez ajoutés restent.
-- Définir l'**empreinte** de découpe (automatique, tableau ou créateur de formes), éventuellement percée d'office à la pose (*Percer automatiquement la paroi à la pose*), et la **zone Keep-Out**.
+- Définir l'**empreinte** de découpe (automatique, tableau ou créateur de formes), éventuellement percée d'office à la pose (*Percer automatiquement la paroi à la pose*), et la **zone Keep-Out**. Chaque élément de l'empreinte peut porter la **tolérance de perçage** du constructeur (« +0,2/0 », « ±0,1 », « H11 ») : elle est conservée avec le composant et ne change pas la découpe.
 
 Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maître met à jour toutes ses instances : couleurs, métadonnées, points d'ancrage, Keep-Out.
 
@@ -179,7 +185,7 @@ Il reste à cliquer *Compiler dans la bibliothèque*. Modifier un modèle maîtr
 
 | Extension | Contenu |
 |---|---|
-| `.scmp` | Composant compilé : ZIP avec `manifest.json` (`schema_version` 1, dont `mount_rules` : liste cumulable `face`, `holes`, `edges`, `rail`, `rack`, et `mount_behavior` toujours écrit pour les versions 0.4 ; ancres `mount`, `hole` (avec `diameter`), `rail`, `axis`, `custom` ; `properties` : propriétés personnalisées nom → valeur, ignorées par les versions antérieures), géométrie B-Rep immuable, miniature PNG et maillage d'affichage précalculé |
+| `.scmp` | Composant compilé : ZIP avec `manifest.json` (`schema_version` 1, dont `mount_rules` : liste cumulable `face`, `holes`, `edges`, `rail`, `rack`, et `mount_behavior` toujours écrit pour les versions 0.4 ; ancres `mount`, `hole` (avec `diameter`), `rail`, `axis`, `custom` ; `properties` : propriétés personnalisées nom → valeur, `subcategory`, `supplier_ref`, `tolerance` d'un élément d'empreinte et `rear` d'une sous-pièce, ignorés par les versions antérieures), géométrie B-Rep immuable, miniature PNG et maillage d'affichage précalculé |
 | `.sshp` | Forme de découpe partagée : JSON (`schema_version` 1) avec contour principal, perçages annexes, point d'accroche et métadonnées |
 | `.sasm` | Projet : JSON (`schema_version` 1) avec hiérarchie, matrices, relations et cotes aux bords (y compris celles des éléments de sous-assemblage), couleurs, historique d'usinage |
 | `.sasmz` | Pack & Go : le `.sasm` et une copie des `.scmp` utilisés, pour partager un projet complet |

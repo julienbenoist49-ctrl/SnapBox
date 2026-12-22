@@ -82,15 +82,16 @@ def test_caliper_points_edges_and_faces(tmp_path):
         a = g.plate(120, 80, 4, (0, 0, 0)); c = g.plate(30, 30, 4, (160, 0, 0)); v.view("top"); v.fit(); ctl.select([])
         lines = []; v.measureDone.connect(lambda l: lines.append(l))
         v.set_tool("measure"); b = g.bounds(a)
-        corner = g.at((b[0] + 0.3, b[1] + 0.3, b[5])); g.hover(corner)
+        # 1 mm à l'intérieur : sur un petit écran un pixel vaut 0,7 mm, plus près l'arrondi tomberait hors de la pièce
+        corner = g.at((b[0] + 1.0, b[1] + 1.0, b[5])); g.hover(corner)
         assert v.marker.GetVisibility() and v.tool_label.text().startswith("Sommet"), v.tool_label.text()
         g.click(corner); assert v.measure_first is not None and v.measure_first.kind == "point"
-        g.click(g.at((b[3] - 0.3, b[4] - 0.3, b[5]))); g.pump()
+        g.click(g.at((b[3] - 1.0, b[4] - 1.0, b[5]))); g.pump()
         text = v.measure_text.GetInput()
         assert v.measure_first is None and v.measure_text.GetVisibility() and "d = " in text, text
         assert abs(float(text.split("=")[1].split("mm")[0]) - (120 ** 2 + 80 ** 2) ** 0.5) < 0.01, text
         assert any("ΔX = 120.000" in s for s in lines[-1]), lines[-1]
-        assert not win.measure_dialog.isVisible(), "plus de fenêtre au milieu de la vue : tout est dans le bandeau"
+        assert not hasattr(win, "measure_dialog"), "plus de fenêtre au milieu de la vue : tout est dans le bandeau"
         hud = v.hud; assert hud.isVisible() and hud.pages["measure"].isVisible() and hud.title.text() == "Pied à coulisse"
         assert hud.measure_plain.startswith("d = 144.22   ΔX = 120.00   ΔY = 80.00   ΔZ = 0.00"), hud.measure_plain
         from src.ui.gizmo import AXIS_COLORS
@@ -677,7 +678,7 @@ def test_library_list_view_columns_filters_and_custom_properties(tmp_path):
         assert lw.list_mode and lw.columns_button.isVisible() and lw.proxy.rowCount() == n
         assert load_settings().library_view.mode == "list", "mode mémorisé dans settings.json"
         titles = [lw.model.horizontalHeaderItem(i).text() for i in range(lw.model.columnCount())]
-        assert titles == ["Nom", "Référence", "Catégorie", "Fabricant", "Fournisseur", "Dimensions (mm)"], titles
+        assert titles == ["Nom", "Référence", "Catégorie", "Sous-catégorie", "Fabricant", "Fournisseur", "Réf. fournisseur", "Dimensions (mm)"], titles
         uid = next(e.uuid for e in g.lib.search("RJ45")); lw._select_uid(uid); g.pump()
         assert lw.current_uid() == uid and lw.props_box.isEnabled()
         # propriété personnalisée : nom, puis valeur ; enregistrée aussitôt (miniature gardée)
@@ -1392,3 +1393,179 @@ def test_wire_duct_equip_panel_and_implant_list(tmp_path):
         ctl.undo(); g.pump(); assert not any(m in asm.nodes for m in mods)
         assert not g.crash_log()
     """)
+
+
+def test_library_subcategories_supplier_reference_and_tolerance(tmp_path):
+    """v0.9 : sous-catégories à gauche de la bibliothèque et « Ranger dans… » ; Réf. fournisseur et tolérance de perçage dans
+    l'éditeur ; plus de matériau, de densité ni de masse."""
+    run(tmp_path, """
+        from PySide6.QtWidgets import QInputDialog, QLabel
+        from src.ui.component_editor import ComponentEditor, TOL_COLUMN
+        assert "mass" not in win.actions
+        lw = win.show_library(); g.pump(); tree = lw.categories
+        uid = g.lib.search("RJ45")[0].uuid; cat = g.lib.definition(uid).category; n = len(g.lib)
+        top = lambda: next(tree.topLevelItem(i) for i in range(tree.topLevelItemCount()) if tree.topLevelItem(i).text(0) == cat)
+        assert top().childCount() == 0 and not tree.rootIsDecorated(), "sans sous-catégorie, la liste reste celle d'avant"
+        inside = len(g.lib.search("", cat))
+        # clic droit ▸ Ranger dans ▸ Nouvelle sous-catégorie
+        QInputDialog.getText = staticmethod(lambda *a, **k: ("Douille-4mm", True))
+        lw._select_uid(uid); menu = lw.component_menu(uid)
+        move = next(a.menu() for a in menu.actions() if a.menu() is not None)
+        next(a for a in move.actions() if a.text().startswith("Nouvelle")).trigger(); g.pump(20)
+        assert g.lib.definition(uid).subcategory == "Douille-4mm" and lw.current_uid() == uid
+        assert [top().child(i).text(0) for i in range(top().childCount())] == ["Douille-4mm"]
+        tree.setCurrentItem(top().child(0)); g.pump(); assert lw.list.count() == 1 and lw.current_uid() == uid
+        lw.refresh(); g.pump(); assert lw.current_category() == (cat, "Douille-4mm"), "choix gardé après Actualiser"
+        tree.setCurrentItem(top()); g.pump(); assert lw.list.count() == inside, "la catégorie montre tout son contenu"
+        tree.setCurrentItem(tree.topLevelItem(0)); g.pump(); assert lw.list.count() == n
+        assert any("Douille-4mm" in w.text() for w in lw.findChildren(QLabel)), "détails : catégorie ▸ sous-catégorie"
+        # éditeur : champs et tolérance
+        ed = ComponentEditor(g.lib, g.lib.shape(uid), g.lib.definition(uid), False, ctl, lw); ed.show(); g.pump()
+        assert not hasattr(ed, "f_mat") and not hasattr(ed, "f_density") and ed.f_sub.currentText() == "Douille-4mm"
+        ed.f_cat.setCurrentText("Une autre"); g.pump(); assert ed.f_sub.currentText() == "Douille-4mm" and ed.f_sub.count() == 1
+        ed.f_cat.setCurrentText(cat); g.pump(); assert "Douille-4mm" in [ed.f_sub.itemText(i) for i in range(ed.f_sub.count())]
+        ed.f_sup.setText("Distrib"); ed.f_supref.setText("123-4567")
+        it = ed.c_table.item(0, TOL_COLUMN); it.setText("+0.2 / 0"); g.pump(); assert it.text() == "+0,2/0", it.text()
+        good = it.foreground().color().name(); it.setText("environ"); g.pump(); assert it.foreground().color().name() == "#c0392b" != good
+        it.setText("h11"); g.pump(); it.setText("+0,2/0"); g.pump(); ed.compile(); g.pump(20)
+        d = g.lib.definition(uid); assert (d.supplier_ref, d.cutout.features[0].tolerance) == ("123-4567", "+0,2/0"), d
+        ed.deleteLater(); lw.refresh(); g.pump(); lw._select_uid(uid); g.pump()
+        assert any("+0,2/0" in w.text() for w in lw.findChildren(QLabel)), "tolérance visible sans ouvrir l'éditeur"
+        # l'assemblage montre la référence du fournisseur, et plus de masse
+        lw.close(); part = ctl.insert_library(uid, tf.translation(0, 0, 0)); ctl.select([part]); g.pump(30)
+        texts = [w.text() for w in win.inspector.findChildren(QLabel) if w.isVisible()]
+        assert not any("asse" in t and "g" in t.split() for t in texts), texts
+        assert "Masse" not in texts
+    """)
+
+
+def test_circle_diameter_is_edited_directly(tmp_path):
+    """v0.9 : un cercle tracé dans le créateur d'empreinte montre aussitôt son diamètre et son centre, modifiables sans
+    « Utiliser cette forme » ; la saisie s'annule en une fois et un rectangle garde sa liste de sommets."""
+    run(tmp_path, """
+        from src.core import profile2d as p2
+        from PySide6.QtTest import QTest
+        m = v.machining; a = g.plate(160, 90, 3, (0, 0, 0)); v.view("top"); v.fit(); b = g.bounds(a)
+        m.open_creator(); c = m.creator; cv = c.canvas; g.pump(50)
+        def click(x, y):
+            for kind in ("press", "release"):
+                p = cv.to_px(x, y)
+                QApplication.sendEvent(cv, QMouseEvent(KINDS[kind], p, cv.mapToGlobal(p), Qt.LeftButton, Qt.LeftButton if kind == "press" else Qt.NoButton, Qt.NoModifier)); g.pump()
+        circle = lambda k=0: tuple(round(x, 3) for x in p2.as_circle(cv.sketch.contours[k]))
+        c._choose_tool("circle"); click(10, 5); click(16, 5); assert len(cv.sketch.contours) == 1 and circle() == (10.0, 5.0, 12.0), cv.sketch.contours
+        d, x, y = (c.circle_fields[k] for k in "dxy")
+        assert d.isVisible() and d.isEnabled() and abs(d.value() - 12.0) < 1e-6 and not c.table.isVisible(), "diamètre proposé dès le tracé"
+        steps = len(cv.sketch._undo)
+        c.activateWindow(); d.setFocus(); d.selectAll(); QTest.keyClicks(d, "8,2"); g.pump()
+        assert circle() == (10.0, 5.0, 8.2) and len(cv.sketch._undo) == steps + 1, (circle(), len(cv.sketch._undo), steps)
+        assert d.text().startswith("8,2") or d.text().startswith("8.2"), d.text()
+        QTest.keyClick(d, Qt.Key_Return); g.pump(); assert c.isVisible(), "Entrée valide la cote, pas la fenêtre"
+        x.setValue(0.0); g.pump(); assert circle() == (0.0, 5.0, 8.2)
+        y.setValue(0.0); g.pump(); assert circle() == (0.0, 0.0, 8.2)
+        cv.setFocus()
+        for want in ((0.0, 5.0, 8.2), (10.0, 5.0, 8.2), (10.0, 5.0, 12.0)):
+            QApplication.sendEvent(cv, QKeyEvent(QEvent.KeyPress, Qt.Key_Z, Qt.ControlModifier)); g.pump(); assert circle() == want, (circle(), want)
+        assert abs(d.value() - 12.0) < 1e-6
+        # deuxième cercle : c'est lui qui est proposé ; le premier reste accessible par la liste
+        c._choose_tool("circle"); click(40, 0); click(42, 0); assert abs(d.value() - 4.0) < 1e-6 and c.which.currentData() == 1
+        d.setValue(5.0); g.pump(); assert circle(1)[2] == 5.0 and circle(0)[2] == 12.0
+        c.which.setCurrentIndex(0); g.pump(); assert abs(d.value() - 12.0) < 1e-6
+        # rectangle : sommets comme avant
+        c._choose_tool("rect"); click(-30, -20); click(-10, -10); assert c.table.isVisible() and not d.isVisible() and c.table.rowCount() == 4
+        # la cote choisie arrive bien dans la découpe
+        cv.sketch.contours[:] = [cv.sketch.contours[0]]; c._refresh(); c.which.setCurrentIndex(0); g.pump(); d.setValue(20.0); g.pump()
+        c.use.click(); g.pump(); before = g.doc.provider.volume(g.doc.assembly.part(a))[0]
+        g.click(g.at((b[0] + 80, b[1] + 45, b[5]))); g.pump(); assert m.active; m.set_position("x", 60.0); m.apply(); g.pump()
+        import math
+        ops = g.doc.assembly.part(a).ops; removed = before - g.doc.provider.volume(g.doc.assembly.part(a))[0]
+        assert abs(removed - math.pi * 100 * 3) < 1.0, (removed, ops)
+        v.exit_tool()
+    """)
+
+
+def test_washer_and_nut_go_behind_the_wall(tmp_path):
+    """v0.9 : colonne « Derrière » de l'onglet Sous-pièces ; posée sur une paroi, la douille y plaque sa rondelle et son
+    écrou, à l'écran comme dans la géométrie, et ils suivent l'épaisseur, Annuler et la bibliothèque."""
+    run(tmp_path, """
+        from step_factory import socket_shape
+        from PySide6.QtWidgets import QLabel
+        from src.core import bodies as bd, geometry as geo
+        from src.core.component import Anchor, ComponentDefinition
+        from src.ui.bodies_tab import CUTOUT, REAR
+        from src.ui.component_editor import ComponentEditor
+        shape = socket_shape(); tree = bd.from_shape(shape)
+        for b, name in zip(bd.leaves(tree), ("Corps", "Rondelle", "Écrou")): b.name = name
+        d = ComponentDefinition(name="Douille 4 mm", category="Connecteur-Test", bodies=tree, anchors=[Anchor("Appui", (0, 0, 0), (0, 0, -1), (1, 0, 0), "mount")])
+        ed = ComponentEditor(g.lib, shape, d, True, ctl, win); ed.show(); g.pump(30); tab = ed.bodies_tab
+        body, washer, nut = (b.id for b in bd.leaves(ed.d.bodies))
+        for i in (washer, nut): tab.items[i].setCheckState(REAR, Qt.Checked); g.pump()
+        assert [b.rear for b in bd.leaves(ed.d.bodies)] == [False, True, True] and "2 derrière" in tab.info.text(), tab.info.text()
+        tab.items[body].setCheckState(REAR, Qt.Checked); g.pump(20)
+        assert not ed.d.bodies[0].rear and tab.items[body].checkState(REAR) == Qt.Unchecked and "devant" in tab.info.text(), "le corps reste devant"
+        ed._auto_cutout(); g.pump(); (f,) = ed._cutout_from_table().features
+        assert f.shape == "circle" and abs(f.diameter - 8.0) < 0.01, f"empreinte du fût seul, pas de l'écrou : {f}"
+        ed.c_auto.setChecked(True); ed.compile(); g.pump(); uid = ed.d.uuid
+        # pose sur une paroi de 3 mm
+        plate = g.plate(160, 100, 3, (0, 0, 0)); part = ctl.insert_library(uid, tf.translation(0, 0, 60)); g.pump()
+        asm = lambda: g.doc.assembly
+        top = max((f for f in g.doc.provider.topology(asm().part(plate)).face_infos() if f.kind == "plane"), key=lambda f: (round(f.normal[2], 6), f.area))
+        x = top.xdir or tf.any_perpendicular(top.normal)
+        def low():  # bas de la pièce affichée, moins le fût : l'écrou, lu dans le maillage à l'écran
+            p = asm().part(part); mesh = g.doc.provider.display_mesh(p, 0.1, 0.5); nut_faces = set(g.doc.provider.body_faces(p, nut))
+            zs = [mesh.positions[3 * i + 2] for f, s, n in mesh.face_runs() if f in nut_faces for i in mesh.indices[3 * s:3 * (s + n)]]
+            return round(min(zs), 2), round(max(zs), 2)
+        assert low() == (-17.0, -14.0), low()
+        ctl.run(C.MateNodes(part, ((0, 0, 0), (0, 0, -1), (1, 0, 0)), plate, (top.center, top.normal, x), support=(top.center, top.normal, x, top.uv_bounds))); g.pump(30)
+        assert low() == (-7.0, -4.0), low()
+        assert len(asm().part(plate).ops) == 1
+        ctl.select([part]); g.pump(30)
+        label = win.inspector.findChild(QLabel, "rearBodies"); assert label is not None and "Rondelle" in label.text() and "contre la face" in label.text(), label
+        ctl.run(C.ChangeParams(plate, {"width": 160, "height": 100, "thickness": 6.0})); g.pump(30); assert low() == (-10.0, -7.0), low()
+        # l'écrou affiché se clique à sa nouvelle place, vu de derrière
+        v.view("bottom"); v.fit(); g.pump(); w = asm().world(part); at = tf.apply_point(w, (5.5, 0, -10.0))
+        ctl.select([]); g.pump(); g.click(g.at(at)); assert ctl.selection == [part], ctl.selection
+        ctl.undo(); g.pump(); assert low() == (-7.0, -4.0); ctl.undo(); g.pump(); assert low() == (-17.0, -14.0); ctl.redo(); g.pump(); assert low() == (-7.0, -4.0)
+        ctl.select([part]); ctl.run(C.Detach([part])); g.pump(30); assert low() == (-17.0, -14.0)
+        label = win.inspector.findChild(QLabel, "rearBodies"); assert "posez" in label.text(), label.text()
+    """)
+
+
+def test_startup_stays_responsive_while_loading(tmp_path):
+    """v0.9 : vrai démarrage (``app.run``), modules lourds jamais importés avant. La boucle Qt tourne pendant leur chargement
+    (sinon Windows affiche « Ne répond pas »), l'écran de chargement s'affiche sans attendre et s'efface sur la fenêtre."""
+    script = """
+        import sys, time
+        from PySide6.QtWidgets import QApplication
+        from src.ui import app as A, splash as S, startup
+        assert "OCP" not in sys.modules and "vtkmodules" not in sys.modules
+        beats, shown, seen = [], [], {}
+        creep, show = S.Splash.creep, S.Splash.show
+        S.Splash.creep = lambda self, limit: (beats.append((time.perf_counter(), self.isVisible(), self.fraction)), creep(self, limit))[1]
+        def timed_show(self):
+            t = time.perf_counter(); show(self); shown.append(time.perf_counter() - t); seen["splash"] = self
+        S.Splash.show = timed_show
+        def fake_exec(self=None):
+            wins = [w for w in QApplication.topLevelWidgets() if type(w).__name__ == "MainWindow"]
+            seen["main"] = bool(wins) and wins[0].isVisible(); seen["splash_gone"] = not seen["splash"].isVisible()
+            wins[0].ctl.document.modified = False; wins[0].close(); return 0
+        QApplication.exec = staticmethod(fake_exec)
+        assert A.run([]) == 0
+        assert shown and shown[0] < 0.5, f"écran de chargement affiché en {shown} s"
+        assert len(beats) > 20 and all(b[1] for b in beats), len(beats)
+        assert all(a[2] <= b[2] <= 1.0 for a, b in zip(beats, beats[1:])), "la barre ne recule jamais"
+        gaps = sorted((b[0] - a[0] for a, b in zip(beats, beats[1:])), reverse=True)
+        assert gaps[0] < 4.0, f"boucle Qt bloquée {gaps[:3]} s"
+        assert seen["main"] and seen["splash_gone"], seen
+        try:
+            startup.run_alive(lambda: 1 / 0)
+        except ZeroDivisionError:
+            print("SCENARIO_OK")
+    """
+    env = {**os.environ, "SNAPBOX_APP_ROOT": str(tmp_path), "QT_QPA_PLATFORM": "", "PYTHONIOENCODING": "utf-8"}
+    proc = subprocess.run([sys.executable, "-X", "faulthandler", "-c", textwrap.dedent(script)], cwd=ROOT, env=env,
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=240)
+    if "SCENARIO_OK" not in proc.stdout and os.environ.get("SNAPBOX_NO_GL"):
+        pytest.skip("contexte OpenGL indisponible sur cette machine")
+    assert "SCENARIO_OK" in proc.stdout, f"code {proc.returncode}\n{proc.stdout[-2000:]}\n{proc.stderr[-4000:]}"
+    crash = tmp_path / "crash.log"
+    assert not crash.exists() or not crash.read_text(encoding="utf-8").strip()

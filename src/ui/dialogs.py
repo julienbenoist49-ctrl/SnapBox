@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -257,8 +256,7 @@ class PartsDialog(QDialog):
             pm = QPixmap()
             pm.loadFromData(png)
             self.preview.setPixmap(pm)
-            mass = geo.mass_grams(geo.volume_and_centroid(g.shape)[0], g.density)
-            self.desc.setText(f"<b>{g.name}</b><br>{g.reference}<br>Masse : {mass:.2f} g")
+            self.desc.setText(f"<b>{g.name}</b><br>{g.reference}")
         except Exception as exc:
             self.preview.setText("Aperçu indisponible")
             self.desc.setText(str(exc))
@@ -374,33 +372,6 @@ class DuplicateDialog(QDialog):
 
 
 # ====================================================================== résultats
-class MeasureDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Pied à coulisse")
-        self.setWindowIcon(icon("measure"))
-        self.setModal(False)
-        lay = QVBoxLayout(self)
-        self.text = QTextEdit()
-        self.text.setReadOnly(True)
-        self.text.setMinimumSize(360, 160)
-        lay.addWidget(self.text)
-        row = QHBoxLayout()
-        copy = QPushButton("Copier")
-        copy.clicked.connect(lambda: QApplication.clipboard().setText(self.text.toPlainText()))
-        row.addWidget(copy)
-        row.addStretch(1)
-        close = QPushButton("Fermer")
-        close.clicked.connect(self.hide)
-        row.addWidget(close)
-        lay.addLayout(row)
-
-    def show_lines(self, lines: list[str]) -> None:
-        self.text.setPlainText("\n".join(lines))
-        self.show()
-        self.raise_()
-
-
 class CollisionsDialog(QDialog):
     pairSelected = Signal(list)
 

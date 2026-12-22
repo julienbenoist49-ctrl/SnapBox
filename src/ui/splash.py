@@ -7,9 +7,10 @@ from __future__ import annotations
 from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QApplication, QSplashScreen
+from PySide6.QtWidgets import QApplication, QWidget
 
 from .icons import app_icon_svg
+from .startup import wait_exposed
 
 WIDTH, HEIGHT = 560, 300
 BLUE = QColor("#1a56db")
@@ -59,14 +60,22 @@ def _background(version: str, ratio: float) -> QPixmap:
     return pm
 
 
-class Splash(QSplashScreen):
-    """``advance(clé)`` passe à une étape de :data:`STEPS` et redessine aussitôt (le démarrage bloque la boucle Qt)."""
+class Splash(QWidget):
+    """``advance(clé)`` passe à une étape de :data:`STEPS` et redessine aussitôt ; ``creep`` fait vivre la barre pendant un
+    chargement en arrière-plan.
+
+    Fenêtre ordinaire, et non ``QSplashScreen`` : celui-ci attend l'exposition de sa fenêtre, qui n'arrive jamais à temps quand
+    elle est translucide, soit une seconde perdue à chaque démarrage."""
 
     def __init__(self, version: str):
+        super().__init__(None, Qt.SplashScreen | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
         app = QApplication.instance()
-        ratio = app.primaryScreen().devicePixelRatio() if app is not None and app.primaryScreen() is not None else 1.0
-        super().__init__(_background(version, ratio), Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
+        screen = app.primaryScreen() if app is not None else None
+        self._pixmap = _background(version, screen.devicePixelRatio() if screen is not None else 1.0)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setFixedSize(WIDTH, HEIGHT)
+        if screen is not None:
+            self.move(screen.geometry().center() - self.rect().center())
         self.fraction = 0.0
         self.step = ""
         self.history: list[str] = []  # étapes affichées (tests)
@@ -79,8 +88,24 @@ class Splash(QSplashScreen):
         self.repaint()
         QApplication.processEvents()
 
-    def drawContents(self, painter: QPainter) -> None:
+    def creep(self, limit: float) -> None:
+        """Avance un peu vers ``limit`` sans jamais l'atteindre : l'étape dure, mais le programme travaille."""
+        if self.fraction < limit:
+            self.fraction += (limit - self.fraction) * 0.02
+            self.update()
+
+    def finish(self, window) -> None:
+        """La fenêtre principale est affichée : l'écran de chargement s'efface."""
+        wait_exposed(window)
+        self.close()
+
+    def mousePressEvent(self, _event) -> None:
+        self.hide()  # un clic l'écarte, le chargement continue
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
+        painter.drawPixmap(0, 0, self._pixmap)
         x, y, w, h = 40.0, HEIGHT - 82.0, WIDTH - 80.0, 8.0
         track = QPainterPath()
         track.addRoundedRect(QRectF(x, y, w, h), 4, 4)

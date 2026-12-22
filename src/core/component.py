@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import uuid as _uuid
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -89,6 +90,44 @@ def clean_properties(value) -> dict[str, str]:
     return out
 
 
+_DEVIATION = r"[-+]?\s*\d+(?:[.,]\d+)?"
+_SYMMETRIC = re.compile(rf"^(?:±|\+\s*/?\s*-)\s*(\d+(?:[.,]\d+)?)$")
+_PAIR = re.compile(rf"^({_DEVIATION})\s*(?:/|;|\s)\s*({_DEVIATION})$")
+_ISO_FIT = re.compile(r"^[A-Za-z]{1,2}\d{1,2}$")
+
+
+def parse_tolerance(text) -> tuple[float, float] | None:
+    """Écarts ``(inférieur, supérieur)`` en mm d'une tolérance saisie : « ±0,1 », « +0,2/0 », « 0/-0,1 ». ``None`` si elle
+    est vide, illisible, ou donnée par une classe ISO (« H11 »), qui dépend du diamètre."""
+    t = " ".join(str(text or "").replace("−", "-").replace("mm", " ").split())
+    m = _SYMMETRIC.match(t)
+    if m:
+        v = float(m.group(1).replace(",", "."))
+        return (-v, v)
+    m = _PAIR.match(t)
+    if m:
+        a, b = (float(g.replace(" ", "").replace(",", ".")) for g in m.groups())
+        return (min(a, b), max(a, b))
+    return None
+
+
+def valid_tolerance(text) -> bool:
+    """Vide, écarts chiffrés, ou classe ISO (« H11 »)."""
+    t = str(text or "").strip()
+    return not t or parse_tolerance(t) is not None or bool(_ISO_FIT.match(t))
+
+
+def clean_tolerance(text) -> str:
+    """Écriture unique des écarts chiffrés (« +0.2 / 0 » → « +0,2/0 ») ; toute autre saisie est gardée telle quelle."""
+    gap = parse_tolerance(text)
+    if gap is None:
+        return str(text or "").strip()
+    lo, hi = gap
+    if lo == -hi and hi > 0:
+        return f"±{hi:g}".replace(".", ",")
+    return "/".join(f"{v:+g}" if v else "0" for v in (hi, lo)).replace(".", ",")
+
+
 def now_iso() -> str:
     return _dt.datetime.now().replace(microsecond=0).isoformat()
 
@@ -160,9 +199,12 @@ class CutoutFeature:
     diameter: float = 10.0
     corner_radius: float = 0.0
     points: list[tuple[float, ...]] = field(default_factory=list)  # (x, y), ou (x, y, bombement) pour "path"
+    tolerance: str = ""  # tolérance du constructeur (« +0,2/0 », « ±0,1 », « H11 ») : information, sans effet sur la découpe
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"shape": self.shape, "x": self.x, "y": self.y}
+        if self.tolerance:
+            d["tolerance"] = self.tolerance  # clé ignorée par les versions antérieures
         if self.shape in ("rect", "obround"):
             d.update(width=self.width, height=self.height, corner_radius=self.corner_radius)
         elif self.shape == "circle":
@@ -182,16 +224,19 @@ class CutoutFeature:
             diameter=float(d.get("diameter", 10.0)),
             corner_radius=float(d.get("corner_radius", 0.0)),
             points=[tuple(float(c) for c in p) for p in d.get("points", [])],
+            tolerance=str(d.get("tolerance") or ""),
         )
 
     def describe(self) -> str:
         if self.shape == "circle":
-            return f"Ø{self.diameter:g}"
-        if self.shape in ("rect", "obround"):
-            return f"{self.width:g}×{self.height:g}"
-        if self.shape == "path":
-            return f"contour {len(self.points)} segments"
-        return f"polygone {len(self.points)} pts"
+            text = f"Ø{self.diameter:g}"
+        elif self.shape in ("rect", "obround"):
+            text = f"{self.width:g}×{self.height:g}"
+        elif self.shape == "path":
+            text = f"contour {len(self.points)} segments"
+        else:
+            text = f"polygone {len(self.points)} pts"
+        return f"{text} {self.tolerance}" if self.tolerance else text
 
 
 @dataclass
@@ -267,7 +312,7 @@ class ComponentDefinition:
     supplier: str = ""
     url: str = ""
     description: str = ""
-    material: str = ""
+    material: str = ""  # matière et densité : plus saisies depuis la v0.9, relues et réécrites pour les anciennes versions
     density: float = 1.0
     body_color: RGBA = DEFAULT_COLOR
     face_colors: dict[int, RGBA] = field(default_factory=dict)
@@ -285,6 +330,8 @@ class ComponentDefinition:
     centroid: tf.Vec = (0.0, 0.0, 0.0)
     mount_rules: list[str] = field(default_factory=lambda: rules_for_behavior(DEFAULT_MOUNT))  # Snap & Slide, cumulables
     properties: dict[str, str] = field(default_factory=dict)  # propriétés personnalisées (ex. tension bobine), dans l'ordre
+    subcategory: str = ""  # v0.9 : dossier à l'intérieur de la catégorie (« Douille-4mm » dans « Connecteur-Test »)
+    supplier_ref: str = ""  # v0.9 : référence chez le fournisseur
 
     @property
     def mount_behavior(self) -> str:
@@ -304,6 +351,7 @@ class ComponentDefinition:
         return self.face_colors.get(index, self.body_color)
 
     def to_manifest(self) -> dict[str, Any]:
+        extra = {k: v for k, v in (("subcategory", self.subcategory), ("supplier_ref", self.supplier_ref)) if v}
         return {
             "schema_version": SCHEMA_VERSION,
             "format": "snapbox.component",
@@ -338,6 +386,7 @@ class ComponentDefinition:
             "tags": list(self.tags),
             # clé ignorée par les versions antérieures : le composant reste lisible (schema_version 1)
             "properties": clean_properties(self.properties),
+            **extra,  # v0.9 : idem, et seulement si elles sont renseignées
             "files": {"geometry": "geometry.brep", "thumbnail": "thumbnail.png"},
         }
 
@@ -374,6 +423,8 @@ class ComponentDefinition:
             mount_rules=(normalize_rules(data["mount_rules"]) if isinstance(data.get("mount_rules"), list)
                          else rules_for_behavior(data.get("mount_behavior"))),
             properties=clean_properties(data.get("properties")),
+            subcategory=str(data.get("subcategory") or "").strip(),
+            supplier_ref=str(data.get("supplier_ref") or "").strip(),
         )
 
     def copy(self) -> "ComponentDefinition":

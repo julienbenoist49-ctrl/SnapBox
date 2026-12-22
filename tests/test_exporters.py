@@ -206,18 +206,17 @@ def test_bom_aggregates_and_csv(finished, tmp_path):
     screws = [r for r in rows if "M3x10" in r.designation]
     assert len(screws) == 1 and screws[0].quantity == 2
     assert screws[0].source == "Visserie"
-    assert screws[0].total_mass == pytest.approx(2 * screws[0].unit_mass)
+    assert screws[0].material == "Inox A2"
     assert any(r.source == "Bibliothèque" and r.reference == "SBX-RJ45-P01" for r in rows)
     path = export_bom_csv(doc, tmp_path / "nomenclature.csv")
     raw = path.read_bytes()
     assert raw.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM pour Excel
     reader = list(csv.reader(raw.decode("utf-8-sig").splitlines(), delimiter=";"))
     header = reader[0]
-    for col in ("Quantité", "Désignation", "Référence", "Fabricant", "Fournisseur", "URL", "Masse unitaire (g)", "Masse totale (g)"):
+    for col in ("Quantité", "Désignation", "Référence", "Fabricant", "Fournisseur", "Réf. fournisseur", "URL"):
         assert col in header
     assert len(reader) == len(rows) + 1
-    mass_col = header.index("Masse totale (g)")
-    assert "," in reader[1][mass_col]
+    assert not any("Masse" in col for col in header)
 
 
 # ---------------------------------------------------------------------------------------------- fenêtre Export 2D

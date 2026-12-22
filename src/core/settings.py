@@ -60,7 +60,8 @@ class LibraryViewSettings:
     """Fenêtre Bibliothèque : vignettes ou liste, colonnes affichées (dans l'ordre) et leurs largeurs."""
 
     mode: str = "grid"  # "grid" (vignettes) | "list" (tableau)
-    columns: list[str] = field(default_factory=lambda: ["name", "reference", "category", "manufacturer", "supplier", "dimensions"])
+    columns: list[str] = field(default_factory=lambda: ["name", "reference", "category", "subcategory", "manufacturer", "supplier",
+                                                        "supplier_ref", "dimensions"])
     widths: dict[str, int] = field(default_factory=dict)
 
 
@@ -103,6 +104,9 @@ class Settings:
         # prend le nouveau profil par défaut ; l'ancien comportement reste disponible sous le nom « classic »
         if s.display.mouse_preset not in ("freecad", "solidworks", "fusion", "classic"):
             s.display.mouse_preset = "freecad"
+        # colonnes jamais personnalisées (défaut des versions 0.7 et 0.8) : elles prennent celles de la v0.9
+        if s.library_view.columns == ["name", "reference", "category", "manufacturer", "supplier", "dimensions"]:
+            s.library_view.columns = LibraryViewSettings().columns
         return s
 
     def add_recent(self, path: str, limit: int = 10) -> None:

@@ -222,6 +222,8 @@ def ops_signature(ops: list[MachiningOp]) -> str:
         d.pop("label", None)
         d.pop("id", None)
         d.pop("params", None)
+        for f in d.get("features", ()):
+            f.pop("tolerance", None)
     blob = json.dumps(active, sort_keys=True).encode("utf-8")
     return hashlib.sha1(blob).hexdigest()[:16]
 
